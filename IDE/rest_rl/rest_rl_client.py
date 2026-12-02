@@ -304,13 +304,13 @@ class IdleActivityTracker:
             now = time.time()
             elapsed = now - self.last_activity_time
             if elapsed >= self.debounce_seconds and not self.is_idle:
-                self.is_idle = True
                 logger.info("IDE Inactive for %.1fs. Notifying daemon: IDLE_START", elapsed)
                 try:
                     self.client.notify_idle_start()
                 except Exception as e:
                     logger.debug("Failed to send idle_start: %s", e)
 
+                self.is_idle = True
                 if self.on_state_change:
                     try:
                         self.on_state_change("IDLE")

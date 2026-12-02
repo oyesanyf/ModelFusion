@@ -19,6 +19,7 @@ from pathlib import Path
 # Add root of rest_rl to path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from rest_rl.hardware_profiler import HardwareProfiler
 from rest_rl.sandbox import VerificationSandbox
 from rest_rl.graduated_rewards import GraduatedRewardEvaluator, GraduatedRewardBreakdown
 from rest_rl.mutation_verifier import ASTMutator, AdversarialCertificationGate, CertificationResult
@@ -29,9 +30,17 @@ from rest_rl.dependency_migration import DependencyMigrationManager, DependencyB
 from rest_rl.rest_rl_daemon import RestRLDaemon
 
 
+def _is_low_ram() -> bool:
+    try:
+        avail_gb, total_gb, _ = HardwareProfiler.get_runtime_ram()
+        return avail_gb < 2.5 or total_gb <= 8.5
+    except Exception:
+        return False
+
+
 class TestGraduatedRewards(unittest.TestCase):
     def setUp(self):
-        self.sandbox = VerificationSandbox()
+        self.sandbox = VerificationSandbox(default_timeout=30.0 if _is_low_ram() else 10.0)
         self.evaluator = GraduatedRewardEvaluator(sandbox=self.sandbox)
 
     def test_ast_signal_valid(self):
@@ -101,7 +110,7 @@ class TestMath(unittest.TestCase):
 class TestMutationVerifier(unittest.TestCase):
     def setUp(self):
         self.mutator = ASTMutator()
-        self.sandbox = VerificationSandbox()
+        self.sandbox = VerificationSandbox(default_timeout=30.0 if _is_low_ram() else 10.0)
         self.gate = AdversarialCertificationGate(sandbox=self.sandbox, mutator=self.mutator)
 
     def test_ast_mutator_generates_mutants(self):
@@ -245,7 +254,8 @@ class TestLSPDiagnosticRepair(unittest.TestCase):
         self.assertEqual(len(diags), 1)
 
     def test_evaluate_candidate_patch_certified_and_vacuous(self):
-        repair_loop = CompilerOracleRepairLoop()
+        sandbox = VerificationSandbox(default_timeout=30.0 if _is_low_ram() else 10.0)
+        repair_loop = CompilerOracleRepairLoop(sandbox=sandbox)
         diags = [
             LSPDiagnostic(
                 file_path="math_service.py",
@@ -392,13 +402,16 @@ class TestDependencyMigration(unittest.TestCase):
 
 class TestDaemonRPCDispatch(unittest.TestCase):
     def setUp(self):
+        self._prev_os_priority = HardwareProfiler.get_current_os_priority()
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
             self.temp_db = tf.name
         self.daemon = RestRLDaemon()
+        HardwareProfiler.restore_os_priority(self._prev_os_priority)
         self.daemon.db_path = self.temp_db
         self.daemon._init_sqlite()
 
     def tearDown(self):
+        HardwareProfiler.restore_os_priority(getattr(self, "_prev_os_priority", None))
         try:
             os.unlink(self.temp_db)
         except Exception:

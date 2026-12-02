@@ -32,3 +32,53 @@ jobs:
       depth: 30
       fail_on_severity: ${{ inputs.fail_on_severity || 'none' }}
       offline: true
+
+  rogue-ai-guardrail-gate:
+    name: ROGUE-AI Bench Guardrail & ReST-RL Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RFCHUNT_OFFLINE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout ModelFusion
+        uses: actions/checkout@v4
+
+      - name: Checkout RFCHunt (optional public/offline mirror)
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: oyesanyf/rfchunt
+          path: _rfchunt
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest psutil
+
+      - name: Run ReST-RL Sandbox & Guardrail Unit Tests
+        run: |
+          python -m unittest discover -s IDE/rest_rl/tests -p "test_sandbox.py" -v
+          python IDE/rest_rl/tests/run_all_tests.py
+
+      - name: Run ModelFusion ROGUE-AI Integration Tests
+        run: |
+          python -m pytest tests/test_rogue_ai_modelfusion_integration.py -q --tb=short
+
+      - name: Run Offline ROGUE-AI Eval via RFCHunt Bridge (when checkout available)
+        if: ${{ hashFiles('_rfchunt/rfc_hunt_swarm.py') != '' }}
+        run: |
+          python scripts/run_rfchunt_with_modelfusion.py --rfchunt-root _rfchunt rogue-ai-eval --offline --output-json rogue-ai-eval.json
+
+      - name: Upload ROGUE-AI Eval Artifact
+        if: ${{ hashFiles('rogue-ai-eval.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rogue-ai-eval-report
+          path: rogue-ai-eval.json

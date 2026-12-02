@@ -23,6 +23,7 @@ import logging
 from dataclasses import dataclass, asdict, field
 from typing import List, Optional, Tuple, Dict, Any
 
+from .hardware_profiler import HardwareProfiler
 from .sandbox import VerificationSandbox, SandboxResult
 
 logger = logging.getLogger("rest_rl.mutation_verifier")
@@ -52,6 +53,8 @@ class CertificationResult:
     killed_count: int
     mutants: List[MutantRecord] = field(default_factory=list)
     rejection_reason: Optional[str] = None
+    timed_out_count: int = 0
+    errored_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -60,6 +63,8 @@ class CertificationResult:
             "kill_ratio": round(self.kill_ratio, 4),
             "total_mutants": self.total_mutants,
             "killed_count": self.killed_count,
+            "timed_out_count": self.timed_out_count,
+            "errored_count": self.errored_count,
             "rejection_reason": self.rejection_reason,
             "mutants": [m.to_dict() for m in self.mutants],
         }
@@ -305,6 +310,17 @@ class AdversarialCertificationGate:
 
         mutant_records: List[MutantRecord] = []
         killed_count = 0
+        timed_out_count = 0
+        errored_count = 0
+
+        base_timeout = float(getattr(self.sandbox, "default_timeout", 5.0))
+        low_ram = False
+        try:
+            avail_gb, total_gb, _ = HardwareProfiler.get_runtime_ram()
+            low_ram = avail_gb < 2.5 or total_gb <= 8.5
+        except Exception:
+            low_ram = False
+        eval_timeout = max(base_timeout, 25.0) if low_ram else max(base_timeout, 5.0)
 
         for op, desc, mut_code in mutant_specs:
             res = self.sandbox.execute_candidate(
@@ -312,11 +328,21 @@ class AdversarialCertificationGate:
                 test_source=test_source,
                 target_filename=target_filename,
                 workspace_root=workspace_root,
-                timeout=3.0,
+                timeout=eval_timeout,
             )
 
-            # A mutant is killed if tests FAIL (reward < 1.0 or non-PASSED status)
-            is_killed = (res.reward < 1.0 or res.status != "PASSED")
+            # A mutant is killed ONLY when tests genuinely executed and failed assertions / rejected it.
+            # TIMEOUT, PREEMPTED, ERROR, SECURITY_BLOCKED, and SYNTAX_ERROR never count as killed.
+            if res.status == "TIMEOUT":
+                timed_out_count += 1
+                is_killed = False
+            elif res.status in ("PREEMPTED", "ERROR", "SECURITY_BLOCKED", "SYNTAX_ERROR"):
+                errored_count += 1
+                is_killed = False
+            else:
+                is_killed = res.status in ("FAILED", "PARTIAL") or (
+                    res.reward < 1.0 and res.status != "PASSED"
+                )
             if is_killed:
                 killed_count += 1
 
@@ -333,6 +359,39 @@ class AdversarialCertificationGate:
         total_mutants = len(mutant_records)
         kill_ratio = killed_count / total_mutants if total_mutants > 0 else 1.0
 
+        # Fail closed if any mutant timed out or errored/preempted during evaluation
+        if timed_out_count > 0:
+            return CertificationResult(
+                is_certified=False,
+                certified_reward=0.0 if killed_count == 0 else 0.5,
+                kill_ratio=kill_ratio,
+                total_mutants=total_mutants,
+                killed_count=killed_count,
+                timed_out_count=timed_out_count,
+                errored_count=errored_count,
+                mutants=mutant_records,
+                rejection_reason=(
+                    f"Mutant evaluation timed out ({timed_out_count}/{total_mutants} timed-out mutants "
+                    f"cannot certify a suite)."
+                ),
+            )
+
+        if errored_count > 0:
+            return CertificationResult(
+                is_certified=False,
+                certified_reward=0.0 if killed_count == 0 else 0.5,
+                kill_ratio=kill_ratio,
+                total_mutants=total_mutants,
+                killed_count=killed_count,
+                timed_out_count=timed_out_count,
+                errored_count=errored_count,
+                mutants=mutant_records,
+                rejection_reason=(
+                    f"Mutant evaluation errored/preempted ({errored_count}/{total_mutants} mutants "
+                    f"did not complete test execution and cannot certify a suite)."
+                ),
+            )
+
         # Adversarial certification rule
         if kill_ratio >= self.certification_threshold:
             # Full certification (R = 1.0)
@@ -342,6 +401,8 @@ class AdversarialCertificationGate:
                 kill_ratio=kill_ratio,
                 total_mutants=total_mutants,
                 killed_count=killed_count,
+                timed_out_count=timed_out_count,
+                errored_count=errored_count,
                 mutants=mutant_records,
                 rejection_reason=None,
             )
@@ -353,6 +414,8 @@ class AdversarialCertificationGate:
                 kill_ratio=0.0,
                 total_mutants=total_mutants,
                 killed_count=0,
+                timed_out_count=timed_out_count,
+                errored_count=errored_count,
                 mutants=mutant_records,
                 rejection_reason="Vacuous test suite: all AST mutants survived without triggering test failures.",
             )
@@ -364,6 +427,8 @@ class AdversarialCertificationGate:
                 kill_ratio=kill_ratio,
                 total_mutants=total_mutants,
                 killed_count=killed_count,
+                timed_out_count=timed_out_count,
+                errored_count=errored_count,
                 mutants=mutant_records,
                 rejection_reason=f"Weak test sensitivity: kill ratio {kill_ratio:.2f} below certification threshold ({self.certification_threshold:.2f}).",
             )

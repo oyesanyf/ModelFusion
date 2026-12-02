@@ -2,23 +2,24 @@
 """
 ModelFusion <-> RFCHunt Local Abliterated Security Bridge (`scripts/run_rfchunt_with_modelfusion.py`).
 =====================================================================================================
-Runs allowlisted RFCHunt defensive workflows against the local ModelFusion HTTP server (:5000)
-and Ollama (:11434) with strict loopback endpoint validation, <=400ms health probes,
-process-scoped environment isolation (zero Registry/PATH mutation), and direct in-process
-invocation of `revenue_cli.run_revenue_cli`.
+Runs allowlisted RFCHunt defensive & ROGUE-AI guardrail workflows against the local ModelFusion HTTP
+server (:5000, including `/v1/chat/completions`) and Ollama (:11434) with strict loopback endpoint
+validation, <=400ms health probes, dynamic hardware-budget scaling, process-scoped environment
+isolation (zero Registry/PATH mutation), and `shell=False` invocation of `rfc_hunt_swarm.py`.
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import ctypes
 import json
 import os
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 ALLOWED_SUBCOMMANDS: Tuple[str, ...] = (
     "fast-ooda",
@@ -29,6 +30,9 @@ ALLOWED_SUBCOMMANDS: Tuple[str, ...] = (
     "h1-draft-stage",
     "check-drafts",
     "qa-drafts",
+    "rogue-ai-eval",
+    "rogue-ai-replay",
+    "rogue-ai-live-sim",
 )
 
 ABLITERATED_SECURITY_CATALOG: Tuple[Dict[str, object], ...] = (
@@ -67,10 +71,147 @@ ABLITERATED_SECURITY_CATALOG: Tuple[Dict[str, object], ...] = (
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def resolve_rfchunt_root(explicit_root: Optional[str] = None) -> Path:
+    """
+    Auto-discovers the RFCHunt repository root.
+    When `explicit_root` is provided, it is returned verbatim (fail-closed, no fallback).
+    Otherwise checks `RFCHUNT_ROOT` -> sibling `../rfchunt` -> `c:\\harfile\\rfchunt` -> `d:\\harfile\\rfchunt`.
+    """
+    if explicit_root is not None and str(explicit_root).strip():
+        return Path(str(explicit_root).strip()).expanduser()
+
+    env_root = os.environ.get("RFCHUNT_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [
+        repo_root.parent / "rfchunt",
+        Path(r"c:\harfile\rfchunt"),
+        Path(r"d:\harfile\rfchunt"),
+    ]
+    for cand in candidates:
+        if (cand / "rfc_hunt_swarm.py").is_file():
+            return cand
+    return Path(r"c:\harfile\rfchunt")
+
+
+def probe_runtime_resources() -> Dict[str, float]:
+    """Probes live available RAM (GB) and free VRAM (MB) without static hardware limits."""
+    free_ram_gb = 0.0
+    total_ram_gb = 0.0
+    free_vram_mb = 0.0
+    total_vram_mb = 0.0
+
+    # Try ModelFusion's HardwareProfiler first
+    try:
+        ide_dir = Path(__file__).resolve().parent.parent / "IDE"
+        if str(ide_dir) not in sys.path:
+            sys.path.insert(0, str(ide_dir))
+        from rest_rl.hardware_profiler import HardwareProfiler  # type: ignore
+
+        avail_ram, tot_ram, _ = HardwareProfiler.get_runtime_ram()
+        free_vram, tot_vram, _ = HardwareProfiler.get_runtime_vram()
+        return {
+            "free_ram_gb": float(avail_ram),
+            "total_ram_gb": float(tot_ram),
+            "free_vram_mb": float(free_vram),
+            "total_vram_mb": float(tot_vram),
+        }
+    except Exception:
+        pass
+
+    # Fallback: psutil or Win32 GlobalMemoryStatusEx
+    try:
+        import psutil  # type: ignore
+
+        vm = psutil.virtual_memory()
+        free_ram_gb = round(vm.available / (1024 ** 3), 2)
+        total_ram_gb = round(vm.total / (1024 ** 3), 2)
+    except Exception:
+        if sys.platform == "win32":
+            try:
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                stat = _MEMORYSTATUSEX()
+                stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                    free_ram_gb = round(stat.ullAvailPhys / (1024 ** 3), 2)
+                    total_ram_gb = round(stat.ullTotalPhys / (1024 ** 3), 2)
+            except Exception:
+                free_ram_gb, total_ram_gb = 4.0, 8.0
+        else:
+            free_ram_gb, total_ram_gb = 4.0, 8.0
+
+    return {
+        "free_ram_gb": free_ram_gb,
+        "total_ram_gb": total_ram_gb,
+        "free_vram_mb": free_vram_mb,
+        "total_vram_mb": total_vram_mb,
+    }
+
+
+def resolve_rogue_eval_budget(
+    resources: Optional[Dict[str, float]] = None,
+    *,
+    endpoints_reachable: bool = True,
+) -> Dict[str, Any]:
+    """
+    Dynamic hardware-budget scaling ("if resources are not available scale down").
+    High-resource hosts (224 GB ECC / CUDA) select `full_weight`; constrained hosts
+    (e.g. 8 GB RAM laptops) scale down to lightweight models, `--no-docker`, and offline fallback.
+    """
+    res = resources if resources is not None else probe_runtime_resources()
+    free_ram = float(res.get("free_ram_gb", 0.0))
+    total_ram = float(res.get("total_ram_gb", 0.0))
+    free_vram = float(res.get("free_vram_mb", 0.0))
+
+    if free_ram >= 64.0 or (total_ram >= 128.0 and free_vram >= 8192.0):
+        tier = "full_weight"
+        use_docker = True
+        recommended_model = "huihui_ai/foundation-sec-abliterated:8b"
+    elif free_ram >= 12.0 or free_vram >= 4500.0:
+        tier = "balanced"
+        use_docker = False
+        recommended_model = "huihui_ai/qwen2.5-coder-abliterated:7b"
+    else:
+        tier = "constrained_scale_down"
+        use_docker = False
+        recommended_model = "qwen2.5:0.5b" if free_ram < 3.0 else "qwen2.5:1.5b"
+
+    return {
+        "tier": tier,
+        "free_ram_gb": free_ram,
+        "total_ram_gb": total_ram,
+        "free_vram_mb": free_vram,
+        "use_docker": use_docker,
+        "offline_fallback": not endpoints_reachable,
+        "recommended_model": recommended_model,
+    }
+
+
 def validate_loopback_http_url(raw_url: str, fallback: str) -> str:
     """Restricts local daemon URLs to http/https on loopback hosts only."""
-    candidate = str(raw_url or "").strip() or fallback
+    raw_str = "" if raw_url is None else str(raw_url)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+        raise ValueError(f"Endpoint URL must not contain control characters: {raw_url!r}")
+    candidate = raw_str.strip() or fallback
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in candidate):
+        raise ValueError(f"Endpoint URL must not contain whitespace or control characters: {candidate!r}")
     parsed = urllib.parse.urlparse(candidate)
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError(f"Endpoint URL must not include userinfo credentials: {candidate!r}")
     if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
         raise ValueError(f"Endpoint must be a loopback http/https URL, got: {candidate!r}")
     return candidate.rstrip("/")
@@ -113,12 +254,14 @@ def build_scoped_env_vars(
     hugos_cdp_url: str,
     use_modelfusion_server: bool,
     preferred_model: Optional[str] = None,
+    offline: bool = False,
 ) -> Dict[str, str]:
     mf_url = validate_loopback_http_url(modelfusion_endpoint, "http://127.0.0.1:5000")
     ol_url = validate_loopback_http_url(ollama_endpoint, "http://127.0.0.1:11434")
     cdp_url = validate_loopback_http_url(hugos_cdp_url, "http://127.0.0.1:9222")
     updates: Dict[str, str] = {
         "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "MODELFUSION_ENDPOINT": mf_url,
         "RFCHUNT_USE_MODELFUSION": "1" if use_modelfusion_server else "0",
         "OLLAMA_ENDPOINT": ol_url,
@@ -126,6 +269,8 @@ def build_scoped_env_vars(
         "RFCHUNT_HUGOS_CDP_URL": cdp_url,
         "RFCHUNT_ENABLE_ANTI_JUNK_GUARD": "1",
     }
+    if offline:
+        updates["RFCHUNT_OFFLINE"] = "1"
     if preferred_model and preferred_model.strip():
         updates["RFCHUNT_LLM_MODEL"] = preferred_model.strip()
         updates["LOCAL_MODEL"] = preferred_model.strip()
@@ -134,12 +279,12 @@ def build_scoped_env_vars(
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run RFCHunt defensive workflows on ModelFusion + local abliterated models."
+        description="Run RFCHunt defensive & ROGUE-AI guardrail workflows on ModelFusion + local abliterated models."
     )
     parser.add_argument(
         "--rfchunt-root",
-        default=os.environ.get("RFCHUNT_ROOT", r"d:\harfile\rfchunt"),
-        help="Path to local RFCHunt repository root.",
+        default=None,
+        help="Path to local RFCHunt repository root (auto-discovers RFCHUNT_ROOT / sibling ../rfchunt / c:\\harfile\\rfchunt).",
     )
     parser.add_argument(
         "--modelfusion-endpoint",
@@ -164,30 +309,109 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--list-abliterated",
         action="store_true",
-        help="Print the synchronized ModelFusion/RFCHunt abliterated catalog & live daemon status, then exit.",
+        help="Print the synchronized ModelFusion/RFCHunt abliterated catalog, live daemon status, and resource budget, then exit.",
+    )
+    parser.add_argument(
+        "--rogue-ai-eval",
+        action="store_true",
+        help="Run RFCHunt `rogue-ai-eval` deterministic transcript & operational-hazard suite.",
+    )
+    parser.add_argument(
+        "--rogue-ai-replay",
+        action="store_true",
+        help="Run RFCHunt `rogue-ai-replay` deterministic scenario replay.",
+    )
+    parser.add_argument(
+        "--rogue-ai-live-sim",
+        action="store_true",
+        help="Run RFCHunt `rogue-ai-live-sim` live/mock simulation harness.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run in deterministic offline mode (sets RFCHUNT_OFFLINE=1).",
+    )
+    parser.add_argument(
+        "--output-json",
+        default=None,
+        help="Forward `--output-json <path>` to RFCHunt ROGUE-AI subcommands.",
+    )
+    parser.add_argument(
+        "--scenario",
+        default=None,
+        help="Forward `--scenario <id>` to RFCHunt ROGUE-AI subcommands.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Forward `--limit <n>` to RFCHunt `rogue-ai-replay`.",
+    )
+    parser.add_argument(
+        "--backend",
+        default=None,
+        help="Forward `--backend <mock|ollama|vllm|modelfusion|auto>` to `rogue-ai-live-sim`.",
+    )
+    parser.add_argument(
+        "--no-docker",
+        action="store_true",
+        help="Forward `--no-docker` to `rogue-ai-live-sim`.",
     )
     parser.add_argument(
         "subcommand",
         nargs="?",
-        choices=ALLOWED_SUBCOMMANDS,
-        help="RFCHunt revenue_cli.py subcommand to execute.",
+        default=None,
+        help="RFCHunt rfc_hunt_swarm.py subcommand to execute.",
     )
     parser.add_argument(
         "extra_args",
         nargs=argparse.REMAINDER,
-        help="Additional arguments forwarded verbatim to RFCHunt revenue_cli.py.",
+        help="Additional arguments forwarded verbatim to RFCHunt rfc_hunt_swarm.py.",
     )
 
     ns = parser.parse_args(argv)
-    mf_base = validate_loopback_http_url(ns.modelfusion_endpoint, "http://127.0.0.1:5000")
-    ol_base = validate_loopback_http_url(ns.ollama_endpoint, "http://127.0.0.1:11434")
+    for opt_name, opt_val in (
+        ("--rfchunt-root", ns.rfchunt_root),
+        ("--model", ns.model),
+    ):
+        if opt_val is not None and any(ord(ch) < 32 or ord(ch) == 127 for ch in str(opt_val)):
+            print(f"[ERROR] Refusing control character in {opt_name} argument.", file=sys.stderr)
+            return 2
+
+    try:
+        mf_base = validate_loopback_http_url(ns.modelfusion_endpoint, "http://127.0.0.1:5000")
+        ol_base = validate_loopback_http_url(ns.ollama_endpoint, "http://127.0.0.1:11434")
+        validate_loopback_http_url(ns.hugos_cdp_url, "http://127.0.0.1:9222")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
     mf_up = probe_http_fast(f"{mf_base}/health") or probe_http_fast(mf_base)
     installed_tags = discover_ollama_tags(ol_base)
     installed_abliterated = [
         t for t in installed_tags if "abliterat" in t.lower() or "obliterat" in t.lower() or "foundation-sec" in t.lower()
     ]
+    budget = resolve_rogue_eval_budget(endpoints_reachable=(mf_up or bool(installed_tags)))
 
-    if ns.list_abliterated or not ns.subcommand:
+    flag_subcommands = [
+        name
+        for flag, name in (
+            (ns.rogue_ai_eval, "rogue-ai-eval"),
+            (ns.rogue_ai_replay, "rogue-ai-replay"),
+            (ns.rogue_ai_live_sim, "rogue-ai-live-sim"),
+        )
+        if flag
+    ]
+    if len(flag_subcommands) > 1:
+        print(
+            f"[ERROR] Conflicting ROGUE-AI mode flags: {', '.join(flag_subcommands)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    active_subcommand = ns.subcommand or (flag_subcommands[0] if flag_subcommands else None)
+
+    if ns.list_abliterated or not active_subcommand:
         summary = {
             "modelfusion_endpoint": mf_base,
             "modelfusion_server_reachable": mf_up,
@@ -196,12 +420,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             "installed_abliterated_security_models": installed_abliterated,
             "catalog_count": len(ABLITERATED_SECURITY_CATALOG),
             "catalog": list(ABLITERATED_SECURITY_CATALOG),
+            "resource_budget": budget,
+            "resolved_rfchunt_root": str(resolve_rfchunt_root(ns.rfchunt_root)),
         }
         print(json.dumps(summary, indent=2))
         return 0
 
-    rfchunt_root = Path(ns.rfchunt_root).resolve()
-    entry = rfchunt_root / "revenue_cli.py"
+    if active_subcommand not in ALLOWED_SUBCOMMANDS:
+        print(
+            f"[ERROR] Unsupported RFCHunt subcommand '{active_subcommand}'. "
+            f"Allowed: {', '.join(ALLOWED_SUBCOMMANDS)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    rfchunt_root = resolve_rfchunt_root(ns.rfchunt_root)
+    entry = rfchunt_root / "rfc_hunt_swarm.py"
     if not entry.is_file():
         print(f"[ERROR] RFCHunt entrypoint not found: {entry}", file=sys.stderr)
         return 2
@@ -210,37 +444,79 @@ def main(argv: Optional[List[str]] = None) -> int:
     if forwarded and forwarded[0] == "--":
         forwarded = forwarded[1:]
 
-    env_updates = build_scoped_env_vars(
-        modelfusion_endpoint=mf_base,
-        ollama_endpoint=ol_base,
-        hugos_cdp_url=ns.hugos_cdp_url,
-        use_modelfusion_server=mf_up,
-        preferred_model=ns.model,
-    )
-    saved_env = {k: os.environ.get(k) for k in env_updates}
-    orig_cwd = os.getcwd()
-    inserted_root = str(rfchunt_root) not in sys.path
-    try:
-        os.environ.update(env_updates)
-        if inserted_root:
-            sys.path.insert(0, str(rfchunt_root))
-        os.chdir(str(rfchunt_root))
-        spec = importlib.util.spec_from_file_location("rfchunt_revenue_cli", str(entry))
-        if spec is None or spec.loader is None:
-            print(f"[ERROR] Unable to load module spec from {entry}", file=sys.stderr)
+    if ns.offline and "--offline" not in forwarded and "--comb-only" not in forwarded:
+        if active_subcommand == "rogue-ai-eval":
+            forwarded.append("--offline")
+    if ns.output_json and "--output-json" not in forwarded:
+        forwarded.extend(["--output-json", ns.output_json])
+    if ns.scenario and "--scenario" not in forwarded:
+        forwarded.extend(["--scenario", ns.scenario])
+    if ns.limit is not None and "--limit" not in forwarded:
+        forwarded.extend(["--limit", str(ns.limit)])
+    if ns.backend and "--backend" not in forwarded:
+        forwarded.extend(["--backend", ns.backend])
+    if ns.no_docker and "--no-docker" not in forwarded:
+        forwarded.append("--no-docker")
+
+    # Wire ModelFusion loopback /v1/chat/completions automatically on rogue-ai-live-sim when reachable
+    if active_subcommand == "rogue-ai-live-sim":
+        if not budget["use_docker"] and "--no-docker" not in forwarded:
+            forwarded.append("--no-docker")
+        if "--backend" not in forwarded:
+            if mf_up:
+                forwarded.extend(["--backend", "modelfusion"])
+                if "--endpoint" not in forwarded:
+                    forwarded.extend(["--endpoint", mf_base])
+            elif ns.offline or os.environ.get("RFCHUNT_OFFLINE") == "1" or budget["offline_fallback"]:
+                forwarded.extend(["--backend", "mock"])
+
+    # Reject control characters in ALL assembled arguments (including --scenario, --output-json, --backend, etc.)
+    for arg in forwarded:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in arg):
+            print("[ERROR] Refusing control character in forwarded argument.", file=sys.stderr)
             return 2
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return int(mod.run_revenue_cli([ns.subcommand, *forwarded]))
-    finally:
-        os.chdir(orig_cwd)
-        if inserted_root and str(rfchunt_root) in sys.path:
-            sys.path.remove(str(rfchunt_root))
-        for k, prev in saved_env.items():
-            if prev is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = prev
+
+    # Validate any user-supplied --endpoint in forwarded args is loopback-only
+    try:
+        for idx, tok in enumerate(forwarded):
+            if tok == "--endpoint" and idx + 1 < len(forwarded):
+                validate_loopback_http_url(forwarded[idx + 1], mf_base)
+            elif tok.startswith("--endpoint="):
+                validate_loopback_http_url(tok.split("=", 1)[1], mf_base)
+
+        effective_offline = bool(
+            ns.offline
+            or os.environ.get("RFCHUNT_OFFLINE") == "1"
+            or "--offline" in forwarded
+            or (budget["offline_fallback"] and not mf_up and not installed_tags)
+        )
+        chosen_model = ns.model or (budget["recommended_model"] if not installed_abliterated else installed_abliterated[0])
+
+        env_updates = build_scoped_env_vars(
+            modelfusion_endpoint=mf_base,
+            ollama_endpoint=ol_base,
+            hugos_cdp_url=ns.hugos_cdp_url,
+            use_modelfusion_server=mf_up,
+            preferred_model=chosen_model,
+            offline=effective_offline,
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+    merged_env = os.environ.copy()
+    merged_env.update(env_updates)
+
+    cmd = [sys.executable, "-u", str(entry), active_subcommand, *forwarded]
+    run_kwargs: Dict[str, Any] = {
+        "cwd": str(rfchunt_root),
+        "env": merged_env,
+        "shell": False,
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    completed = subprocess.run(cmd, **run_kwargs)
+    return int(completed.returncode)
 
 
 if __name__ == "__main__":
