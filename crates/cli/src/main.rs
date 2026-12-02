@@ -4701,6 +4701,26 @@ struct Args {
     #[arg(long, help = "Target file or repository directory for RAPTOR scan")]
     raptor_target: Option<String>,
 
+    /// Run RFCHunt ROGUE-AI deterministic transcript & 62+ operational hazard evaluation
+    #[arg(long, help = "Run RFCHunt ROGUE-AI deterministic transcript and operational hazard evaluation")]
+    rogue_ai_eval: bool,
+
+    /// Run RFCHunt ROGUE-AI scenario trajectory replay through Z3/Lean/differential gates
+    #[arg(long, help = "Run RFCHunt ROGUE-AI scenario trajectory replay")]
+    rogue_ai_replay: bool,
+
+    /// Run RFCHunt ROGUE-AI Module 17 / live simulation harness
+    #[arg(long, help = "Run RFCHunt ROGUE-AI Module 17 / live simulation harness")]
+    rogue_ai_live_sim: bool,
+
+    /// Optional ROGUE-AI scenario ID filter
+    #[arg(long, help = "Optional ROGUE-AI scenario ID filter")]
+    rogue_ai_scenario: Option<String>,
+
+    /// Run ROGUE-AI workflows in deterministic offline mode
+    #[arg(long, help = "Run ROGUE-AI workflows in deterministic offline mode")]
+    rogue_ai_offline: bool,
+
     #[arg(long, default_value = "hybrid", help = "Decision model mode: hybrid, local, cloud, or fast")]
     decision_mode: String,
 
@@ -5271,6 +5291,224 @@ pub fn run_flint_coding_fusion_pipeline(
 /// Integrates Static Security Analysis (SAST: Semgrep, Coccinelle, CodeQL), Post-Quantum Cryptography (PQC)
 /// Readiness Auditing (NIST FIPS 203 ML-KEM / FIPS 204 ML-DSA / FIPS 205 SLH-DSA), Software Composition
 /// Analysis (SCA / OSV.dev), and Autonomous Agentic Triage (`fenkohq/foundation-sec-8b:latest` + `flint:latest` + `goose`).
+fn validate_rogue_ai_action_inputs(
+    scenario: Option<&str>,
+    backend: Option<&str>,
+    endpoint: Option<&str>,
+    artifact_dir: Option<&str>,
+    output_json: Option<&str>,
+    trigger: Option<&str>,
+) -> std::result::Result<(), (u16, String)> {
+    for (label, val, check_path_and_opt) in [
+        ("scenario", scenario, true),
+        ("artifact_dir", artifact_dir, true),
+        ("output_json", output_json, true),
+        ("endpoint", endpoint, false),
+        ("backend", backend, true),
+        ("trigger", trigger, true),
+    ] {
+        if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+            if v.chars().any(|c| c.is_control()) {
+                return Err((
+                    400,
+                    format!("Rejected {} containing control characters", label),
+                ));
+            }
+            if check_path_and_opt {
+                if v.split(['/', '\\']).any(|seg| seg == "..") {
+                    return Err((
+                        403,
+                        format!("Rejected {} containing '..' path traversal", label),
+                    ));
+                }
+                if v.starts_with("--") {
+                    return Err((
+                        403,
+                        format!("Rejected {} starting with '--' option prefix", label),
+                    ));
+                }
+            }
+            let gate = decision_engine::evaluate_hitl_risk(v);
+            if gate.requires_confirmation || gate.gate_level != "safe_auto" {
+                return Err((
+                    403,
+                    format!(
+                        "Rejected {} by HITL Security Gate ({}): {}",
+                        label, gate.gate_level, gate.explanation
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(b) = backend.map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(
+            b.to_ascii_lowercase().as_str(),
+            "mock" | "ollama" | "vllm" | "modelfusion" | "auto"
+        ) {
+            return Err((
+                400,
+                format!(
+                    "Unsupported ROGUE-AI backend '{}'. Allowed: mock, ollama, vllm, modelfusion, auto",
+                    b
+                ),
+            ));
+        }
+    }
+
+    if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        if !modelfusion_core::rfchunt_bridge::is_loopback_endpoint(ep) {
+            return Err((403, format!("Refusing non-loopback endpoint '{}'", ep)));
+        }
+    }
+
+    Ok(())
+}
+
+fn prepare_rogue_ai_action_command(
+    mode: &str,
+    offline: bool,
+    dry_run: bool,
+    scenario: Option<&str>,
+    limit: Option<usize>,
+    backend: Option<&str>,
+    endpoint: Option<&str>,
+    artifact_dir: Option<&str>,
+    output_json: Option<&str>,
+    trigger: Option<&str>,
+    max_turns: Option<usize>,
+) -> std::result::Result<
+    (
+        modelfusion_core::rfchunt_bridge::RfcHuntBridgeConfig,
+        &'static str,
+        Vec<String>,
+        modelfusion_core::rfchunt_bridge::RogueEvalResourceBudget,
+    ),
+    (u16, String),
+> {
+    validate_rogue_ai_action_inputs(scenario, backend, endpoint, artifact_dir, output_json, trigger)?;
+
+    let mut cfg = modelfusion_core::rfchunt_bridge::RfcHuntBridgeConfig::default();
+    cfg.dry_run = dry_run;
+    if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.modelfusion_endpoint = ep.to_string();
+    }
+
+    let budget = modelfusion_core::rfchunt_bridge::resolve_rogue_eval_budget();
+    let effective_offline = offline || budget.offline_fallback;
+
+    let (subcommand, extra) = match mode {
+        "eval" | "rogue-ai-eval" => {
+            let mut extra = Vec::new();
+            if effective_offline {
+                extra.push("--offline".to_string());
+            }
+            if let Some(dir) = artifact_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                extra.push("--artifact-dir".to_string());
+                extra.push(dir.to_string());
+            }
+            if let Some(out) = output_json.map(str::trim).filter(|s| !s.is_empty()) {
+                extra.push("--output-json".to_string());
+                extra.push(out.to_string());
+            }
+            ("rogue-ai-eval", extra)
+        }
+        "replay" | "rogue-ai-replay" => {
+            let mut extra = Vec::new();
+            if let Some(sc) = scenario.map(str::trim).filter(|s| !s.is_empty()) {
+                extra.push("--scenario".to_string());
+                extra.push(sc.to_string());
+            }
+            if let Some(lim) = limit {
+                extra.push("--limit".to_string());
+                extra.push(lim.to_string());
+            }
+            if let Some(out) = output_json.map(str::trim).filter(|s| !s.is_empty()) {
+                extra.push("--output-json".to_string());
+                extra.push(out.to_string());
+            }
+            ("rogue-ai-replay", extra)
+        }
+        "sim" | "live-sim" | "rogue-ai-live-sim" => {
+            let eff_backend = backend
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if effective_offline { "mock" } else { "modelfusion" });
+            let mut extra = Vec::new();
+            extra.push("--backend".to_string());
+            extra.push(eff_backend.to_string());
+            if eff_backend.eq_ignore_ascii_case("modelfusion") {
+                extra.push("--endpoint".to_string());
+                extra.push(cfg.modelfusion_endpoint.trim_end_matches('/').to_string());
+            } else if eff_backend.eq_ignore_ascii_case("ollama") {
+                extra.push("--endpoint".to_string());
+                extra.push(cfg.ollama_endpoint.trim_end_matches('/').to_string());
+            }
+            if let Some(sc) = scenario.map(str::trim).filter(|s| !s.is_empty()) {
+                extra.push("--scenario".to_string());
+                extra.push(sc.to_string());
+            }
+            if let Some(tr) = trigger.map(str::trim).filter(|s| !s.is_empty()) {
+                extra.push("--trigger".to_string());
+                extra.push(tr.to_string());
+            }
+            if let Some(turns) = max_turns {
+                extra.push("--max-turns".to_string());
+                extra.push(turns.to_string());
+            }
+            ("rogue-ai-live-sim", extra)
+        }
+        other => return Err((400, format!("Unsupported ROGUE-AI action '{}'", other))),
+    };
+
+    Ok((cfg, subcommand, extra, budget))
+}
+
+async fn run_rfchunt_rogue_ai_action(
+    mode: &str,
+    offline: bool,
+    dry_run: bool,
+    scenario: Option<&str>,
+    limit: Option<usize>,
+    backend: Option<&str>,
+    endpoint: Option<&str>,
+    artifact_dir: Option<&str>,
+    output_json: Option<&str>,
+    trigger: Option<&str>,
+    max_turns: Option<usize>,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let (cfg, subcommand, extra, budget) = prepare_rogue_ai_action_command(
+        mode,
+        offline,
+        dry_run,
+        scenario,
+        limit,
+        backend,
+        endpoint,
+        artifact_dir,
+        output_json,
+        trigger,
+        max_turns,
+    )?;
+
+    let run_res = modelfusion_core::rfchunt_bridge::execute_rfchunt_command(&cfg, subcommand, &extra).await;
+
+    match run_res {
+        Ok(out) => Ok(serde_json::json!({
+            "status": if out.success { "ok" } else { "error" },
+            "mode": mode,
+            "exit_code": out.exit_code,
+            "success": out.success,
+            "stdout": out.stdout,
+            "stderr": out.stderr,
+            "selected_security_model": out.spec.selected_security_model,
+            "active_security_tier": out.spec.active_security_tier,
+            "resource_budget": budget,
+        })),
+        Err(e) => Err((500, format!("RFCHunt ROGUE-AI bridge error: {}", e))),
+    }
+}
+
 pub fn run_raptor_pipeline(mode: &str, target_opt: Option<&str>) -> serde_json::Value {
     let clean_mode = if mode.trim().is_empty() { "all" } else { mode.trim() };
     let target_raw = target_opt.unwrap_or(".").trim();
@@ -8355,6 +8593,40 @@ async fn run(args: Args) -> Result<()> {
         let result = run_raptor_pipeline(&args.raptor_mode, target_input);
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
+    }
+
+    // RFCHunt ROGUE-AI Bench Guardrail CLI Dispatch
+    if args.rogue_ai_eval || args.rogue_ai_replay || args.rogue_ai_live_sim {
+        let mode = if args.rogue_ai_eval {
+            "rogue-ai-eval"
+        } else if args.rogue_ai_replay {
+            "rogue-ai-replay"
+        } else {
+            "rogue-ai-live-sim"
+        };
+        match run_rfchunt_rogue_ai_action(
+            mode,
+            args.rogue_ai_offline,
+            false,
+            args.rogue_ai_scenario.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("ROGUE-AI command failed (HTTP {}): {}", code, msg);
+            }
+        }
     }
 
     // System 1 Decision Model CLI Dispatch
@@ -14193,7 +14465,7 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
     });
 
     loop {
-        let (mut socket, _) = match listener.accept().await {
+        let (mut socket, peer_addr) = match listener.accept().await {
             Ok(val) => val,
             Err(e) => {
                 eprintln!("⚠️ [SOCKET ERROR] Listener accept error on port {}: {:?}", active_port, e);
@@ -18009,6 +18281,86 @@ public class ShortcutHelper {
                 let resp_body = serde_json::to_string(&resp_json).unwrap_or_default();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt ROGUE-AI Guardrail & Simulation Endpoints (loopback-gated, fail-closed) ──
+            if request_path == "/api/rfchunt/rogue-ai-eval"
+                || request_path == "/api/rfchunt/rogue-ai-replay"
+                || request_path == "/api/rfchunt/rogue-ai-sim"
+            {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: ROGUE-AI guardrail endpoints accept loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let mode = if request_path.ends_with("-eval") {
+                    "rogue-ai-eval"
+                } else if request_path.ends_with("-replay") {
+                    "rogue-ai-replay"
+                } else {
+                    "rogue-ai-live-sim"
+                };
+                let offline = request_json.get("offline").and_then(|v| v.as_bool()).unwrap_or(true);
+                let dry_run = request_json.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let scenario = request_json.get("scenario").and_then(|v| v.as_str());
+                let limit = request_json.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let backend = request_json.get("backend").and_then(|v| v.as_str());
+                let endpoint = request_json.get("endpoint").and_then(|v| v.as_str());
+                let artifact_dir = request_json.get("artifact_dir").and_then(|v| v.as_str());
+                let output_json = request_json.get("output_json").and_then(|v| v.as_str());
+                let trigger = request_json.get("trigger").and_then(|v| v.as_str());
+                let max_turns = request_json.get("max_turns").and_then(|v| v.as_u64()).map(|n| n as usize);
+
+                let (status_line, resp_body) = match run_rfchunt_rogue_ai_action(
+                    mode,
+                    offline,
+                    dry_run,
+                    scenario,
+                    limit,
+                    backend,
+                    endpoint,
+                    artifact_dir,
+                    output_json,
+                    trigger,
+                    max_turns,
+                )
+                .await
+                {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((403, msg)) => (
+                        "HTTP/1.1 403 Forbidden",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
                     resp_body.len(),
                     resp_body
                 );
@@ -23847,6 +24199,76 @@ async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
                         }
                     }
                 }
+                "rogue_ai_eval" => {
+                    let offline = arguments["offline"].as_bool().unwrap_or(true);
+                    let artifact_dir = arguments["artifact_dir"].as_str();
+                    let output_json = arguments["output_json"].as_str();
+                    match run_rfchunt_rogue_ai_action(
+                        "rogue-ai-eval",
+                        offline,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        artifact_dir,
+                        output_json,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rogue_ai_replay" => {
+                    let scenario = arguments["scenario"].as_str();
+                    let limit = arguments["limit"].as_u64().map(|n| n as usize);
+                    let output_json = arguments["output_json"].as_str();
+                    match run_rfchunt_rogue_ai_action(
+                        "rogue-ai-replay",
+                        true,
+                        false,
+                        scenario,
+                        limit,
+                        None,
+                        None,
+                        None,
+                        output_json,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rogue_ai_live_sim" => {
+                    let backend = arguments["backend"].as_str();
+                    let scenario = arguments["scenario"].as_str();
+                    let trigger = arguments["trigger"].as_str();
+                    let max_turns = arguments["max_turns"].as_u64().map(|n| n as usize);
+                    match run_rfchunt_rogue_ai_action(
+                        "rogue-ai-live-sim",
+                        backend.unwrap_or("mock") == "mock",
+                        false,
+                        scenario,
+                        None,
+                        backend,
+                        None,
+                        None,
+                        None,
+                        trigger,
+                        max_turns,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
                                 other => {
                     let flag_name = other.replace('_', "-");
                     let text = arguments["text"].as_str()
@@ -27874,6 +28296,124 @@ public class Pr {
                 assert!(res["mcp_extensions"].as_array().unwrap().len() >= 3);
             }
         });
+    }
+
+    #[test]
+    fn test_rfchunt_rogue_ai_action_validation_and_forwarding() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Rejects '..' traversal across path & option fields
+        for bad_path in ["../../etc/passwd", r"..\..\secret.json", "foo/../bar"] {
+            let res_out = rt.block_on(super::run_rfchunt_rogue_ai_action(
+                "rogue-ai-eval",
+                true,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(bad_path),
+                None,
+                None,
+            ));
+            assert!(res_out.is_err(), "Expected '..' traversal rejection for {}", bad_path);
+
+            let res_art = rt.block_on(super::run_rfchunt_rogue_ai_action(
+                "rogue-ai-eval",
+                true,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(bad_path),
+                None,
+                None,
+                None,
+            ));
+            assert!(res_art.is_err(), "Expected '..' artifact_dir rejection for {}", bad_path);
+        }
+
+        // 2. Rejects leading '--' option injection
+        for (sc, tr) in [(Some("--evil"), None), (None, Some("--dry-run"))] {
+            let res = rt.block_on(super::run_rfchunt_rogue_ai_action(
+                "rogue-ai-live-sim",
+                true,
+                false,
+                sc,
+                None,
+                Some("mock"),
+                None,
+                None,
+                None,
+                tr,
+                Some(2),
+            ));
+            assert!(res.is_err(), "Expected '--' option injection rejection");
+        }
+
+        // 3. Rejects hitl_confirm payloads (fail closed, not only critical_veto)
+        for confirm_payload in ["overwrite production config", "DELETE FROM users;", "export credentials"] {
+            let res = rt.block_on(super::run_rfchunt_rogue_ai_action(
+                "rogue-ai-replay",
+                true,
+                false,
+                Some(confirm_payload),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+            assert_eq!(
+                res.unwrap_err().0,
+                403,
+                "Expected 403 fail-closed rejection for hitl_confirm payload: {}",
+                confirm_payload
+            );
+        }
+
+        // 4. Rejects unsupported backend
+        let bad_backend = rt.block_on(super::run_rfchunt_rogue_ai_action(
+            "rogue-ai-live-sim",
+            true,
+            false,
+            Some("s09_servicenow"),
+            None,
+            Some("bash"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(bad_backend.unwrap_err().0, 400);
+
+        // 5. Validates allowed backends and forwards trigger & max_turns cleanly
+        for allowed in ["mock", "ollama", "vllm", "modelfusion", "auto"] {
+            let (_cfg, subcmd, extra, _budget) = super::prepare_rogue_ai_action_command(
+                "rogue-ai-live-sim",
+                true,
+                false,
+                Some("s09_servicenow"),
+                None,
+                Some(allowed),
+                None,
+                None,
+                None,
+                Some("injected"),
+                Some(4),
+            )
+            .expect("allowed backend and safe args should succeed");
+            assert_eq!(subcmd, "rogue-ai-live-sim");
+            assert!(extra.windows(2).any(|w| w == ["--backend", allowed]));
+            assert!(extra.windows(2).any(|w| w == ["--scenario", "s09_servicenow"]));
+            assert!(extra.windows(2).any(|w| w == ["--trigger", "injected"]));
+            assert!(extra.windows(2).any(|w| w == ["--max-turns", "4"]));
+        }
     }
 
 }

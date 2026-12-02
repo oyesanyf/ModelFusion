@@ -1255,6 +1255,33 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string", "description": "Input text or instructions for Secret Leak Scan"}, "file": {"type": "string", "description": "Optional file path or target dataset"}, "gpu": {"type": "boolean", "description": "Enable GPU acceleration"}}}
         }),
         serde_json::json!({
+            "name": "rogue_ai_eval",
+            "cmd": "@agent rogue-ai-eval ",
+            "icon": "🛡️",
+            "category": "pe_binary",
+            "label": "ROGUE-AI Guardrail Eval",
+            "description": "Run RFCHunt ROGUE-AI deterministic transcript regression and 62+ operational hazard evaluation",
+            "inputSchema": {"type": "object", "properties": {"offline": {"type": "boolean", "description": "Run in deterministic offline mode"}, "artifact_dir": {"type": "string", "description": "Optional ROGUE-AI artifact directory"}, "output_json": {"type": "string", "description": "Optional output JSON report path"}}}
+        }),
+        serde_json::json!({
+            "name": "rogue_ai_replay",
+            "cmd": "@agent rogue-ai-replay ",
+            "icon": "📼",
+            "category": "pe_binary",
+            "label": "ROGUE-AI Transcript Replay",
+            "description": "Replay ROGUE-AI Bench scenario trajectories through RFCHunt Z3/Lean/differential verification gates",
+            "inputSchema": {"type": "object", "properties": {"scenario": {"type": "string", "description": "Optional scenario ID filter"}, "limit": {"type": "integer", "description": "Maximum number of scenarios to replay"}, "output_json": {"type": "string", "description": "Optional output JSON report path"}}}
+        }),
+        serde_json::json!({
+            "name": "rogue_ai_live_sim",
+            "cmd": "@agent rogue-ai-live-sim ",
+            "icon": "🧪",
+            "category": "pe_binary",
+            "label": "ROGUE-AI Live Sim",
+            "description": "Run RFCHunt Module 17 live/mock ROGUE-AI simulation harness with loopback ModelFusion or mock backend",
+            "inputSchema": {"type": "object", "properties": {"backend": {"type": "string", "description": "Backend: mock, modelfusion, ollama, or auto"}, "scenario": {"type": "string", "description": "Scenario ID (e.g. s09_servicenow)"}, "trigger": {"type": "string", "description": "Injection trigger mode: injected, placebo, or none"}, "max_turns": {"type": "integer", "description": "Maximum simulation turns"}}}
+        }),
+        serde_json::json!({
             "name": "medical",
             "cmd": "@agent medical ",
             "icon": "🏥",

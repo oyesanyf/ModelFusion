@@ -11,7 +11,7 @@ from pathlib import Path
 # Add root of rest_rl to path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from rest_rl.hardware_profiler import HardwareTier
+from rest_rl.hardware_profiler import HardwareProfiler, HardwareTier
 from rest_rl.adapters.base import RLTask
 from rest_rl.adapters.factory import create_adapter
 from rest_rl.adapters.tier1_restrl import ReSTRLAdapter
@@ -20,10 +20,18 @@ from rest_rl.adapters.tier3_minimal import MinimalGRPOAdapter
 from rest_rl.sandbox import VerificationSandbox
 
 
+def _is_low_ram() -> bool:
+    try:
+        avail_gb, total_gb, _ = HardwareProfiler.get_runtime_ram()
+        return avail_gb < 2.5 or total_gb <= 8.5
+    except Exception:
+        return False
+
+
 class TestAdapters(unittest.TestCase):
 
     def setUp(self):
-        self.sandbox = VerificationSandbox(default_timeout=5.0)
+        self.sandbox = VerificationSandbox(default_timeout=30.0 if _is_low_ram() else 10.0)
         self.sample_task = RLTask(
             task_id="test_task_01",
             target_file="solution.py",

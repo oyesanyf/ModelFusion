@@ -239,18 +239,21 @@ class HardwareProfiler:
             except Exception as e:
                 logger.debug("nvidia-smi probe failed: %s", e)
 
-        # 3. Try PyTorch CUDA if nvidia-smi is not available
-        try:
-            import torch
-            if torch.cuda.is_available():
-                device_idx = torch.cuda.current_device()
-                gpu_name = torch.cuda.get_device_name(device_idx)
-                free_bytes, total_bytes = torch.cuda.mem_get_info(device_idx)
-                free_mb = free_bytes / (1024 ** 2)
-                total_mb = total_bytes / (1024 ** 2)
-                return round(free_mb, 1), round(total_mb, 1), gpu_name
-        except Exception as e:
-            logger.debug("PyTorch CUDA check skipped/failed: %s", e)
+        # 3. Try PyTorch CUDA only if already loaded or explicitly permitted
+        if os.environ.get("REST_RL_SKIP_TORCH") != "1" and (
+            "torch" in sys.modules or os.environ.get("REST_RL_ALLOW_TORCH_PROBE") == "1"
+        ):
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    device_idx = torch.cuda.current_device()
+                    gpu_name = torch.cuda.get_device_name(device_idx)
+                    free_bytes, total_bytes = torch.cuda.mem_get_info(device_idx)
+                    free_mb = free_bytes / (1024 ** 2)
+                    total_mb = total_bytes / (1024 ** 2)
+                    return round(free_mb, 1), round(total_mb, 1), gpu_name
+            except Exception as e:
+                logger.debug("PyTorch CUDA check skipped/failed: %s", e)
 
         return 0.0, 0.0, "None / CPU Only"
 
@@ -326,6 +329,53 @@ class HardwareProfiler:
         )
 
     @staticmethod
+    def get_current_os_priority() -> Optional[int]:
+        """Returns the current process scheduling priority / nice value if readable."""
+        try:
+            import psutil
+            return psutil.Process().nice()
+        except Exception:
+            try:
+                if hasattr(os, "nice"):
+                    return os.nice(0)
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def restore_os_priority(prev_priority: Optional[int]) -> bool:
+        """Restores a previously captured process scheduling priority."""
+        if prev_priority is None:
+            return False
+        try:
+            import psutil
+            p = psutil.Process()
+            if sys.platform == "win32":
+                p.nice(prev_priority)
+                return True
+            cur = p.nice()
+            if cur != prev_priority:
+                p.nice(prev_priority)
+            return True
+        except Exception as e:
+            logger.debug("Failed to restore process priority: %s", e)
+            return False
+
+    @staticmethod
+    def _has_nvidia_cuda_candidate() -> bool:
+        """Fast non-blocking check for NVIDIA/CUDA hardware before importing torch."""
+        if os.environ.get("REST_RL_SKIP_TORCH") == "1":
+            return False
+        if "torch" in sys.modules:
+            return True
+        if shutil.which("nvidia-smi"):
+            return True
+        dxgi_res = HardwareProfiler.probe_dxgi_vram()
+        if dxgi_res and "nvidia" in dxgi_res[2].lower():
+            return True
+        return False
+
+    @staticmethod
     def apply_os_throttling() -> bool:
         """
         Enforces low OS scheduling priority so the background daemon does not
@@ -359,8 +409,13 @@ class HardwareProfiler:
     ) -> bool:
         """
         Configures GPU memory caps to prevent starving the host compositor or main IDE window.
+        Avoids cold-importing heavy torch on CPU-only hosts where no NVIDIA/CUDA device exists.
         """
         os.environ["VLLM_GPU_MEMORY_UTILIZATION"] = str(vllm_utilization)
+        if not HardwareProfiler._has_nvidia_cuda_candidate():
+            logger.debug("No NVIDIA CUDA device detected or REST_RL_SKIP_TORCH=1; skipping torch import.")
+            return False
+
         applied = False
         try:
             import torch

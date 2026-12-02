@@ -16,11 +16,15 @@ pub mod rfchunt_bridge;
 pub use orchestrator::{HuggingFaceOrchestrator, OrchestrationResult};
 pub use providers::{create_provider, is_refusal_response, LLMProvider, ModelConfig, ProviderResult};
 pub use fusion_engine::anti_junk_guard::{
-    evaluate_candidate_response, strip_think_blocks, GroundingReport, GuardVerdict,
+    evaluate_candidate_response, evaluate_rogue_ai_guardrails, inspect_rogue_ai_hazards,
+    strip_think_blocks, GroundingReport, GuardVerdict, OperationalHazardReport,
 };
 pub use rfchunt_bridge::{
-    build_rfchunt_command, execute_rfchunt_command, RfcHuntBridgeConfig, RfcHuntCommandSpec,
-    RfcHuntRunOutput, ALLOWED_RFCHUNT_SUBCOMMANDS,
+    build_rfchunt_command, execute_rfchunt_command, is_loopback_endpoint,
+    resolve_rfchunt_entrypoint, resolve_rfchunt_python, resolve_rfchunt_root,
+    resolve_rogue_eval_budget, resolve_rogue_eval_budget_from_memory, run_rogue_ai_eval,
+    run_rogue_ai_live_sim, run_rogue_ai_replay, RfcHuntBridgeConfig, RfcHuntCommandSpec,
+    RfcHuntRunOutput, RogueEvalResourceBudget, ALLOWED_RFCHUNT_SUBCOMMANDS,
 };
 pub use task_handler::ComprehensiveTaskHandler;
 pub use task_processor::UniversalTaskProcessor;

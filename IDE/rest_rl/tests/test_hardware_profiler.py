@@ -65,13 +65,18 @@ class TestHardwareProfiler(unittest.TestCase):
         self.assertEqual(p_constrained.tier, HardwareTier.TIER_3)
 
     def test_os_throttling_and_gpu_caps(self):
-        # Should execute safely without uncaught exception
-        throttled = HardwareProfiler.apply_os_throttling()
-        # On Windows or Linux, returns True or gracefully handles permissions
-        self.assertIsInstance(throttled, bool)
+        # Preserve original priority so test runner is not left in IDLE_PRIORITY_CLASS
+        prev_prio = HardwareProfiler.get_current_os_priority()
+        try:
+            # Should execute safely without uncaught exception
+            throttled = HardwareProfiler.apply_os_throttling()
+            # On Windows or Linux, returns True or gracefully handles permissions
+            self.assertIsInstance(throttled, bool)
 
-        caps = HardwareProfiler.apply_gpu_memory_caps(cuda_fraction=0.4, vllm_utilization=0.3)
-        self.assertIsInstance(caps, bool)
+            caps = HardwareProfiler.apply_gpu_memory_caps(cuda_fraction=0.4, vllm_utilization=0.3)
+            self.assertIsInstance(caps, bool)
+        finally:
+            HardwareProfiler.restore_os_priority(prev_prio)
 
 
 if __name__ == "__main__":

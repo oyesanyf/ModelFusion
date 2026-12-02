@@ -13,8 +13,17 @@ from pathlib import Path
 # Add root of rest_rl to path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from rest_rl.hardware_profiler import HardwareProfiler
 from rest_rl.rest_rl_daemon import RestRLDaemon
 from rest_rl.rest_rl_client import RestRLClient, IdleActivityTracker
+
+
+def _is_low_ram() -> bool:
+    try:
+        avail_gb, total_gb, _ = HardwareProfiler.get_runtime_ram()
+        return avail_gb < 2.5 or total_gb <= 8.5
+    except Exception:
+        return False
 
 
 def find_free_port() -> int:
@@ -28,7 +37,8 @@ class TestIPCAndState(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import tempfile
-        import os
+        cls.low_ram = _is_low_ram()
+        cls._prev_os_priority = HardwareProfiler.get_current_os_priority()
         cls.test_port = find_free_port()
         cls.test_pipe = rf"\\.\pipe\test_hugos_rest_rl_{int(time.time()*1000)}"
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
@@ -38,22 +48,35 @@ class TestIPCAndState(unittest.TestCase):
         cls.daemon.tcp_port = cls.test_port
         cls.daemon.pipe_name = cls.test_pipe
         cls.daemon.initialize()
+        if getattr(cls.daemon, "sandbox", None) is not None:
+            cls.daemon.sandbox.default_timeout = 30.0 if cls.low_ram else max(
+                cls.daemon.sandbox.default_timeout, 10.0
+            )
         cls.daemon.start()
+        # Restore normal priority for test runner so sandbox subprocesses do not starve
+        HardwareProfiler.restore_os_priority(cls._prev_os_priority)
 
         # Give server time to bind
         time.sleep(0.3)
-        cls.client = RestRLClient(port=cls.test_port, pipe_name=cls.test_pipe, timeout=5.0)
+        cls.client = RestRLClient(
+            port=cls.test_port,
+            pipe_name=cls.test_pipe,
+            timeout=15.0 if cls.low_ram else 5.0,
+        )
 
     @classmethod
     def tearDownClass(cls):
-        if cls.daemon:
-            cls.daemon.stop()
-        if hasattr(cls, "temp_db"):
-            try:
-                import os
-                os.unlink(cls.temp_db)
-            except Exception:
-                pass
+        try:
+            if cls.daemon:
+                cls.daemon.stop()
+            if hasattr(cls, "temp_db"):
+                try:
+                    import os
+                    os.unlink(cls.temp_db)
+                except Exception:
+                    pass
+        finally:
+            HardwareProfiler.restore_os_priority(getattr(cls, "_prev_os_priority", None))
 
     def test_01_agent_status(self):
         status = self.client.get_status()
@@ -116,7 +139,7 @@ class TestMult(unittest.TestCase):
         self.client.notify_idle_start()
 
         # Wait for worker loop to pick up and process task
-        max_wait = 20.0
+        max_wait = 120.0 if self.low_ram else 25.0
         start = time.time()
         completed = False
         while time.time() - start < max_wait:
@@ -141,10 +164,11 @@ class TestMult(unittest.TestCase):
         def on_change(new_state: str):
             state_changes.append(new_state)
 
-        # Fast 0.5s debounce for test (prevents TCP RPC roundtrip race)
+        # Fast 0.5s debounce for test (scaled on low RAM to avoid scheduling race)
+        debounce = 3.0 if self.low_ram else 0.5
         tracker = IdleActivityTracker(
             client=self.client,
-            debounce_seconds=0.5,
+            debounce_seconds=debounce,
             on_state_change=on_change,
         )
         tracker.start()
@@ -153,8 +177,10 @@ class TestMult(unittest.TestCase):
             # Initially active
             self.assertFalse(tracker.is_idle)
 
-            # Wait for debounce to fire
-            time.sleep(0.65)
+            # Wait for debounce to fire and state callback to complete
+            deadline = time.time() + (6.0 if self.low_ram else 3.0)
+            while not (tracker.is_idle and "IDLE" in state_changes) and time.time() < deadline:
+                time.sleep(0.05)
             self.assertTrue(tracker.is_idle)
             self.assertIn("IDLE", state_changes)
 
@@ -185,7 +211,7 @@ class TestMult(unittest.TestCase):
         pipe_client = RestRLClient(
             pipe_name=self.test_pipe,
             transport="named_pipe",
-            timeout=3.0,
+            timeout=10.0 if self.low_ram else 3.0,
         )
         status = pipe_client.get_status()
         self.assertTrue(status.get("daemon_running"))
@@ -233,7 +259,7 @@ class TestB(unittest.TestCase):
         # Let daemon run both
         self.client.notify_idle_start()
 
-        max_wait = 25.0
+        max_wait = 240.0 if self.low_ram else 30.0
         start = time.time()
         a_done, b_done = False, False
         while time.time() - start < max_wait:
