@@ -1,9 +1,16 @@
 {
   "mcpServers": {
     "modelfusion": {
-      "command": "d:\\harfile\\ModelFusion\\mcp\\scripts\\run_mcp.bat",
-      "args": [],
-      "description": "ModelFusion Universal Compound Intelligence MCP Server (AutoML, 45+ Tasks, PE Forensics, ReST-RL, Dynamic Ollama Sizing)",
+      "command": "C:\\harfile\\modelfusion\\mcp\\bin\\climcp.exe",
+      "args": [
+        "--mcp",
+        "--db-path",
+        "C:\\harfile\\modelfusion\\IDE\\db\\hf_models.db"
+      ],
+      "env": {
+        "LOCAL_OLLAMA_ENDPOINT": "http://127.0.0.1:11434"
+      },
+      "description": "ModelFusion Universal Compound Intelligence MCP Server (178+ Tools, Local/Abliterated Ollama Routing, PE Forensics, ReST-RL, Dynamic Hardware Sizing)",
       "enabled": true
     }
   }
