@@ -61,6 +61,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pytest psutil
+          if [ -f _rfchunt/requirements.txt ]; then
+            pip install -r _rfchunt/requirements.txt
+          fi
 
       - name: Run ReST-RL Sandbox & Guardrail Unit Tests
         run: |
