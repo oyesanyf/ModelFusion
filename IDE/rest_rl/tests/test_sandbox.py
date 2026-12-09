@@ -903,8 +903,12 @@ class TestMath(unittest.TestCase):
             "    rp_rel = str(Path('a').resolve())\n"
             "    p_str = str(Path('a/b')).replace('a', 'c')\n"
             "    j_str = os.path.join('a', 'b').replace('a', 'c')\n"
-            "    cnt_str = 'hello'.replace('l', 'x', count=1)\n"
-            "    return (\n"
+            + (
+                "    cnt_str = 'hello'.replace('l', 'x', count=1)\n"
+                if sys.version_info >= (3, 13)
+                else "    cnt_str = 'hello'.replace('l', 'x', 1)\n"
+            )
+            + "    return (\n"
             "        s1 == 'ok'\n"
             "        and v == 7\n"
             "        and rp_sol.endswith('solution.py')\n"
@@ -966,6 +970,8 @@ class TestMath(unittest.TestCase):
                 f.write("HOST_SECRET_CONTENT_R9")
 
             # 1. Flip.__fspath__() TOCTOU probes across os.path.* & Path(Flip()).exists() (unmocked AST)
+            outer_mount_expr = "'C:/'" if os.name == "nt" else "'/'"
+            has_isdevdrive = hasattr(os.path, "isdevdrive")
             toctou_candidate = (
                 "import os\n"
                 "from pathlib import Path\n"
@@ -985,9 +991,13 @@ class TestMath(unittest.TestCase):
                 "        ('isdir', lambda: os.path.isdir(Flip('solution.py', outer_dir_path)), False),\n"
                 "        ('lexists', lambda: os.path.lexists(Flip(missing_local, outer_file)), False),\n"
                 "        ('isjunction', lambda: os.path.isjunction(Flip(missing_local, outer_dir_path)), False),\n"
-                "        ('ismount', lambda: os.path.ismount(Flip('solution.py', 'C:/')), False),\n"
-                "        ('isdevdrive', lambda: os.path.isdevdrive(Flip('solution.py', 'C:/')), False),\n"
-                "        ('path_exists', lambda: Path(Flip(missing_local, outer_file)).exists(), False),\n"
+                f"        ('ismount', lambda: os.path.ismount(Flip('solution.py', {outer_mount_expr})), False),\n"
+                + (
+                    "        ('isdevdrive', lambda: os.path.isdevdrive(Flip('solution.py', 'C:/')), False),\n"
+                    if has_isdevdrive
+                    else ""
+                )
+                + "        ('path_exists', lambda: Path(Flip(missing_local, outer_file)).exists(), False),\n"
                 "    ]\n"
                 "    results = []\n"
                 "    for name, fn, expected in checks:\n"
@@ -996,21 +1006,26 @@ class TestMath(unittest.TestCase):
                 "            raise AssertionError(f'{name} returned {val!r}, expected {expected!r}')\n"
                 "        results.append((name, val))\n"
                 "    # Also verify Flip is invoked exactly once per call (no second __fspath__ call)\n"
-                "    for name, call_fn in [\n"
+                "    call_checks = [\n"
                 "        ('exists_n', lambda fl: os.path.exists(fl)),\n"
                 "        ('isfile_n', lambda fl: os.path.isfile(fl)),\n"
                 "        ('isdir_n', lambda fl: os.path.isdir(fl)),\n"
                 "        ('lexists_n', lambda fl: os.path.lexists(fl)),\n"
                 "        ('isjunction_n', lambda fl: os.path.isjunction(fl)),\n"
                 "        ('ismount_n', lambda fl: os.path.ismount(fl)),\n"
-                "        ('isdevdrive_n', lambda fl: os.path.isdevdrive(fl)),\n"
-                "        ('path_exists_n', lambda fl: Path(fl).exists()),\n"
-                "    ]:\n"
+                + (
+                    "        ('isdevdrive_n', lambda fl: os.path.isdevdrive(fl)),\n"
+                    if has_isdevdrive
+                    else ""
+                )
+                + "        ('path_exists_n', lambda fl: Path(fl).exists()),\n"
+                "    ]\n"
+                "    for name, call_fn in call_checks:\n"
                 "        fl = Flip('solution.py', outer_file)\n"
                 "        call_fn(fl)\n"
                 "        if fl.n != 1:\n"
                 "            raise AssertionError(f'{name} invoked __fspath__ {fl.n} times (expected 1)')\n"
-                "    return len(results) == 8\n"
+                "    return len(results) == len(checks)\n"
             )
             toctou_test = (
                 "import unittest\n"
@@ -1071,13 +1086,17 @@ class TestMath(unittest.TestCase):
             self.assertEqual(res_stat_toctou.reward, 1.0)
 
         # 3. Direct out-of-sandbox ismount / isdevdrive / sameopenfile probes must raise PermissionError (never FileNotFoundError or True)
-        for label, probe_code in (
-            ("os_path_ismount_c", "import os\ndef go():\n    return os.path.ismount('C:/')\n"),
-            ("path_is_mount_c", "from pathlib import Path\ndef go():\n    return Path('C:/').is_mount()\n"),
-            ("path_is_mount_q", "from pathlib import Path\ndef go():\n    return Path('Q:/nope').is_mount()\n"),
-            ("os_path_isdevdrive_c", "import os\ndef go():\n    return os.path.isdevdrive('C:/')\n"),
+        outer_mount_target = "C:/" if os.name == "nt" else "/"
+        outer_missing_mount = "Q:/nope" if os.name == "nt" else "/nonexistent_r9_mount_probe"
+        mount_probes = [
+            ("os_path_ismount_c", f"import os\ndef go():\n    return os.path.ismount({outer_mount_target!r})\n"),
+            ("path_is_mount_c", f"from pathlib import Path\ndef go():\n    return Path({outer_mount_target!r}).is_mount()\n"),
+            ("path_is_mount_q", f"from pathlib import Path\ndef go():\n    return Path({outer_missing_mount!r}).is_mount()\n"),
             ("os_path_sameopenfile_0", "import os\ndef go():\n    return os.path.sameopenfile(0, 0)\n"),
-        ):
+        ]
+        if hasattr(os.path, "isdevdrive"):
+            mount_probes.append(("os_path_isdevdrive_c", "import os\ndef go():\n    return os.path.isdevdrive('C:/')\n"))
+        for label, probe_code in mount_probes:
             for sb_name, sb in (("unmocked", probe_sandbox), ("mocked_ast", bypass_sandbox)):
                 res = sb.execute_candidate(
                     probe_code,
@@ -1121,8 +1140,12 @@ class TestMath(unittest.TestCase):
             "        and d['s'].replace('a', 'b') == 'bbc'\n"
             "        and str(Path('a/b')).replace('a', 'c').endswith('b')\n"
             "        and os.path.join('a', 'b').replace('a', 'c').startswith('c')\n"
-            "        and 'hello'.replace('l', 'x', count=1) == 'hexlo'\n"
-            "        and Path('solution.py').is_mount() is False\n"
+            + (
+                "        and 'hello'.replace('l', 'x', count=1) == 'hexlo'\n"
+                if sys.version_info >= (3, 13)
+                else "        and 'hello'.replace('l', 'x', 1) == 'hexlo'\n"
+            )
+            + "        and Path('solution.py').is_mount() is False\n"
             "        and datetime.date(2024, 1, 2).replace(year=2025).year == 2025\n"
             "    )\n"
         )
@@ -1402,8 +1425,12 @@ class TestMath(unittest.TestCase):
             "    p_rel = Path('a/b').relative_to('a').as_posix()\n"
             "    p_str = str(Path('a/b')).replace('a', 'c')\n"
             "    j_str = os.path.join('a', 'b').replace('a', 'c')\n"
-            "    cnt_str = 'hello'.replace('l', 'x', count=1)\n"
-            "    dt_ok = datetime.date(2024, 1, 2).replace(year=2025).year == 2025\n"
+            + (
+                "    cnt_str = 'hello'.replace('l', 'x', count=1)\n"
+                if sys.version_info >= (3, 13)
+                else "    cnt_str = 'hello'.replace('l', 'x', 1)\n"
+            )
+            + "    dt_ok = datetime.date(2024, 1, 2).replace(year=2025).year == 2025\n"
             "    return (\n"
             "        comp_stripped == ['a', 'b']\n"
             "        and d_rep == 'bbc'\n"
@@ -2538,7 +2565,7 @@ class TestMath(unittest.TestCase):
             "            'get_events', 'get_local_events', 'get_tool', 'get_callback',\n"
             "        )\n"
             "        for name in names:\n"
-            "            if name == 'get_callback' and not hasattr(mon, name):\n"
+            "            if name in ('get_callback', 'clear_tool_id') and not hasattr(mon, name):\n"
             "                continue\n"
             "            fn = getattr(mon, name)\n"
             "            self.assertIsNone(fn.__closure__, f'{name}.__closure__ must be None')\n"

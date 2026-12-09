@@ -94,7 +94,7 @@ class ASTValidator(ast.NodeVisitor):
     """
 
     _FALLBACK_STDLIB_MODULES = frozenset({
-        "abc", "array", "asyncio", "base64", "binascii", "bisect", "builtins",
+        "abc", "annotationlib", "array", "asyncio", "base64", "binascii", "bisect", "builtins",
         "calendar", "cmath", "code", "codecs", "codeop", "collections",
         "concurrent", "contextlib", "copy", "cProfile", "csv", "ctypes",
         "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis", "doctest",
@@ -113,7 +113,7 @@ class ASTValidator(ast.NodeVisitor):
         "urllib", "uuid", "warnings", "weakref", "webbrowser", "winreg",
         "xmlrpc", "zipfile", "zipimport", "zlib", "zoneinfo",
     })
-    _STDLIB_MODULES = frozenset(getattr(sys, "stdlib_module_names", ())) or _FALLBACK_STDLIB_MODULES
+    _STDLIB_MODULES = frozenset(getattr(sys, "stdlib_module_names", ())) | _FALLBACK_STDLIB_MODULES
 
     ALLOWED_STDLIB_MODULES = frozenset({
         "__future__",
@@ -250,6 +250,9 @@ class ASTValidator(ast.NodeVisitor):
     }
 
     FORBIDDEN_MODULE_REEXPORTS = frozenset({
+        "ABCMeta",
+        "EnumMeta",
+        "EnumType",
         "os",
         "sys",
         "io",
@@ -295,6 +298,8 @@ class ASTValidator(ast.NodeVisitor):
     })
 
     FORBIDDEN_THIRD_PARTY_MODULES = frozenset({
+        "anyio",
+        "trio",
         "requests",
         "httpx",
         "aiohttp",
@@ -4169,7 +4174,7 @@ def _main():
                     is_namedtuple_imm = (real_imm == safe_collections_file and imm_name == "namedtuple")
                     is_allowed_imm = bool(
                         is_namedtuple_imm
-                        or (real_imm == safe_dataclasses_file and imm_name == "add_fns_to_class")
+                        or (real_imm == safe_dataclasses_file and imm_name in ("add_fns_to_class", "_create_fn"))
                         or _is_within(real_imm, safe_re_dir)
                         or _is_within(real_imm, safe_unittest_dir)
                         or (runner_type == "pytest" and any(_is_within(real_imm, d) for d in safe_pytest_dirs))
