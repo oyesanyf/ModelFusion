@@ -300,6 +300,12 @@ class ASTValidator(ast.NodeVisitor):
     FORBIDDEN_THIRD_PARTY_MODULES = frozenset({
         "anyio",
         "trio",
+        "pip",
+        "pytest",
+        "mcp",
+        "z3",
+        "semgrep",
+        "certifi",
         "requests",
         "httpx",
         "aiohttp",
@@ -4008,6 +4014,7 @@ def _main():
         real_devnull = _orig_realpath(_orig_abspath(os.devnull))
         safe_collections_file = _orig_realpath(os.path.join(real_stdlib, "collections", "__init__.py"))
         safe_dataclasses_file = _orig_realpath(os.path.join(real_stdlib, "dataclasses.py"))
+        safe_inspect_file = _orig_realpath(os.path.join(real_stdlib, "inspect.py"))
         safe_enum_file = _orig_realpath(os.path.join(real_stdlib, "enum.py"))
         safe_typing_file = _orig_realpath(os.path.join(real_stdlib, "typing.py"))
         safe_annotationlib_file = _orig_realpath(os.path.join(real_stdlib, "annotationlib.py"))
@@ -5944,6 +5951,44 @@ def _main():
         _tok_delattr = _vault_add(_orig_delattr)
         _tok_vars = _vault_add(_orig_vars)
 
+        def _is_dataclasses_inspect_get_annotations():
+            nonlocal _frame_check_depth
+            if _orig_sys_getframe is None:
+                return False
+            _frame_check_depth += 1
+            try:
+                try:
+                    frame = _orig_sys_getframe(2)
+                except Exception:
+                    return False
+                if frame is None or frame.f_code.co_name != "get_annotations":
+                    return False
+                if frame.f_locals.get("eval_str", False):
+                    return False
+                try:
+                    if _orig_realpath(_orig_abspath(frame.f_code.co_filename or "")) != safe_inspect_file:
+                        return False
+                except Exception:
+                    return False
+                cur = frame.f_back
+                while cur is not None:
+                    cfn = cur.f_code.co_filename or ""
+                    if _is_candidate_file(cfn):
+                        return False
+                    if cfn and not cfn.startswith("<"):
+                        try:
+                            if (
+                                _orig_realpath(_orig_abspath(cfn)) == safe_dataclasses_file
+                                and cur.f_code.co_name == "_process_class"
+                            ):
+                                return True
+                        except Exception:
+                            pass
+                    cur = cur.f_back
+                return False
+            finally:
+                _frame_check_depth -= 1
+
         def _guarded_getattr(obj, name, *default):
             if len(default) > 1:
                 return _call_vault_fast(_vault_seal, _tok_getattr, obj, name, *default)
@@ -5951,6 +5996,13 @@ def _main():
             _is_core_prot = isinstance(obj, _PROTECTED_READ_TYPES) or _is_sandbox_wrapper(obj)
             _is_forb_raw = _is_forbidden_raw_callable(obj)
             if (_is_forb_name or _is_core_prot or _is_forb_raw) and _is_candidate_frame():
+                if (
+                    not _is_core_prot
+                    and not _is_forb_raw
+                    and name == "__globals__"
+                    and _is_dataclasses_inspect_get_annotations()
+                ):
+                    return default[0] if default else None
                 if (
                     not _is_core_prot
                     and (not _is_forb_name or name in _STDLIB_ALLOWED_DUNDER_ATTRS)
