@@ -434,7 +434,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    rfchunt_root = resolve_rfchunt_root(ns.rfchunt_root)
+    rfchunt_root = resolve_rfchunt_root(ns.rfchunt_root).resolve()
     entry = rfchunt_root / "rfc_hunt_swarm.py"
     if not entry.is_file():
         print(f"[ERROR] RFCHunt entrypoint not found: {entry}", file=sys.stderr)
@@ -448,7 +448,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if active_subcommand == "rogue-ai-eval":
             forwarded.append("--offline")
     if ns.output_json and "--output-json" not in forwarded:
-        forwarded.extend(["--output-json", ns.output_json])
+        out_path = Path(ns.output_json).expanduser()
+        if not out_path.is_absolute():
+            out_path = (Path.cwd() / out_path).resolve()
+        forwarded.extend(["--output-json", str(out_path)])
     if ns.scenario and "--scenario" not in forwarded:
         forwarded.extend(["--scenario", ns.scenario])
     if ns.limit is not None and "--limit" not in forwarded:
