@@ -6146,6 +6146,40 @@ const TOOL_SAMPLE_REGISTRY = {
     options: [],
     examples: ['@agent job-application Senior Rust Engineer remote']
   },
+  'hackerone-interactive': {
+    id: 'hackerone-interactive',
+    name: 'HackerOne Interactive Bug Bounty Assistant (RFCHunt + HITL)',
+    category: 'computer_use',
+    icon: '🛡️',
+    architecture: 'RFCHunt MCP Draft Validation + UI-TARS Browser Grounding & Strict HITL/CAPTCHA Gate',
+    purpose: 'Process HackerOne scope inspection, inbox triage, RFCHunt staged draft population, and HITL-approved report submission with strict CAPTCHA/Turnstile/2FA pause gates.',
+    inputFormat: 'Program handle, HackerOne URL, action (inspect_scope | check_inbox | stage_draft | submit_approved_draft), and optional staged draft JSON path.',
+    directives: [
+      { cmd: '@agent hackerone-interactive <program> [action] [draft.json]', desc: 'Launch interactive HackerOne HITL workspace grounded on RFCHunt staged drafts', example: '@agent hackerone-interactive github stage_draft reports/hackerone/draft.json' },
+      { cmd: '@agent hackerone <program> inspect_scope', desc: 'Inspect HackerOne program scope, max severities, and policy rules' },
+      { cmd: '@agent hackerone check_inbox', desc: 'Triage HackerOne inbox report statuses with HITL controls' }
+    ],
+    options: ['inspect_scope', 'check_inbox', 'stage_draft', 'submit_approved_draft'],
+    examples: [
+      '@agent hackerone-interactive github stage_draft',
+      '@agent hackerone-interactive stripe inspect_scope',
+      '@agent hackerone-interactive check_inbox'
+    ]
+  },
+  'hackerone': {
+    id: 'hackerone-interactive',
+    name: 'HackerOne Interactive Bug Bounty Assistant (RFCHunt + HITL)',
+    category: 'computer_use',
+    icon: '🛡️',
+    architecture: 'RFCHunt MCP Draft Validation + UI-TARS Browser Grounding & Strict HITL/CAPTCHA Gate',
+    purpose: 'Interactive HackerOne bug bounty workflow integrated with RFCHunt MCP and Computer Use.',
+    inputFormat: 'Program handle, action, or HackerOne URL.',
+    directives: [
+      { cmd: '@agent hackerone <program> [action]', desc: 'Open interactive HackerOne Computer Use HITL workspace' }
+    ],
+    options: [],
+    examples: ['@agent hackerone github stage_draft']
+  },
 
   // Tabular Data & Spreadsheets (Menu 4)
   'acdso': {
@@ -6439,7 +6473,7 @@ const CATEGORY_KEYWORDS = {
   'compliance': ['compliance', 'regulatory', 'agreement', 'agreements', 'cuad', 'cuad-bert', 'pile-of-law'],
   'sentiment': ['sentiment', 'emotion', 'emotions', 'goemotions', 'sst2', 'moderation', 'toxic', 'toxicity', 'safety', 'mood', 'feeling'],
   'code': ['code', 'security', 'sast', 'vuln', 'vulnerability', 'vulnerabilities', 'ast', 'transpile', 'dockerfile', 'owasp', 'secret', 'secrets', 'graph-index', 'graph', 'pii-scan', 'vuln-scan', 'api-docs'],
-  'computer_use': ['computer_use', 'computer-use', 'computer', 'os', 'desktop', 'ui-tars', 'uitars', 'grounding', 'mouse', 'keyboard', 'screen-grounding', 'desktop-click', 'desktop-type', 'desktop-scroll', 'click', 'type', 'scroll', 'shopping', 'ticket-booking', 'exam-solver', 'map-directions', 'apply-jobs', 'apply_jobs', 'apply-job', 'jobs', 'job-application'],
+  'computer_use': ['computer_use', 'computer-use', 'computer', 'os', 'desktop', 'ui-tars', 'uitars', 'grounding', 'mouse', 'keyboard', 'screen-grounding', 'desktop-click', 'desktop-type', 'desktop-scroll', 'click', 'type', 'scroll', 'shopping', 'ticket-booking', 'exam-solver', 'map-directions', 'apply-jobs', 'apply_jobs', 'apply-job', 'jobs', 'job-application', 'hackerone', 'hackerone-interactive', 'h1-interactive', 'h1-draft', 'h1-submit', 'bugbounty-interactive'],
   'tabular': ['tabular', 'data', 'spreadsheets', 'spreadsheet', 'csv', 'excel', 'xlsx', 'parquet', 'acdso', 'automl', 'timeseries', 'eda', 'dataanalyst', 'datascience', 'predict', 'decision'],
   'deep_research': ['deep_research', 'deep-research', 'ai-scientist', 'ai_scientist', 'agsci', 'agsci-run', 'agsci-draft', 'agsci-investigate', 'agsci-ablations', 'agsci-posthoc', 'agsci-paper', 'sakana', 'sakanaai', 'the-agentic-scientist', 'scientific-discovery'],
   'finance': ['finance', 'markets', 'market', 'sec', '10-k', '10k', 'valuation', 'dcf', 'finbert', 'fingpt', 'stock', 'stocks', 'equity', 'chronos', 'patchtst', 'llama-fin', 'qwen-finance'],
@@ -17739,7 +17773,7 @@ MANDATORY STYLOMETRIC LAWS:
 
     // 5. Detect long-form intent
     const isBookingOrShopping = /\b(book|reserve)\s+(?:me\s+)?(?:a\s+)?(flight|hotel|ticket|room|table|ride|cab|airbnb|seats?|trips?|passes?)\b/i.test(text) ||
-      /^(?:@agent\s+)?(?:ticket-booking|ticket|tickets|flight-booking|flight|flights|book-ticket|book-flight|shopping|computer-use|exam-solver|map-directions|screen-grounding|apply-jobs)\b/i.test(text) ||
+      /^(?:@agent\s+)?(?:ticket-booking|ticket|tickets|flight-booking|flight|flights|book-ticket|book-flight|shopping|computer-use|exam-solver|map-directions|screen-grounding|apply-jobs|hackerone-interactive|hackerone|h1-interactive|h1-draft|h1-submit|bugbounty-interactive)\b/i.test(text) ||
       /\b(tickets?|flights?|shopping|compare\s+prices?|airfare|hotels?)\b/i.test(text) ||
       /\b(?:from\s+[A-Za-z0-9\s,.-]+?\s+to\s+[A-Za-z0-9\s,.-]+)\b/i.test(text);
     const hasLongFormKeywords = !isBookingOrShopping && (
@@ -17812,7 +17846,7 @@ MANDATORY STYLOMETRIC LAWS:
     const isPureImageCmd = regexResult.taskType === 'image' && /^[@\/]/.test(text);
     const isPureContinuation = CONTINUATION_CMD_REGEX.test(text) && text.length < 35;
     const isToolOrDirective = /^[@\/]/.test(text) ||
-      /^(?:@agent\s+|@|\/)?(?:classify|sentiment|moderation|topic|finance|legal|science|exam-solver|computer-use|ui-tars|screen-grounding|desktop-click|desktop-type|desktop-scroll|shopping|ticket-booking|map-directions|apply-jobs|applyjobs|apply-job|job-application|jobapplication|jobs|career-ops|summarize|audit|pe|security|watermark|humanize|translate|rest-rl|restrl|benchmark|sys[-_ ]?info|help|clear|cls|reset)\b/i.test(text);
+      /^(?:@agent\s+|@|\/)?(?:classify|sentiment|moderation|topic|finance|legal|science|exam-solver|computer-use|ui-tars|screen-grounding|desktop-click|desktop-type|desktop-scroll|shopping|ticket-booking|map-directions|apply-jobs|applyjobs|apply-job|job-application|jobapplication|jobs|career-ops|hackerone-interactive|hackerone|h1-interactive|h1-draft|h1-submit|bugbounty-interactive|summarize|audit|pe|security|watermark|humanize|translate|rest-rl|restrl|benchmark|sys[-_ ]?info|help|clear|cls|reset)\b/i.test(text);
     const hasExplicitSizing = regexResult.targetPages > 0 || regexResult.targetChapters > 0 || regexResult.targetWords > 0;
     const hasAmbiguousKeywords = /\b(page|pages|chapter|chapters|book|novel|essay|continue|keep\s*going|next\s*part|more|boost|deep|length|section|parts|thinking|reasoning)\b/i.test(text);
 
@@ -21677,7 +21711,7 @@ Respond with ONLY a valid JSON object matching this schema:
     if (!text) return { isLongFormWriting: false };
 
     // Explicit exclusion guard: ticket booking, travel, computer use, and direct requests are NEVER long-form writing!
-    if (/^(?:@agent\s+)?(?:ticket-booking|ticket|tickets|flight-booking|flight|flights|book-ticket|book-flight|exam-solver|map-directions|shopping|computer-use|ui-tars|screen-grounding|desktop-click|desktop-type|desktop-scroll|apply-jobs|applyjobs|apply-job|job-application|jobs|career-ops)\b/i.test(text) ||
+    if (/^(?:@agent\s+)?(?:ticket-booking|ticket|tickets|flight-booking|flight|flights|book-ticket|book-flight|exam-solver|map-directions|shopping|computer-use|ui-tars|screen-grounding|desktop-click|desktop-type|desktop-scroll|apply-jobs|applyjobs|apply-job|job-application|jobs|career-ops|hackerone-interactive|hackerone|h1-interactive|h1-draft|h1-submit|bugbounty-interactive)\b/i.test(text) ||
         /\b(?:book|reserve)\s+(?:me\s+)?(?:a\s+)?(?:tickets?|flights?|hotels?|seats?|trips?|passes?|cabs?|rooms?|tables?)\b/i.test(text) ||
         /\b(?:from\s+[A-Za-z0-9\s,.-]+?\s+to\s+[A-Za-z0-9\s,.-]+)\b/i.test(text)) {
       return { isLongFormWriting: false };
@@ -23721,7 +23755,7 @@ ${attachmentContext ? attachmentContext + '\n\n' : ''}Instructions:
         return;
       }
       // Check if cleanGoal targets ticket booking, travel, or any autonomous computer use tool
-      if (/^(?:@agent\s+)?(?:ticket-booking|ticket|tickets|flight-booking|flight|flights|book-ticket|book-flight|book\s+(?:tickets?|flights?|a\s+flight|a\s+ticket|me\s+(?:a\s+)?(?:ticket|flight))|exam-solver|map-directions|shopping|computer-use|ui-tars|screen-grounding|desktop-click|desktop-type|desktop-scroll|apply-jobs|applyjobs|apply-job|job-application|jobapplication|jobs|career-ops)\b/i.test(cleanGoal) ||
+      if (/^(?:@agent\s+)?(?:ticket-booking|ticket|tickets|flight-booking|flight|flights|book-ticket|book-flight|book\s+(?:tickets?|flights?|a\s+flight|a\s+ticket|me\s+(?:a\s+)?(?:ticket|flight))|exam-solver|map-directions|shopping|computer-use|ui-tars|screen-grounding|desktop-click|desktop-type|desktop-scroll|apply-jobs|applyjobs|apply-job|job-application|jobapplication|jobs|career-ops|hackerone-interactive|hackerone|h1-interactive|h1-draft|h1-submit|bugbounty-interactive)\b/i.test(cleanGoal) ||
           /^(?:computer\s+use|ui\s+tars|exam\s+solver|map\s+directions|screen\s+grounding|desktop\s+(?:click|type|scroll)|apply\s+(?:for\s+)?(?:a\s+)?jobs?)\b/i.test(cleanGoal) ||
           /^(?:book|reserve)\s+(?:me\s+)?(?:a\s+)?(?:tickets?|flights?|seats?|trips?|passes?|cabs?|rooms?|hotels?)\b/i.test(cleanGoal) ||
           /\b(?:book|reserve)\s+(?:me\s+)?(?:a\s+)?(?:tickets?|flights?)\b/i.test(cleanGoal)) {
@@ -27455,6 +27489,48 @@ Analyze the temporal progression across the sampled video keyframes, describing 
   function resolveNaturalLanguageNavUrl(goal, targetNavUrl = '') {
     if (!goal || typeof goal !== 'string') return '';
     const cleanGoal = goal.replace(/^(?:@agent\s+[\w-]+(?::|\s+)|\/agent\s+[\w-]+(?::|\s+)|please\s+|can\s+you\s+|i\s+want\s+to\s+|help\s+me\s+)/i, '').trim();
+
+    // 0. HackerOne Interactive Bug Bounty Routing (RFCHunt + HITL)
+    if (/(?:hackerone|hacker1|h1[-_ ]?interactive|h1[- ]?draft|h1[- ]?submit|bugbounty[- ]?interactive|bb_browser_handoff)/i.test(goal) || (typeof targetNavUrl === 'string' && /hackerone\.com/i.test(targetNavUrl))) {
+      const explicitH1Url = cleanGoal.match(/https?:\/\/(?:www\.)?hackerone\.com\/[^\s"']+/i);
+      if (explicitH1Url) return explicitH1Url[0];
+      const lowerH1 = cleanGoal.toLowerCase();
+      const h1Action = /(?:submit_approved_draft|submit\s+report|submit\s+draft)/i.test(lowerH1)
+        ? 'submit_approved_draft'
+        : /(?:check_inbox|\binbox\b|\/bugs\b|\btriage\b)/i.test(lowerH1)
+          ? 'check_inbox'
+          : /(?:inspect_scope|\bscope\b|\bpolicy\b)/i.test(lowerH1)
+            ? 'inspect_scope'
+            : 'stage_draft';
+      const handleParamMatch = cleanGoal.match(/(?:program|handle|--program)=([A-Za-z0-9_-]{2,64})/i);
+      let h1Handle = handleParamMatch ? handleParamMatch[1] : '';
+      if (!h1Handle) {
+        const stopH1 = new Set([
+          'process', 'hackerone', 'hacker1', 'interactive', 'workflow', 'for', 'on', 'to', 'the',
+          'a', 'an', 'in', 'with', 'program', 'handle', 'action', 'inspect', 'scope', 'check',
+          'inbox', 'stage', 'draft', 'submit', 'approved', 'report', 'reports', 'triage', 'rfchunt',
+          'bugbounty', 'bug', 'bounty', 'computer', 'use', 'and', 'review', 'staged', 'drafts',
+          'pause', 'at', 'hitl', 'captcha', 'gates', 'inspect_scope', 'check_inbox', 'stage_draft',
+          'submit_approved_draft', 'hackerone-interactive', 'h1-interactive', 'h1-draft', 'h1-submit',
+          'bugbounty-interactive'
+        ]);
+        const tokens = cleanGoal.split(/\s+/);
+        for (const rawTok of tokens) {
+          const tok = rawTok.replace(/^["',;:]+|["',;:]+$/g, '');
+          if (/^[A-Za-z0-9_-]{2,64}$/.test(tok) && !stopH1.has(tok.toLowerCase()) && !/\.json$/i.test(tok)) {
+            h1Handle = tok;
+            break;
+          }
+        }
+      }
+      if (h1Action === 'check_inbox') return 'https://hackerone.com/bugs';
+      if (h1Handle) {
+        return h1Action === 'inspect_scope'
+          ? `https://hackerone.com/${encodeURIComponent(h1Handle)}`
+          : `https://hackerone.com/${encodeURIComponent(h1Handle)}/reports/new?type=team&report_type=vulnerability`;
+      }
+      return 'https://hackerone.com/bugs';
+    }
 
     // 1. Map Directions & Navigation Routing
     if (/(?:directions?|routes?|navigate|navigation|maps?|drive|transit|walk|distance|bicycling|bike)\b/i.test(cleanGoal)) {
@@ -33725,6 +33801,300 @@ ${escapeHtml(state.phases.paper.abstract)}
   window.detectCaptchaOrTwoFactor = detectCaptchaOrTwoFactor;
   window.buildHitlCaptchaOr2FaGateHtml = buildHitlCaptchaOr2FaGateHtml;
   window.confirmCaptchaOr2FaGate = confirmCaptchaOr2FaGate;
+  // ── HackerOne Interactive Computer Use & RFCHunt HITL Workspace ──────────────────────
+  var activeHackerOneContext = null;
+  if (typeof window !== 'undefined') window.activeHackerOneContext = activeHackerOneContext;
+
+  function parseHackerOneInteractiveGoal(goal = '', targetUrl = '', docOrHtml = null, draftOverride = null) {
+    const cleanGoal = String(goal || '').trim();
+    const lowerGoal = cleanGoal.toLowerCase();
+
+    const action = /(?:submit_approved_draft|submit\s+report|submit\s+draft)/i.test(lowerGoal)
+      ? 'submit_approved_draft'
+      : /(?:check_inbox|\binbox\b|\/bugs\b|\btriage\b)/i.test(lowerGoal)
+        ? 'check_inbox'
+        : /(?:inspect_scope|\bscope\b|\bpolicy\b)/i.test(lowerGoal)
+          ? 'inspect_scope'
+          : 'stage_draft';
+
+    let programHandle = '';
+    const urlStr = String(targetUrl || '').trim();
+    const urlHandleMatch = urlStr.match(/hackerone\.com\/([A-Za-z0-9_-]{2,64})(?:\/|$|\?)/i);
+    if (urlHandleMatch && !/^(?:bugs|reports|hacktivity|directory|users)$/i.test(urlHandleMatch[1])) {
+      programHandle = urlHandleMatch[1];
+    }
+    if (!programHandle) {
+      const paramMatch = cleanGoal.match(/(?:program|handle|--program)=([A-Za-z0-9_-]{2,64})/i);
+      if (paramMatch) programHandle = paramMatch[1];
+    }
+    if (!programHandle) {
+      const stopWords = new Set([
+        'process', 'hackerone', 'hacker1', 'interactive', 'workflow', 'for', 'on', 'to', 'the',
+        'a', 'an', 'in', 'with', 'program', 'handle', 'action', 'inspect', 'scope', 'check',
+        'inbox', 'stage', 'draft', 'submit', 'approved', 'report', 'reports', 'triage', 'rfchunt',
+        'bugbounty', 'bug', 'bounty', 'computer', 'use', 'and', 'review', 'staged', 'drafts',
+        'pause', 'at', 'hitl', 'captcha', 'gates', 'inspect_scope', 'check_inbox', 'stage_draft',
+        'submit_approved_draft', 'hackerone-interactive', 'h1-interactive', 'h1-draft', 'h1-submit',
+        'bugbounty-interactive'
+      ]);
+      for (const rawTok of cleanGoal.split(/\s+/)) {
+        const tok = rawTok.replace(/^["',;:]+|["',;:]+$/g, '');
+        if (/^[A-Za-z0-9_-]{2,64}$/.test(tok) && !stopWords.has(tok.toLowerCase()) && !/\.json$/i.test(tok)) {
+          programHandle = tok;
+          break;
+        }
+      }
+    }
+
+    let stagedDraftPath = '';
+    const draftParam = cleanGoal.match(/(?:draft|--draft|staged_draft_path)=([^\s"']+)/i);
+    if (draftParam) {
+      stagedDraftPath = draftParam[1];
+    } else {
+      const jsonTok = cleanGoal.match(/([^\s"']+\.json)/i);
+      if (jsonTok) stagedDraftPath = jsonTok[1];
+    }
+
+    const resolvedUrl = urlStr && /^https:\/\/(?:www\.)?hackerone\.com\//i.test(urlStr)
+      ? urlStr
+      : (action === 'check_inbox'
+        ? 'https://hackerone.com/bugs'
+        : programHandle
+          ? (action === 'inspect_scope'
+            ? `https://hackerone.com/${encodeURIComponent(programHandle)}`
+            : `https://hackerone.com/${encodeURIComponent(programHandle)}/reports/new?type=team&report_type=vulnerability`)
+          : 'https://hackerone.com/bugs');
+
+    const captchaCheck = detectCaptchaOrTwoFactor(docOrHtml, resolvedUrl);
+    const htmlStr = typeof docOrHtml === 'string'
+      ? docOrHtml
+      : (docOrHtml && docOrHtml.documentElement ? docOrHtml.documentElement.innerHTML : '');
+    const loginDetected = /(?:sign\s*in\s+to\s+hackerone|users\/sign_in|two[- ]factor\s+authentication|verify\s+you\s+are\s+human)/i.test(htmlStr);
+
+    const draft = Object.assign({
+      status: 'pending_rfchunt_stage',
+      asset: programHandle ? `https://${programHandle}.com` : '',
+      weakness_cwe: '',
+      severity_rating: 'Medium',
+      title: '',
+      vulnerability_information: '',
+      impact: '',
+      poc_verified: false,
+      quality_gate_issues: []
+    }, draftOverride && typeof draftOverride === 'object' ? draftOverride : {});
+
+    return {
+      platform: 'hackerone',
+      programHandle: programHandle || 'inbox',
+      action,
+      targetUrl: resolvedUrl,
+      stagedDraftPath,
+      captchaDetected: Boolean(captchaCheck && captchaCheck.detected),
+      captchaType: (captchaCheck && captchaCheck.type) || (loginDetected ? 'HackerOne Login / 2FA' : ''),
+      captchaReason: (captchaCheck && captchaCheck.reason) || (loginDetected ? 'Authenticated HackerOne session required' : ''),
+      loginDetected,
+      draft,
+      hitlInvariants: [
+        'Never bypass Cloudflare Turnstile, CAPTCHA, 2FA, or login gates.',
+        'Pace live submissions to 1-2 verified reports/day on new accounts.',
+        'Verify poc_verified === true (verbatim Linux PoC transcript) before final submission.',
+        'Explicit human confirmation required before clicking Create Draft or Submit Report.'
+      ]
+    };
+  }
+
+  function buildHitlHackerOneWorkspaceHtml(h1Context, goal = '') {
+    const ctx = h1Context && typeof h1Context === 'object'
+      ? h1Context
+      : parseHackerOneInteractiveGoal(goal || '');
+    activeHackerOneContext = ctx;
+    if (typeof window !== 'undefined') window.activeHackerOneContext = ctx;
+
+    const draft = ctx.draft || {};
+    const pocVerified = Boolean(draft.poc_verified);
+    const actionLabel = String(ctx.action || 'stage_draft').toUpperCase().replace(/_/g, ' ');
+    const captchaGateBanner = (ctx.captchaDetected || ctx.loginDetected)
+      ? buildHitlCaptchaOr2FaGateHtml({
+          type: ctx.captchaType || 'Cloudflare Turnstile / Login Gate',
+          reason: ctx.captchaReason || 'Human verification required on HackerOne',
+          company: `HackerOne (${ctx.programHandle || 'portal'})`,
+          url: ctx.targetUrl
+        })
+      : '';
+
+    const pocBadgeStyle = pocVerified
+      ? 'background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45);'
+      : 'background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45);';
+    const pocBadgeText = pocVerified
+      ? '✅ poc_verified: TRUE (Linux PoC Attached)'
+      : '⚠️ poc_verified: FALSE (Final Submit Locked)';
+
+    const submitDisabledAttr = pocVerified ? '' : 'disabled title="Requires poc_verified === true via rfchunt bb_run_linux_poc + bb_stage_hackerone_draft"';
+    const submitBtnStyle = pocVerified
+      ? 'background: #10b981; border: none; color: #fff; padding: 6px 14px; border-radius: 4px; font-size: 11.5px; font-weight: 600; cursor: pointer;'
+      : 'background: rgba(148, 163, 184, 0.2); border: 1px solid rgba(148, 163, 184, 0.35); color: #94a3b8; padding: 6px 14px; border-radius: 4px; font-size: 11.5px; font-weight: 600; cursor: not-allowed;';
+
+    const issues = Array.isArray(draft.quality_gate_issues) ? draft.quality_gate_issues : [];
+    const issuesHtml = issues.length > 0
+      ? `<div style="background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 5px; padding: 8px 10px; margin-bottom: 10px; font-size: 11px; color: #fca5a5;">
+           <strong>RFCHunt Quality Gate Warnings (${issues.length}):</strong>
+           <ul style="margin: 4px 0 0 16px; padding: 0;">${issues.map(i => `<li>${escapeHtml(String(i))}</li>`).join('')}</ul>
+         </div>`
+      : '';
+
+    return `
+      <div id="hitl-hackerone-workspace" class="hitl-hackerone-workspace" style="background: rgba(15, 23, 42, 0.92); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 8px; padding: 14px; margin: 10px 0; font-family: var(--font-family, system-ui, sans-serif);">
+        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid rgba(56, 189, 248, 0.2); padding-bottom: 8px; margin-bottom: 10px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 19px;">🛡️</span>
+            <div>
+              <div style="font-weight: 700; color: #38bdf8; font-size: 13.5px;">HackerOne Interactive Computer Use · HITL Safety Gate</div>
+              <div style="font-size: 11px; color: var(--text-muted, #94a3b8);">Program: <code>${escapeHtml(ctx.programHandle || 'inbox')}</code> · Action: <strong>${escapeHtml(actionLabel)}</strong></div>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <span style="font-size: 10.5px; padding: 2px 8px; border-radius: 4px; font-weight: 700; ${pocBadgeStyle}">${pocBadgeText}</span>
+            <button type="button" class="btn-load-page" onclick="if(window.navigateTo) window.navigateTo('${escapeHtml(ctx.targetUrl || 'https://hackerone.com/bugs')}', false, true)" style="background: #0284c7; border: none; color: #fff; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 4px; cursor: pointer;">🌐 Load HackerOne Page</button>
+          </div>
+        </div>
+
+        <div style="font-size: 11px; color: #94a3b8; font-family: var(--mono-font, monospace); margin-bottom: 10px; word-break: break-all;">
+          Target URL: <a href="${escapeHtml(ctx.targetUrl || 'https://hackerone.com/bugs')}" target="_blank" style="color: #38bdf8;">${escapeHtml(ctx.targetUrl || 'https://hackerone.com/bugs')}</a>
+          ${ctx.stagedDraftPath ? ` · Staged Draft: <code>${escapeHtml(ctx.stagedDraftPath)}</code>` : ''}
+        </div>
+
+        ${captchaGateBanner}
+        ${issuesHtml}
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 10px;">
+          <div>
+            <label style="display: block; font-size: 10.5px; color: #94a3b8; margin-bottom: 3px;">Asset / Scope Target</label>
+            <input type="text" id="h1-field-asset" value="${escapeHtml(draft.asset || '')}" onchange="window.updateHackerOneDraftField('asset', this.value)" style="width: 100%; background: rgba(30,41,59,0.9); border: 1px solid rgba(148,163,184,0.3); color: #f8fafc; border-radius: 4px; padding: 5px 8px; font-size: 11.5px;" />
+          </div>
+          <div>
+            <label style="display: block; font-size: 10.5px; color: #94a3b8; margin-bottom: 3px;">Weakness (CWE)</label>
+            <input type="text" id="h1-field-weakness" value="${escapeHtml(draft.weakness_cwe || '')}" onchange="window.updateHackerOneDraftField('weakness_cwe', this.value)" placeholder="e.g. CWE-863" style="width: 100%; background: rgba(30,41,59,0.9); border: 1px solid rgba(148,163,184,0.3); color: #f8fafc; border-radius: 4px; padding: 5px 8px; font-size: 11.5px;" />
+          </div>
+          <div>
+            <label style="display: block; font-size: 10.5px; color: #94a3b8; margin-bottom: 3px;">Severity Rating</label>
+            <select id="h1-field-severity" onchange="window.updateHackerOneDraftField('severity_rating', this.value)" style="width: 100%; background: rgba(30,41,59,0.9); border: 1px solid rgba(148,163,184,0.3); color: #f8fafc; border-radius: 4px; padding: 5px 8px; font-size: 11.5px;">
+              ${['None', 'Low', 'Medium', 'High', 'Critical'].map(sev => `<option value="${sev}" ${String(draft.severity_rating || 'Medium') === sev ? 'selected' : ''}>${sev}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div style="margin-bottom: 8px;">
+          <label style="display: block; font-size: 10.5px; color: #94a3b8; margin-bottom: 3px;">Report Title</label>
+          <input type="text" id="h1-field-title" value="${escapeHtml(draft.title || '')}" onchange="window.updateHackerOneDraftField('title', this.value)" placeholder="Concise vulnerability title grounded on RFCHunt PoC" style="width: 100%; background: rgba(30,41,59,0.9); border: 1px solid rgba(148,163,184,0.3); color: #f8fafc; border-radius: 4px; padding: 5px 8px; font-size: 11.5px;" />
+        </div>
+
+        <div style="margin-bottom: 10px;">
+          <label style="display: block; font-size: 10.5px; color: #94a3b8; margin-bottom: 3px;">Vulnerability Summary &amp; Impact (HITL Review)</label>
+          <textarea id="h1-field-description" rows="3" onchange="window.updateHackerOneDraftField('vulnerability_information', this.value)" style="width: 100%; background: rgba(30,41,59,0.9); border: 1px solid rgba(148,163,184,0.3); color: #f8fafc; border-radius: 4px; padding: 6px 8px; font-size: 11.5px; font-family: var(--mono-font, monospace);">${escapeHtml(draft.vulnerability_information || '')}</textarea>
+        </div>
+
+        <div style="background: rgba(56, 189, 248, 0.06); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 5px; padding: 8px 10px; margin-bottom: 10px; font-size: 11px; color: #cbd5e1;">
+          <strong>HITL &amp; Anti-Bot Invariants:</strong> Never bypass Cloudflare Turnstile / CAPTCHA / 2FA · Pace submissions to 1-2 verified reports/day · Require <code>poc_verified == true</code> and human review before Submit.
+        </div>
+
+        <div id="h1-hitl-controls" style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button type="button" class="btn-h1-create-draft" onclick="window.confirmHackerOneCreateDraft()" style="background: #0284c7; border: none; color: #fff; padding: 6px 14px; border-radius: 4px; font-size: 11.5px; font-weight: 600; cursor: pointer;">
+            📝 Populate &amp; Create Draft (HITL Safe)
+          </button>
+          <button type="button" class="btn-h1-submit-report btn-hitl-approve" onclick="window.confirmHackerOneSubmit()" ${submitDisabledAttr} style="${submitBtnStyle}">
+            🚀 Approve &amp; Submit Report
+          </button>
+          <button type="button" class="btn-h1-captcha-pause" onclick="window.pauseHackerOneForCaptcha()" style="background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.45); color: #fbbf24; padding: 6px 12px; border-radius: 4px; font-size: 11.5px; font-weight: 600; cursor: pointer;">
+            ⏸️ Pause for CAPTCHA / Login
+          </button>
+          <button type="button" class="btn-h1-abort btn-hitl-abort" onclick="window.abortHackerOneWorkspace()" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); color: #f87171; padding: 6px 12px; border-radius: 4px; font-size: 11.5px; font-weight: 600; cursor: pointer;">
+            🛑 Abort
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  function updateHackerOneDraftField(field, value) {
+    if (!activeHackerOneContext) activeHackerOneContext = parseHackerOneInteractiveGoal('');
+    if (!activeHackerOneContext.draft) activeHackerOneContext.draft = {};
+    activeHackerOneContext.draft[field] = value;
+  }
+
+  function confirmHackerOneCreateDraft() {
+    const controls = typeof document !== 'undefined' ? document.getElementById('h1-hitl-controls') : null;
+    if (controls) {
+      controls.innerHTML = `
+        <div style="background: rgba(2, 132, 199, 0.15); border: 1px solid #0284c7; border-radius: 6px; padding: 8px 12px; color: #7dd3fc; width: 100%; font-size: 11.5px;">
+          <strong>📝 Draft Staging Approved (HITL Safe):</strong> Populating HackerOne draft fields without final submission. Verify Cloudflare Turnstile / login in the visible browser viewport before clicking Submit.
+        </div>
+      `;
+    }
+    if (typeof termLog === 'function') {
+      termLog('[HACKERONE HITL] 📝 User approved Create Draft staging (final Submit remains gated).', 'success');
+    }
+  }
+
+  function confirmHackerOneSubmit() {
+    const draft = (activeHackerOneContext && activeHackerOneContext.draft) || {};
+    if (!draft.poc_verified) {
+      if (typeof termLog === 'function') {
+        termLog('[HACKERONE HITL] ⚠️ Blocked final Submit: poc_verified is false. Run rfchunt bb_run_linux_poc first.', 'warn');
+      }
+      return false;
+    }
+    const controls = typeof document !== 'undefined' ? document.getElementById('h1-hitl-controls') : null;
+    if (controls) {
+      controls.innerHTML = `
+        <div style="background: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; border-radius: 6px; padding: 8px 12px; color: #34d399; width: 100%; font-size: 11.5px;">
+          <strong>🚀 Human Approval Recorded (poc_verified == true):</strong> Ready to finalize Submit Report in the authenticated HackerOne viewport and record Report ID/URL.
+        </div>
+      `;
+    }
+    if (typeof termLog === 'function') {
+      termLog('[HACKERONE HITL] 🚀 User confirmed final HackerOne report submission (poc_verified == true).', 'success');
+    }
+    return true;
+  }
+
+  function pauseHackerOneForCaptcha() {
+    const ws = typeof document !== 'undefined' ? document.getElementById('hitl-hackerone-workspace') : null;
+    if (ws) {
+      const gateHtml = buildHitlCaptchaOr2FaGateHtml({
+        type: 'Cloudflare Turnstile / HackerOne Login',
+        reason: 'Manual verification requested by user or portal challenge',
+        company: `HackerOne (${(activeHackerOneContext && activeHackerOneContext.programHandle) || 'portal'})`
+      });
+      const existing = ws.querySelector('#hitl-captcha-gate');
+      if (!existing) ws.insertAdjacentHTML('beforeend', gateHtml);
+    }
+    if (typeof termLog === 'function') {
+      termLog('[HACKERONE HITL] ⏸️ Interaction paused for manual CAPTCHA / Turnstile / Login completion.', 'warn');
+    }
+  }
+
+  function abortHackerOneWorkspace() {
+    const ws = typeof document !== 'undefined' ? document.getElementById('hitl-hackerone-workspace') : null;
+    if (ws) {
+      ws.innerHTML = `
+        <div style="background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4); border-radius: 6px; padding: 10px 14px; color: #f87171;">
+          <strong>🛑 HackerOne Interactive Workflow Aborted by User.</strong> No draft was created or submitted.
+        </div>
+      `;
+    }
+    if (typeof termLog === 'function') {
+      termLog('[HACKERONE HITL] 🛑 HackerOne interactive session aborted by user.', 'warn');
+    }
+  }
+
+  window.parseHackerOneInteractiveGoal = parseHackerOneInteractiveGoal;
+  window.buildHitlHackerOneWorkspaceHtml = buildHitlHackerOneWorkspaceHtml;
+  window.updateHackerOneDraftField = updateHackerOneDraftField;
+  window.confirmHackerOneCreateDraft = confirmHackerOneCreateDraft;
+  window.confirmHackerOneSubmit = confirmHackerOneSubmit;
+  window.pauseHackerOneForCaptcha = pauseHackerOneForCaptcha;
+  window.abortHackerOneWorkspace = abortHackerOneWorkspace;
+
   window.abortCaptchaOr2FaGate = abortCaptchaOr2FaGate;
   window.promptForResumeUploadFirst = promptForResumeUploadFirst;
   window.useSampleCandidateProfile = useSampleCandidateProfile;
@@ -33787,8 +34157,13 @@ ${escapeHtml(state.phases.paper.abstract)}
   window.confirmShellAction = confirmShellAction;
   window.abortShellAction = abortShellAction;
 
-  // 4.058 Autonomous Computer Use & UI-TARS Directive (@agent computer-use, /computer-use, @computer-use, @agent ui-tars, /ui-tars, @agent exam-solver, @agent ticket-booking, @agent map-directions, @agent shopping, @agent apply-jobs)
+  // 4.058 Autonomous Computer Use & UI-TARS Directive (@agent computer-use, /computer-use, @computer-use, @agent ui-tars, /ui-tars, @agent exam-solver, @agent ticket-booking, @agent map-directions, @agent shopping, @agent apply-jobs, @agent hackerone-interactive)
+  const isHackerOneCmd =
+    /^(?:@agent\s+|\/|@)?(?:hackerone[-_ ]?interactive|hackerone|h1[-_ ]?interactive|h1[- ]?draft|h1[- ]?submit|bugbounty[- ]?interactive)\b/i.test(cmd) ||
+    /https?:\/\/(?:www\.)?hackerone\.com\//i.test(cmd);
+
   const isComputerUseToolCmd =
+    isHackerOneCmd ||
     /^(?:@agent\s+|\/|@)?(?:computer[- ]?use|ui[- ]?tars|screen[- ]?grounding|desktop[- ]?(?:click|type|scroll)|exam[- ]?solver|map[- ]?directions|shopping|shop|apply[- ]?jobs?|job[- ]?applications?)\b/i.test(cmd) ||
     /(?:can\s+you\s+)?(?:test\s+)?(?:search\s+(?:and\s+)?|find\s+)?appl(?:y|ying|iing)\s+(?:for\s+)?(?:a\s+)?(?:job|jobs|jon|pos(?:ition)?s?|role?s?)/i.test(cmd) ||
     /(?:google\.com\/about\/careers|careers\.google\.com|indeed\.com|linkedin\.com\/jobs|theladders\.com|theladders|ladders\.com|careerbuilder\.com|careerbuilder|carred\s*builder|ziprecruiter\.com|ziprecruiter|dice\.com|dice|monster\.com|monster|glassdoor\.com|glassdoor|simplyhired\.com|simplyhired|greenhouse\.io|lever\.co|workday)\b/i.test(cmd);
@@ -33843,12 +34218,14 @@ ${escapeHtml(state.phases.paper.abstract)}
     }
 
     let goal = cmd.replace(
-      /^(?:@agent\s+|\/|@)?(?:computer[- ]?use|ui[- ]?tars|screen[- ]?grounding|desktop[- ]?(?:click|type|scroll)|exam[- ]?solver|map[- ]?directions|shopping|shop|ticket[- ]?booking|flight[- ]?booking|book[- ]?ticket|book[- ]?flight|tickets?|flights?|book|apply[- ]?jobs?|job[- ]?applications?|job[- ]?apply|jobs?|career[- ]?ops|careerops|job[- ]?eval|apply\s+(?:for\s+)?(?:a\s+)?jobs?)(?:\s*[:]\s*|\s+|$)/i,
+      /^(?:@agent\s+|\/|@)?(?:computer[- ]?use|ui[- ]?tars|screen[- ]?grounding|desktop[- ]?(?:click|type|scroll)|exam[- ]?solver|map[- ]?directions|shopping|shop|ticket[- ]?booking|flight[- ]?booking|book[- ]?ticket|book[- ]?flight|tickets?|flights?|book|apply[- ]?jobs?|job[- ]?applications?|job[- ]?apply|jobs?|career[- ]?ops|careerops|job[- ]?eval|apply\s+(?:for\s+)?(?:a\s+)?jobs?|hackerone[-_ ]?interactive|hackerone|h1[-_ ]?interactive|h1[- ]?draft|h1[- ]?submit|bugbounty[- ]?interactive)(?:\s*[:]\s*|\s+|$)/i,
       ''
     ).trim();
 
     if (!goal || /^(?:tickets?|flights?|jobs?)$/i.test(goal)) {
-      if (isJobApplicationCmd || /apply[- ]?jobs?|job[- ]?application|jobs?|career[- ]?ops|job[- ]?eval\b/i.test(cmd)) {
+      if (isHackerOneCmd || /hackerone[-_ ]?interactive|hackerone|h1[-_ ]?interactive|h1[- ]?draft|h1[- ]?submit|bugbounty[- ]?interactive\b/i.test(cmd)) {
+        goal = 'Process HackerOne interactive workflow: inspect inbox, review staged RFCHunt drafts, and pause at HITL/CAPTCHA gates';
+      } else if (isJobApplicationCmd || /apply[- ]?jobs?|job[- ]?application|jobs?|career[- ]?ops|job[- ]?eval\b/i.test(cmd)) {
         goal = 'Search and apply for jobs matching candidate profile and resume';
       } else if (/exam[- ]?solver\b/i.test(cmd)) {
         goal = 'Inspect active page and solve exam questions with human-in-the-loop validation';
@@ -33906,6 +34283,9 @@ ${escapeHtml(state.phases.paper.abstract)}
                   </button>
                   <button type="button" class="suggested-cmd-pill" onclick="if(window.insertAndSubmitCommand) window.insertAndSubmitCommand('@agent map-directions Directions from JFK Airport to Times Square'); else if(window.setInputAndFocus) window.setInputAndFocus('@agent map-directions Directions from JFK Airport to Times Square');" style="background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.4); color: #38bdf8; border-radius: 14px; padding: 4px 10px; font-size: 11.5px; cursor: pointer;">
                     🗺️ Route: JFK to Times Square
+                  </button>
+                  <button type="button" class="suggested-cmd-pill" onclick="if(window.insertAndSubmitCommand) window.insertAndSubmitCommand('@agent hackerone-interactive check_inbox'); else if(window.setInputAndFocus) window.setInputAndFocus('@agent hackerone-interactive check_inbox');" style="background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.4); color: #38bdf8; border-radius: 14px; padding: 4px 10px; font-size: 11.5px; cursor: pointer;">
+                    🛡️ HackerOne Interactive
                   </button>
                 </div>
               </div>
@@ -33976,6 +34356,8 @@ ${escapeHtml(state.phases.paper.abstract)}
         goal = `Get map directions for ${goal}`;
       } else if (/exam[- ]?solver\b/i.test(cmd) && !/^(inspect|solve)\b/i.test(goal)) {
         goal = `Inspect active page and solve exam questions: ${goal}`;
+      } else if (isHackerOneCmd && !/hackerone/i.test(goal)) {
+        goal = `Process HackerOne interactive workflow for ${goal}`;
       }
     }
 
@@ -34269,8 +34651,18 @@ ${escapeHtml(state.phases.paper.abstract)}
     let detectedTickets = [];
     let detectedDirections = null;
     let detectedJobs = [];
+    let detectedHackerOneContext = null;
 
-    const isJobGoal = isJobApplicationCmd || /(?:apply[- ]?jobs?|job[- ]?applications?|job[- ]?apply|jobs?|careers?)\b/i.test(goal);
+    const isHackerOneGoal = isHackerOneCmd || /(?:hackerone|hacker1|h1[-_ ]?interactive|h1[- ]?draft|h1[- ]?submit|bugbounty[- ]?interactive|bb_browser_handoff)/i.test(goal) || /hackerone\.com/i.test(targetNavUrl || '');
+    if (isHackerOneGoal) {
+      detectedHackerOneContext = parseHackerOneInteractiveGoal(goal, targetNavUrl, groundedDoc || livePageText);
+      if (!targetNavUrl && detectedHackerOneContext.targetUrl) {
+        targetNavUrl = detectedHackerOneContext.targetUrl;
+      }
+      termLog(`🛡️ [HACKERONE HITL] Grounded interactive workflow: program=${detectedHackerOneContext.programHandle}, action=${detectedHackerOneContext.action}`, 'success');
+    }
+
+    const isJobGoal = !isHackerOneGoal && (isJobApplicationCmd || /(?:apply[- ]?jobs?|job[- ]?applications?|job[- ]?apply|jobs?|careers?)\b/i.test(goal));
 
     if (pageArchetype === 'job_application' || isJobGoal || /(?:google\.com\/about\/careers|careers\.google\.com|indeed\.com|linkedin\.com|theladders\.com|ladders\.com|careerbuilder|carred\s*builder|ziprecruiter|dice\.com|monster\.com|glassdoor|simplyhired|greenhouse\.io|lever\.co|workday)/i.test(targetNavUrl)) {
       detectedJobs = extractJobPostings(groundedDoc, livePageText, goal, targetNavUrl);
@@ -34393,7 +34785,7 @@ ${escapeHtml(state.phases.paper.abstract)}
     if (livePageText || livePageTitle || targetNavUrl) {
       const isKnownBlocking = !targetNavUrl ? false : (
         isCrossOriginBlockingUrl(targetNavUrl) ||
-        /(?:indeed\.com|google\.com|linkedin\.com|theladders\.com|ladders\.com|myworkdayjobs|greenhouse\.io|lever\.co|smartrecruiters|ashbyhq|ziprecruiter|dice)/i.test(targetNavUrl)
+        /(?:indeed\.com|google\.com|linkedin\.com|theladders\.com|ladders\.com|myworkdayjobs|greenhouse\.io|lever\.co|smartrecruiters|ashbyhq|ziprecruiter|dice|hackerone\.com)/i.test(targetNavUrl)
       );
       const proxiedPreviewUrl = resolveProxiedUrl(targetNavUrl);
 
@@ -34477,7 +34869,20 @@ ${escapeHtml(state.phases.paper.abstract)}
     const groundingTargetUrl = targetNavUrl || 'https://www.google.com';
 
     let uitarsGroundingHtml = '';
-    if (isJobGoal || detectedJobs.length > 0) {
+    if (isHackerOneGoal && detectedHackerOneContext) {
+      uitarsGroundingHtml = `
+        <div style="background: var(--bg-secondary, rgba(0,0,0,0.1)); border-radius: 6px; padding: 10px 12px; font-family: monospace; font-size: 11.5px; line-height: 1.6; margin-bottom: 10px; border: 1px solid rgba(56, 189, 248, 0.3);">
+          <div style="color: #38bdf8; font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
+            <span>🛡️</span> <span>UI-TARS Grounding Action Sequence (HackerOne Interactive Bug Bounty Loop)</span>
+          </div>
+          <div>• <strong>Step 1:</strong> <span style="color:#38bdf8;">HACKERONE_PORTAL_GROUNDING</span> ➔ <code style="word-break:break-all;">${escapeHtml(detectedHackerOneContext.targetUrl || groundingTargetUrl)}</code></div>
+          <div>• <strong>Step 2:</strong> <span style="color:#fbbf24;">CAPTCHA_AUTH_HITL_CHECK</span> ➔ Cloudflare Turnstile / CAPTCHA / 2FA pause gate armed (never bypasses)</div>
+          <div>• <strong>Step 3:</strong> <span style="color:#38bdf8;">RFCHUNT_DRAFT_VALIDATION</span> ➔ Validating CWE, severity, asset scope, and <code>poc_verified</code> gate</div>
+          <div>• <strong>Step 4:</strong> <span style="color:#38bdf8;">FORM_POPULATION_STAGING</span> ➔ Interactive fields staged for action <code>${escapeHtml(detectedHackerOneContext.action)}</code></div>
+          <div>• <strong>Step 5:</strong> <span style="color:#10b981;">HITL_SUBMISSION_GATE</span> ➔ Explicit human confirmation required before Create Draft or Submit Report</div>
+        </div>
+      `;
+    } else if (isJobGoal || detectedJobs.length > 0) {
       uitarsGroundingHtml = `
         <div style="background: var(--bg-secondary, rgba(0,0,0,0.1)); border-radius: 6px; padding: 10px 12px; font-family: monospace; font-size: 11.5px; line-height: 1.6; margin-bottom: 10px; border: 1px solid rgba(56, 189, 248, 0.25);">
           <div style="color: #38bdf8; font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
@@ -34569,6 +34974,11 @@ ${escapeHtml(state.phases.paper.abstract)}
       `;
     }
     // Build Universal Human-in-the-Loop (HITL) Workspace Cards
+    let hitlHackerOneCardHtml = '';
+    if (isHackerOneGoal && detectedHackerOneContext) {
+      hitlHackerOneCardHtml = buildHitlHackerOneWorkspaceHtml(detectedHackerOneContext, goal);
+    }
+
     let hitlJobCardHtml = '';
     if (detectedJobs.length > 0 || isJobGoal) {
       hitlJobCardHtml = buildHitlJobApplicationWorkspaceHtml(detectedJobs, window.selectedJobIndex || 0);
@@ -34595,15 +35005,15 @@ ${escapeHtml(state.phases.paper.abstract)}
     }
 
     let hitlGenericCardHtml = '';
-    if (!hitlJobCardHtml && !hitlExamCardHtml && !hitlShoppingCardHtml && !hitlBookingCardHtml && !hitlDirectionsCardHtml && /(?:buy|order|book|submit|purchase|checkout|pay|delete|transfer|navigate)/i.test(goal)) {
+    if (!hitlHackerOneCardHtml && !hitlJobCardHtml && !hitlExamCardHtml && !hitlShoppingCardHtml && !hitlBookingCardHtml && !hitlDirectionsCardHtml && /(?:buy|order|book|submit|purchase|checkout|pay|delete|transfer|navigate)/i.test(goal)) {
       hitlGenericCardHtml = buildHitlGenericActionWorkspaceHtml(`Execute browser action: "${goal}"`, `Target URL: ${targetNavUrl || 'Current Viewport'}`);
     }
 
-    const hitlWorkspaceCardHtml = hitlJobCardHtml || hitlExamCardHtml || hitlShoppingCardHtml || hitlBookingCardHtml || hitlDirectionsCardHtml || hitlGenericCardHtml || '';
+    const hitlWorkspaceCardHtml = hitlHackerOneCardHtml || hitlJobCardHtml || hitlExamCardHtml || hitlShoppingCardHtml || hitlBookingCardHtml || hitlDirectionsCardHtml || hitlGenericCardHtml || '';
 
     // Grounded AI Perception Prompt Context (Token-budgeted to <1,500 tokens to prevent Ollama CPU evaluation stalls!)
     let livePerceptionContext = '';
-    const hasStructuredItems = detectedJobs.length > 0 || detectedExamQuestions.length > 0 || detectedProducts.length > 0 || detectedTickets.length > 0;
+    const hasStructuredItems = Boolean(detectedHackerOneContext) || detectedJobs.length > 0 || detectedExamQuestions.length > 0 || detectedProducts.length > 0 || detectedTickets.length > 0;
     const hasAnyStructuredItems = hasStructuredItems || Boolean(detectedDirections && detectedDirections.routes && detectedDirections.routes.length > 0);
 
     if (hasAnyStructuredItems) {
@@ -34652,7 +35062,14 @@ ANTI-HALLUCINATION & DIRECT SAME-PAGE PRESENTATION LAWS:
 5. Provide a direct, factual, and concise summary based strictly on grounded page content.`;
     }
 
-    if (detectedJobs.length > 0 || isJobGoal) {
+    if (isHackerOneGoal && detectedHackerOneContext) {
+      systemPrompt += `\n\nHACKERONE INTERACTIVE COMPUTER USE & HITL INSTRUCTIONS:
+You are assisting an authorized security researcher processing HackerOne interactively via RFCHunt MCP and ModelFusion Computer Use.
+1. Program Handle: ${detectedHackerOneContext.programHandle} | Action: ${detectedHackerOneContext.action} | Target URL: ${detectedHackerOneContext.targetUrl}.
+2. STRICT SAFETY INVARIANTS: NEVER bypass Cloudflare Turnstile, CAPTCHA, 2FA, or login prompts — pause immediately for human completion in the visible browser pane.
+3. Verify \`poc_verified == true\` (verbatim Linux PoC transcript from RFCHunt) and respect 1-2 verified reports/day pacing before recommending final submission.
+4. Summarize the grounded scope/inbox/draft state and invite the user to review fields and click 'Populate & Create Draft (HITL Safe)' or 'Approve & Submit Report' in the HITL workspace above.`;
+    } else if (detectedJobs.length > 0 || isJobGoal) {
       systemPrompt += `\n\nJOB APPLICATION & RECRUITING INSTRUCTIONS:
 The user wants to search and apply for jobs matching their criteria.
 1. State the target job title, location, and remote/employment type.
@@ -34790,7 +35207,7 @@ The live webpage contains ${detectedDirections?.routes?.length || 1} navigation 
           bubble.classList.remove('streaming');
           const res = data.result;
           const isContentGoal = /(?:extract|answer|question|test|exam|quiz|find|tell|solve|what|parse|vuln|security|threat|analy)/i.test(goal);
-          const isUniversalBrowserGoal = isContentGoal || isJobGoal || detectedJobs.length > 0 || hasAnyStructuredItems || /(?:job|jobs|apply|career|position|role|resume|hiring|recruit|shop|price|product|buy|cart|order|deal|book|ticket|flight|seat|hotel|reservation|form|submit|map|maps|direction|directions|route|navigate|distance|drive|transit|walk)/i.test(goal);
+          const isUniversalBrowserGoal = isContentGoal || isHackerOneGoal || isJobGoal || detectedJobs.length > 0 || hasAnyStructuredItems || /(?:hackerone|hacker1|bugbounty|job|jobs|apply|career|position|role|resume|hiring|recruit|shop|price|product|buy|cart|order|deal|book|ticket|flight|seat|hotel|reservation|form|submit|map|maps|direction|directions|route|navigate|distance|drive|transit|walk)/i.test(goal);
 
           if (isUniversalBrowserGoal) { // Handles if (isContentGoal) { and all universal browser workflows
             let html = `

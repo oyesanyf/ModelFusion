@@ -1,0 +1,30 @@
+{
+  "servers": {
+    "rfchunt": {
+      "type": "stdio",
+      "command": "C:\\Python314\\python.exe",
+      "args": [
+        "c:\\harfile\\rfchunt\\mcp_server.py",
+        "--db",
+        "c:\\harfile\\rfchunt\\terminator.db"
+      ],
+      "env": {
+        "PYTHONPATH": "c:\\harfile\\rfchunt",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+      }
+    },
+    "rfchunt-bugbounty": {
+      "type": "stdio",
+      "command": "C:\\Python314\\python.exe",
+      "args": [
+        "c:\\harfile\\rfchunt\\bugbounty_mcp_server.py"
+      ],
+      "env": {
+        "PYTHONPATH": "c:\\harfile\\rfchunt",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

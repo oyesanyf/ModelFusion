@@ -1638,5 +1638,23 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "description": "Autonomous OS computer use via UI-TARS multimodal action grounding and screen perception",
             "inputSchema": {"type": "object", "properties": {"goal": {"type": "string", "description": "High-level desktop automation task or goal to execute"}}, "required": ["goal"]}
         }),
+        serde_json::json!({
+            "name": "hackerone_interactive",
+            "cmd": "@agent hackerone-interactive ",
+            "icon": "🛡️",
+            "category": "security",
+            "label": "HackerOne Interactive Computer Use",
+            "description": "Process HackerOne interactive workflows (inspect_scope, check_inbox, stage_draft, submit_approved_draft) via ModelFusion Computer Use + RFCHunt draft validation with strict CAPTCHA/Turnstile and HITL approval gates",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "program_handle": {"type": "string", "description": "HackerOne program handle (e.g. 'github', 'stripe')"},
+                    "action": {"type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"], "default": "stage_draft", "description": "Interactive HackerOne workflow action"},
+                    "staged_draft_path": {"type": "string", "description": "Optional path to RFCHunt staged HackerOne draft JSON payload"},
+                    "existing_draft_url": {"type": "string", "description": "Optional existing https://hackerone.com/... URL to ground"},
+                    "goal": {"type": "string", "description": "Optional natural language computer-use goal override"}
+                }
+            }
+        }),
     ]
 }

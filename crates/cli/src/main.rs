@@ -5509,6 +5509,203 @@ async fn run_rfchunt_rogue_ai_action(
     }
 }
 
+/// Executes an interactive HackerOne Computer Use workflow grounded against RFCHunt's staged
+/// draft schema and HITL/CAPTCHA invariants. Fail-closed on invalid handles, actions, or URLs.
+pub async fn run_rfchunt_hackerone_interactive_action(
+    program_handle: Option<&str>,
+    action: Option<&str>,
+    staged_draft_path: Option<&str>,
+    existing_draft_url: Option<&str>,
+    goal_override: Option<&str>,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let eff_action = action.unwrap_or("stage_draft").trim().to_ascii_lowercase();
+    let valid_actions = [
+        "inspect_scope",
+        "check_inbox",
+        "stage_draft",
+        "submit_approved_draft",
+    ];
+    if !valid_actions.contains(&eff_action.as_str()) {
+        return Err((
+            400,
+            format!(
+                "Invalid HackerOne interactive action '{}'; must be one of {:?}",
+                eff_action, valid_actions
+            ),
+        ));
+    }
+
+    let handle_clean = program_handle.unwrap_or("").trim();
+    if !handle_clean.is_empty()
+        && (handle_clean.len() > 64
+            || !handle_clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    {
+        return Err((
+            400,
+            format!(
+                "Invalid HackerOne program_handle '{}': only ASCII alphanumeric, '_' and '-' allowed",
+                handle_clean
+            ),
+        ));
+    }
+
+    let url_clean = existing_draft_url.map(|u| u.trim()).filter(|u| !u.is_empty());
+    if let Some(u) = url_clean {
+        let lower = u.to_ascii_lowercase();
+        if u.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !(lower.starts_with("https://hackerone.com/")
+                || lower.starts_with("https://www.hackerone.com/"))
+        {
+            return Err((
+                400,
+                "Invalid existing_draft_url: must be an https://hackerone.com/... URL".to_string(),
+            ));
+        }
+    }
+
+    let target_url = if let Some(u) = url_clean {
+        u.to_string()
+    } else if eff_action == "check_inbox" {
+        "https://hackerone.com/bugs".to_string()
+    } else if !handle_clean.is_empty() {
+        if eff_action == "inspect_scope" {
+            format!("https://hackerone.com/{}", handle_clean)
+        } else {
+            format!(
+                "https://hackerone.com/{}/reports/new?type=team&report_type=vulnerability",
+                handle_clean
+            )
+        }
+    } else {
+        "https://hackerone.com/bugs".to_string()
+    };
+
+    let draft_path_clean = staged_draft_path.map(|p| p.trim()).filter(|p| !p.is_empty());
+    let mut staged_draft_summary = serde_json::json!(null);
+    let mut poc_verified = false;
+    let mut draft_ready = false;
+
+    if let Some(dp) = draft_path_clean {
+        let p = std::path::Path::new(dp);
+        if p.is_file() {
+            match std::fs::read_to_string(p) {
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(v) => {
+                        poc_verified = v.get("poc_verified").and_then(|b| b.as_bool()).unwrap_or(false);
+                        let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("unknown");
+                        let issues = v.get("quality_gate_issues").cloned().unwrap_or_else(|| serde_json::json!([]));
+                        draft_ready = st == "staged_ready" && poc_verified;
+                        staged_draft_summary = serde_json::json!({
+                            "loaded": true,
+                            "path": dp,
+                            "status": st,
+                            "program_handle": v.get("program_handle").and_then(|s| s.as_str()).unwrap_or(handle_clean),
+                            "title": v.get("title").and_then(|s| s.as_str()).unwrap_or(""),
+                            "asset": v.get("asset").and_then(|s| s.as_str()).unwrap_or(""),
+                            "weakness_cwe": v.get("weakness_cwe").and_then(|s| s.as_str()).unwrap_or(""),
+                            "severity_rating": v.get("severity_rating").and_then(|s| s.as_str()).unwrap_or(""),
+                            "poc_verified": poc_verified,
+                            "quality_gate_issues": issues,
+                            "draft_ready_for_hitl": draft_ready
+                        });
+                    }
+                    Err(e) => {
+                        return Err((400, format!("Failed to parse staged_draft_path JSON: {}", e)));
+                    }
+                },
+                Err(e) => {
+                    return Err((400, format!("Failed to read staged_draft_path '{}': {}", dp, e)));
+                }
+            }
+        } else {
+            staged_draft_summary = serde_json::json!({
+                "loaded": false,
+                "path": dp,
+                "note": "Staged draft file not found on disk yet; stage with rfchunt-bugbounty bb_stage_hackerone_draft first."
+            });
+        }
+    }
+
+    let submission_blocked_reason: Option<String> = if eff_action == "submit_approved_draft" && !poc_verified {
+        Some("poc_verified is not true — run rfchunt bb_run_linux_poc and bb_stage_hackerone_draft before final HackerOne submission.".to_string())
+    } else {
+        None
+    };
+
+    let effective_goal = if let Some(g) = goal_override.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if modelfusion_core::browser::computer_use::ComputerUseAgent::is_hackerone_goal(g) {
+            g.to_string()
+        } else {
+            format!("Process HackerOne interactive workflow: {}", g)
+        }
+    } else {
+        let mut parts = vec![
+            "Process HackerOne interactive workflow".to_string(),
+            format!("action={}", eff_action),
+        ];
+        if !handle_clean.is_empty() {
+            parts.push(format!("program={}", handle_clean));
+        }
+        parts.push(target_url.clone());
+        if let Some(dp) = draft_path_clean {
+            parts.push(format!("draft={}", dp));
+        }
+        parts.join(" ")
+    };
+
+    let endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT")
+        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    let agent = modelfusion_core::browser::computer_use::ComputerUseAgent::new(
+        endpoint,
+        "ui-tars",
+        10,
+        true,
+    );
+    let cu_res = agent
+        .run(&effective_goal)
+        .await
+        .map_err(|e| (500, format!("Computer Use execution error: {}", e)))?;
+
+    let mut browser_steps = vec![
+        format!("Open {} in the authenticated HugOS Browser / IDE session.", target_url),
+        "If Cloudflare Turnstile, CAPTCHA, 2FA, or login prompt appears, pause immediately and ask the user to complete it in the visible browser pane (never bypass).".to_string(),
+    ];
+    match eff_action.as_str() {
+        "inspect_scope" => browser_steps.push("Extract in-scope assets, max severities, Signal requirements, and out-of-scope rules.".to_string()),
+        "check_inbox" => browser_steps.push("Inspect report statuses (New/Triaged/Resolved/Duplicate/Informative) and confirm whether Submit is enabled.".to_string()),
+        "stage_draft" => {
+            browser_steps.push(format!("Populate Asset, Weakness (CWE), Severity, Title, Description, and Impact from staged RFCHunt draft ({}).", draft_path_clean.unwrap_or("workspace payload")));
+            browser_steps.push("Click `Create Draft` ONLY (do NOT click final Submit until explicit human approval).".to_string());
+        }
+        "submit_approved_draft" => {
+            browser_steps.push("Confirm all required fields, Severity, and verbatim Linux PoC output are present and `poc_verified == true`.".to_string());
+            browser_steps.push("Await explicit human confirmation before clicking `Submit Report`, then capture Report ID/URL + screenshot.".to_string());
+        }
+        _ => {}
+    }
+
+    Ok(serde_json::json!({
+        "status": "ok",
+        "platform": "hackerone",
+        "program_handle": handle_clean,
+        "action": eff_action,
+        "target_url": target_url,
+        "staged_draft_path": draft_path_clean,
+        "staged_draft_summary": staged_draft_summary,
+        "submission_blocked_reason": submission_blocked_reason,
+        "hitl_invariants": [
+            "Never bypass CAPTCHA/Turnstile, 2FA, or login gates.",
+            "Pace live submissions to 1-2 verified reports/day on new accounts.",
+            "Verify `poc_verified == true` before final submission.",
+            "Require explicit human confirmation before clicking Submit Report."
+        ],
+        "browser_steps": browser_steps,
+        "computer_use_result": cu_res
+    }))
+}
+
 pub fn run_raptor_pipeline(mode: &str, target_opt: Option<&str>) -> serde_json::Value {
     let clean_mode = if mode.trim().is_empty() { "all" } else { mode.trim() };
     let target_raw = target_opt.unwrap_or(".").trim();
@@ -5833,6 +6030,11 @@ where
                 } else if sub_clean == "job" && (next_tok == "application" || next_tok == "applications" || next_tok == "apply") {
                     args.remove(3);
                     sub_clean = "apply-jobs".to_string();
+                } else if (sub_clean == "hackerone" || sub_clean == "h1") && (next_tok == "interactive" || next_tok == "draft" || next_tok == "submit" || next_tok == "inbox" || next_tok == "scope") {
+                    if next_tok == "interactive" {
+                        args.remove(3);
+                    }
+                    sub_clean = "hackerone-interactive".to_string();
                 }
             }
             if (sub_clean == "markers" || sub_clean == "marker" || sub_clean == "som") && !has_combinator {
@@ -5948,7 +6150,10 @@ where
                 || sub_clean == "job-apply" || sub_clean == "jobapply"
                 || sub_clean == "career-ops" || sub_clean == "careerops"
                 || sub_clean == "job-eval" || sub_clean == "jobeval" || sub_clean == "eval-job"
-                || sub_clean == "jobs" || sub_clean == "job";
+                || sub_clean == "jobs" || sub_clean == "job"
+                || sub_clean == "hackerone-interactive" || sub_clean == "hackerone_interactive"
+                || sub_clean == "hackerone" || sub_clean == "h1-interactive" || sub_clean == "h1_interactive"
+                || sub_clean == "h1-draft" || sub_clean == "h1-submit" || sub_clean == "bugbounty-interactive";
 
             if is_computer_use_tool && !has_combinator {
                 let tool_kind = sub_clean.to_string();
@@ -6033,6 +6238,15 @@ where
                             "Search and apply for jobs matching candidate profile and resume".to_string()
                         } else if !combined_raw.to_lowercase().starts_with("search") && !combined_raw.to_lowercase().starts_with("apply") && !combined_raw.to_lowercase().starts_with("eval") {
                             format!("Search and apply for jobs: {}", combined_raw)
+                        } else {
+                            combined_raw
+                        }
+                    }
+                    "hackerone-interactive" | "hackerone_interactive" | "hackerone" | "h1-interactive" | "h1_interactive" | "h1-draft" | "h1-submit" | "bugbounty-interactive" => {
+                        if combined_raw.is_empty() {
+                            "Process HackerOne interactive workflow: inspect inbox, review staged RFCHunt drafts, and pause at HITL/CAPTCHA gates".to_string()
+                        } else if !combined_raw.to_lowercase().contains("hackerone") {
+                            format!("Process HackerOne interactive workflow for {}", combined_raw)
                         } else {
                             combined_raw
                         }
@@ -6363,6 +6577,11 @@ where
         } else if (verb == "eval" || verb == "evaluate") && (next_tok == "job" || next_tok == "jobs") {
             args.remove(2);
             verb = "career-ops".to_string();
+        } else if (verb == "hackerone" || verb == "h1") && (next_tok == "interactive" || next_tok == "draft" || next_tok == "submit" || next_tok == "inbox" || next_tok == "scope") {
+            if next_tok == "interactive" {
+                args.remove(2);
+            }
+            verb = "hackerone-interactive".to_string();
         }
     }
 
@@ -6690,7 +6909,13 @@ where
         | "eval-job" | "evaljob" | "/eval-job" | "@eval-job" | "@agent/eval-job"
         | "job-application" | "jobapplication" | "/job-application" | "@job-application" | "@agent/job-application"
         | "job-apply" | "jobapply" | "/job-apply" | "@job-apply" | "@agent/job-apply"
-        | "jobs" | "job" | "/jobs" | "/job" | "@jobs" | "@job" | "@agent/jobs" | "@agent/job" => {
+        | "jobs" | "job" | "/jobs" | "/job" | "@jobs" | "@job" | "@agent/jobs" | "@agent/job"
+        | "hackerone-interactive" | "hackerone_interactive" | "/hackerone-interactive" | "@hackerone-interactive" | "@agent/hackerone-interactive"
+        | "hackerone" | "/hackerone" | "@hackerone" | "@agent/hackerone"
+        | "h1-interactive" | "h1_interactive" | "/h1-interactive" | "@h1-interactive" | "@agent/h1-interactive"
+        | "h1-draft" | "/h1-draft" | "@h1-draft" | "@agent/h1-draft"
+        | "h1-submit" | "/h1-submit" | "@h1-submit" | "@agent/h1-submit"
+        | "bugbounty-interactive" | "/bugbounty-interactive" | "@bugbounty-interactive" | "@agent/bugbounty-interactive" => {
             let tool_kind = verb.trim_start_matches('/').trim_start_matches('@').trim_start_matches("agent/").trim_start_matches("agent:").to_lowercase();
             args[1] = "--computer-use".to_string();
             let combined_raw = if args.len() > 2 {
@@ -6772,6 +6997,15 @@ where
                         "Search and apply for jobs matching candidate profile and resume".to_string()
                     } else if !combined_raw.to_lowercase().starts_with("search") && !combined_raw.to_lowercase().starts_with("apply") && !combined_raw.to_lowercase().starts_with("eval") {
                         format!("Search and apply for jobs: {}", combined_raw)
+                    } else {
+                        combined_raw
+                    }
+                }
+                "hackerone-interactive" | "hackerone_interactive" | "hackerone" | "h1-interactive" | "h1_interactive" | "h1-draft" | "h1-submit" | "bugbounty-interactive" => {
+                    if combined_raw.is_empty() {
+                        "Process HackerOne interactive workflow: inspect inbox, review staged RFCHunt drafts, and pause at HITL/CAPTCHA gates".to_string()
+                    } else if !combined_raw.to_lowercase().contains("hackerone") {
+                        format!("Process HackerOne interactive workflow for {}", combined_raw)
                     } else {
                         combined_raw
                     }
@@ -18369,6 +18603,67 @@ public class ShortcutHelper {
                 return;
             }
 
+            // ── RFCHunt HackerOne Interactive Computer Use Endpoint (loopback-gated, fail-closed HITL) ──
+            if request_path == "/api/rfchunt/hackerone-interactive"
+                || request_path == "/api/computer-use/hackerone"
+            {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: HackerOne interactive computer-use endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let program_handle = request_json.get("program_handle").and_then(|v| v.as_str());
+                let action = request_json.get("action").and_then(|v| v.as_str());
+                let staged_draft_path = request_json.get("staged_draft_path").and_then(|v| v.as_str());
+                let existing_draft_url = request_json.get("existing_draft_url").and_then(|v| v.as_str());
+                let goal_override = request_json.get("goal").and_then(|v| v.as_str());
+
+                let (status_line, resp_body) = match run_rfchunt_hackerone_interactive_action(
+                    program_handle,
+                    action,
+                    staged_draft_path,
+                    existing_draft_url,
+                    goal_override,
+                )
+                .await
+                {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((403, msg)) => (
+                        "HTTP/1.1 403 Forbidden",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
             // ── RAPTOR Security & Penetration Testing Framework Endpoints (/api/raptor, /api/raptor/scan, /api/raptor/status, /api/raptor/findings) ──
             if request_path == "/api/raptor"
                 || request_path == "/api/raptor/scan"
@@ -24269,6 +24564,43 @@ async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
                         Err((_, msg)) => format!("Error: {}", msg),
                     }
                 }
+                "hackerone_interactive" => {
+                    let program_handle = arguments["program_handle"].as_str();
+                    let action = arguments["action"].as_str();
+                    let staged_draft_path = arguments["staged_draft_path"].as_str();
+                    let existing_draft_url = arguments["existing_draft_url"].as_str();
+                    let goal = arguments["goal"].as_str();
+                    match run_rfchunt_hackerone_interactive_action(
+                        program_handle,
+                        action,
+                        staged_draft_path,
+                        existing_draft_url,
+                        goal,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "computer_use" => {
+                    let goal = arguments["goal"]
+                        .as_str()
+                        .or_else(|| arguments["prompt"].as_str())
+                        .unwrap_or("Inspect desktop screen and identify interactive UI elements");
+                    let endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT")
+                        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+                    let agent = modelfusion_core::browser::computer_use::ComputerUseAgent::new(
+                        endpoint,
+                        "ui-tars",
+                        10,
+                        true,
+                    );
+                    match agent.run(goal).await {
+                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                        Err(e) => format!("Error: {}", e),
+                    }
+                }
                                 other => {
                     let flag_name = other.replace('_', "-");
                     let text = arguments["text"].as_str()
@@ -25530,7 +25862,7 @@ fn get_source_patches() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "src/vs/workbench/contrib/mcp/common/mcpRegistry.ts",
             "public registerCollection(collection: McpCollectionDefinition): IDisposable {",
-            "public registerCollection(collection: McpCollectionDefinition): IDisposable {\n\t\tconst filteredServerDefinitions = collection.serverDefinitions.map(defs =>\n\t\t\tdefs.filter(d => d.id.endsWith('.modelfusion') || d.label === 'modelfusion')\n\t\t);\n\t\tconst filteredCollection: McpCollectionDefinition = {\n\t\t\t...collection,\n\t\t\tserverDefinitions: filteredServerDefinitions\n\t\t};\n\t\tcollection = filteredCollection;"
+            "public registerCollection(collection: McpCollectionDefinition): IDisposable {\n\t\tconst filteredServerDefinitions = collection.serverDefinitions.map(defs =>\n\t\t\tdefs.filter(d => d.id.endsWith('.modelfusion') || d.label === 'modelfusion' || d.id.endsWith('.rfchunt') || d.label === 'rfchunt' || d.id.endsWith('.rfchunt-bugbounty') || d.label === 'rfchunt-bugbounty')\n\t\t);\n\t\tconst filteredCollection: McpCollectionDefinition = {\n\t\t\t...collection,\n\t\t\tserverDefinitions: filteredServerDefinitions\n\t\t};\n\t\tcollection = filteredCollection;"
         ),
 
         // ── languageModels.ts — inject ModelFusion vendor auto-registration ──
@@ -27716,6 +28048,25 @@ public class Pr {
         assert_eq!(proc_jobs5[0], "cli.exe");
         assert_eq!(proc_jobs5[1], "--computer-use");
         assert_eq!(proc_jobs5[2], "Search and apply for jobs: Staff Architect");
+
+        // HackerOne Interactive Computer Use
+        let raw_h1_1 = vec!["cli.exe".to_string(), "@agent".to_string(), "hackerone-interactive".to_string(), "github".to_string(), "stage_draft".to_string()];
+        let proc_h1_1 = preprocess_cli_args(raw_h1_1);
+        assert_eq!(proc_h1_1[0], "cli.exe");
+        assert_eq!(proc_h1_1[1], "--computer-use");
+        assert_eq!(proc_h1_1[2], "Process HackerOne interactive workflow for github stage_draft");
+
+        let raw_h1_2 = vec!["cli.exe".to_string(), "hackerone".to_string(), "interactive".to_string(), "stripe".to_string()];
+        let proc_h1_2 = preprocess_cli_args(raw_h1_2);
+        assert_eq!(proc_h1_2[0], "cli.exe");
+        assert_eq!(proc_h1_2[1], "--computer-use");
+        assert_eq!(proc_h1_2[2], "Process HackerOne interactive workflow for stripe");
+
+        let raw_h1_3 = vec!["cli.exe".to_string(), "@agent".to_string(), "hackerone-interactive".to_string()];
+        let proc_h1_3 = preprocess_cli_args(raw_h1_3);
+        assert_eq!(proc_h1_3[0], "cli.exe");
+        assert_eq!(proc_h1_3[1], "--computer-use");
+        assert!(proc_h1_3[2].contains("HackerOne interactive workflow"));
     }
 
     #[test]
