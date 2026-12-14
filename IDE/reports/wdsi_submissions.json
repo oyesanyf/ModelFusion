@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "last_updated": "2026-12-14T22:04:28.171152+00:00",
+  "last_updated": "2026-12-14T23:19:40.445608+00:00",
   "submissions": [
     {
       "submission_id": "4325dedd-c9d3-4658-8236-91c0890c9d8e",
@@ -24463,7 +24463,34 @@
       "comments": "Clean, Authenticode digitally signed open-source release build of HugOS IDE v417 (SHA-256: 2c8cb0617d4fb66eaedf6ffda8b8e34b4a33e9ebd5a02f84be2b6bf9fe0b89fe). Requesting automated verification and SmartScreen false-positive suppression.",
       "tier": "Tier 3: Resilient Fallback Manifest",
       "status": "manifest_created"
+    },
+    {
+      "submission_id": "24e4b4ab-1b4e-436c-86d5-43e36b0acd34",
+      "timestamp": "2026-12-14T23:19:40.445286+00:00",
+      "file_path": "C:\\harfile\\ModelFusion\\IDE\\HugOS.msi",
+      "file_name": "HugOS.msi",
+      "file_size_bytes": 337874944,
+      "file_size_mb": 322.22,
+      "sha256": "5fba811ec694077dad84515d16bd5c7b19d291bd40a5e5b90b43414056445183",
+      "md5": "98f7d87784a3fc8ee931d3f80eea60be",
+      "product": "HugOS IDE",
+      "version": "418",
+      "company": "ModelFusion",
+      "email": "oyesanyf@gmail.com",
+      "signature": {
+        "signed": true,
+        "status": "Valid",
+        "status_message": "Signature verified.",
+        "subject": "CN=HugOS IDE",
+        "issuer": "CN=HugOS IDE",
+        "thumbprint": "D7B704F34911393C14FF0CD65BF5F37700A8E562",
+        "verifier": "PowerShell Get-AuthenticodeSignature"
+      },
+      "portal_url": "https://www.microsoft.com/en-us/wdsi/filesubmission",
+      "comments": "Clean, Authenticode digitally signed open-source release build of HugOS IDE v418 (SHA-256: 5fba811ec694077dad84515d16bd5c7b19d291bd40a5e5b90b43414056445183). Requesting automated verification and SmartScreen false-positive suppression.",
+      "tier": "Tier 3: Resilient Fallback Manifest",
+      "status": "manifest_created"
     }
   ],
-  "total_submissions": 906
+  "total_submissions": 907
 }

@@ -21,7 +21,55 @@ function generateWix(srcDir, outputFile) {
     const directories = [];
     const components = [];
 
+    const resolvedSrcDir = path.resolve(srcDir);
+    const rootResourcesAppDir = path.join(resolvedSrcDir, 'resources', 'app');
+
+    // Detect complete versioned commit runtime directory (e.g., 7e7950df89 with icudtl.dat and resources/app)
+    let versionedRuntimeDir = null;
+    try {
+        const topEntries = fs.readdirSync(resolvedSrcDir);
+        // Prefer 7e7950df89 if present, otherwise any matching commit hash directory
+        const orderedEntries = topEntries.sort((a, b) => {
+            if (a.toLowerCase() === '7e7950df89') return -1;
+            if (b.toLowerCase() === '7e7950df89') return 1;
+            return a.localeCompare(b);
+        });
+        for (const entry of orderedEntries) {
+            if (/^[0-9a-f]{8,40}$/i.test(entry)) {
+                const candidate = path.join(resolvedSrcDir, entry);
+                if (fs.statSync(candidate).isDirectory() &&
+                    fs.existsSync(path.join(candidate, 'icudtl.dat')) &&
+                    fs.existsSync(path.join(candidate, 'resources', 'app'))) {
+                    versionedRuntimeDir = candidate;
+                    break;
+                }
+            }
+        }
+    } catch (e) {}
+
+    const duplicateRootRuntimeFiles = new Set([
+        'icudtl.dat',
+        'v8_context_snapshot.bin',
+        'snapshot_blob.bin',
+        'resources.pak',
+        'chrome_100_percent.pak',
+        'chrome_200_percent.pak',
+        'd3dcompiler_47.dll',
+        'dxcompiler.dll',
+        'dxil.dll',
+        'ffmpeg.dll',
+        'libegl.dll',
+        'libglesv2.dll',
+        'vk_swiftshader.dll',
+        'vk_swiftshader_icd.json',
+        'vulkan-1.dll',
+        'licenses.chromium.html',
+    ]);
+
     function walk(currentPath, parentDirId) {
+        const resolvedCurrent = path.resolve(currentPath);
+        const isRoot = resolvedCurrent === resolvedSrcDir;
+        const isRootResourcesApp = resolvedCurrent === rootResourcesAppDir;
         const items = fs.readdirSync(currentPath);
         for (const item of items) {
             const itemPath = path.join(currentPath, item);
@@ -30,15 +78,23 @@ function generateWix(srcDir, outputFile) {
 
             if (stat.isDirectory()) {
                 // Exclude large model caches, duplicate database directories, test runs, and caches
-                // Windows Installer .cab format has a strict 2 GB size limit.
+                // Note: versioned commit runtime dirs (e.g. 7e7950df89) MUST be included so HugOS.exe can load ICU/V8/resources.
                 if (itemLower === 'ov_models' ||
                     itemLower === '.git' ||
                     itemLower === '__pycache__' ||
                     itemLower === '.pytest_cache' ||
-                    itemLower === '7e7950df89' ||
-                    /^[0-9a-f]{8,40}$/i.test(itemLower) ||
                     (itemLower === 'db' && path.basename(currentPath).toLowerCase() === 'bin')) {
                     continue;
+                }
+                if (versionedRuntimeDir) {
+                    if (isRoot && itemLower === 'locales' && fs.existsSync(path.join(versionedRuntimeDir, 'locales'))) {
+                        continue;
+                    }
+                    if (isRootResourcesApp &&
+                        (itemLower === 'extensions' || itemLower === 'node_modules' || itemLower === 'out') &&
+                        fs.existsSync(path.join(versionedRuntimeDir, 'resources', 'app', item))) {
+                        continue;
+                    }
                 }
                 const dirId = `dir_${dirIdCounter++}`;
                 directories.push({
@@ -51,6 +107,18 @@ function generateWix(srcDir, outputFile) {
                 // Skip source maps (.map files), pyc files, backup files, and duplicate (N).exe binaries
                 if (item.endsWith('.map') || item.endsWith('.pyc') || item.endsWith('.old') || item.endsWith('.bak') || /\(\d+\)\.exe$/i.test(item)) {
                     continue;
+                }
+                if (versionedRuntimeDir && isRoot && duplicateRootRuntimeFiles.has(itemLower)) {
+                    const verFilePath = path.join(versionedRuntimeDir, item);
+                    if (fs.existsSync(verFilePath)) {
+                        try {
+                            const verStat = fs.statSync(verFilePath);
+                            if (verStat.isFile() && verStat.size === stat.size &&
+                                fs.readFileSync(itemPath).equals(fs.readFileSync(verFilePath))) {
+                                continue;
+                            }
+                        } catch (e) {}
+                    }
                 }
                 const relSource = path.relative(path.dirname(outputFile), itemPath);
                 components.push({
@@ -122,7 +190,7 @@ function generateWix(srcDir, outputFile) {
   <Package Name="HugOS IDE" Manufacturer="HugOS Team" Version="${version}" UpgradeCode="d77b7e06-80ba-4137-bcf4-654b95ccebc5" Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" />
 
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" MaximumUncompressedMediaSize="1200" />
 
     <Icon Id="HugOSIcon.ico" SourceFile="${escapeXml(iconPath)}" />
     <Property Id="ARPPRODUCTICON" Value="HugOSIcon.ico" />
