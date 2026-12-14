@@ -5585,7 +5585,6 @@ pub async fn run_rfchunt_hackerone_interactive_action(
     let draft_path_clean = staged_draft_path.map(|p| p.trim()).filter(|p| !p.is_empty());
     let mut staged_draft_summary = serde_json::json!(null);
     let mut poc_verified = false;
-    let mut draft_ready = false;
 
     if let Some(dp) = draft_path_clean {
         let p = std::path::Path::new(dp);
@@ -5596,7 +5595,7 @@ pub async fn run_rfchunt_hackerone_interactive_action(
                         poc_verified = v.get("poc_verified").and_then(|b| b.as_bool()).unwrap_or(false);
                         let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("unknown");
                         let issues = v.get("quality_gate_issues").cloned().unwrap_or_else(|| serde_json::json!([]));
-                        draft_ready = st == "staged_ready" && poc_verified;
+                        let draft_ready = st == "staged_ready" && poc_verified;
                         staged_draft_summary = serde_json::json!({
                             "loaded": true,
                             "path": dp,
@@ -5703,6 +5702,76 @@ pub async fn run_rfchunt_hackerone_interactive_action(
         ],
         "browser_steps": browser_steps,
         "computer_use_result": cu_res
+    }))
+}
+
+/// Executes RFCHunt's `autoprovision.py` (`shell = false`, process-scoped environment only)
+/// to auto-provision all RFCHunt security scanners and isolated Cisco MCP/Skill scanners for HugOS IDE.
+pub async fn run_rfchunt_autoprovision_action(
+    force: bool,
+    no_models: bool,
+    no_docker: bool,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let script = rfchunt_root.join("autoprovision.py");
+    if !script.is_file() {
+        return Err((
+            404,
+            format!("RFCHunt autoprovision.py not found at {}", script.display()),
+        ));
+    }
+    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+        r"C:\Python314\python.exe".to_string()
+    } else {
+        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
+    };
+
+    let mut cmd = tokio::process::Command::new(&py);
+    cmd.arg(&script)
+        .current_dir(&rfchunt_root)
+        .env("PYTHONPATH", &rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    if force {
+        cmd.arg("--force");
+    }
+    if no_models {
+        cmd.arg("--no-models");
+    }
+    if no_docker {
+        cmd.arg("--no-docker");
+    }
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| (500, format!("Failed to launch autoprovision.py: {}", e)))?;
+
+    let report_path = rfchunt_root.join("tools").join("provision_report.json");
+    let report = std::fs::read_to_string(&report_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::json!(null));
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout_tail: String = stdout_str.chars().rev().take(2400).collect::<String>().chars().rev().collect();
+    let stderr_tail: String = stderr_str.chars().rev().take(1200).collect::<String>().chars().rev().collect();
+
+    Ok(serde_json::json!({
+        "status": if output.status.success() { "ok" } else { "error" },
+        "exit_code": output.status.code().unwrap_or(-1),
+        "rfchunt_root": rfchunt_root.to_string_lossy(),
+        "script": script.to_string_lossy(),
+        "report_path": report_path.to_string_lossy(),
+        "report": report,
+        "stdout_tail": stdout_tail,
+        "stderr_tail": stderr_tail
     }))
 }
 
@@ -14655,6 +14724,30 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
     eprintln!("🚀 [SERVER] ModelFusion Master Server active on http://127.0.0.1:{}", active_port);
     println!("ModelFusion API server running on http://127.0.0.1:{}", active_port);
     save_active_port_info(active_port);
+
+    // Non-blocking first-launch RFCHunt Auto-Provisioner (runs `autoprovision.py --no-models` when report is absent or forced)
+    tokio::spawn(async {
+        let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+        let script = rfchunt_root.join("autoprovision.py");
+        let report_path = rfchunt_root.join("tools").join("provision_report.json");
+        let force_on_start = std::env::var("RFCHUNT_AUTOPROVISION_ON_START")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let disabled = std::env::var("RFCHUNT_AUTOPROVISION_DISABLE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !disabled && script.is_file() && (!report_path.is_file() || force_on_start) {
+            eprintln!("⚡ [RFCHUNT] Starting background tool auto-provisioning via {}...", script.display());
+            match run_rfchunt_autoprovision_action(false, true, false).await {
+                Ok(val) => eprintln!(
+                    "✅ [RFCHUNT] Auto-provisioning finished (status={}, report={})",
+                    val["status"].as_str().unwrap_or("unknown"),
+                    val["report_path"].as_str().unwrap_or("")
+                ),
+                Err((_, msg)) => eprintln!("⚠️ [RFCHUNT] Background auto-provisioning notice: {}", msg),
+            }
+        }
+    });
     
     let db_path_opt = db_path.clone();
 
@@ -18645,6 +18738,51 @@ public class ShortcutHelper {
                     ),
                     Err((403, msg)) => (
                         "HTTP/1.1 403 Forbidden",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt Auto-Provision Endpoint (/api/rfchunt/autoprovision, loopback-gated) ──
+            if request_path == "/api/rfchunt/autoprovision" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt autoprovision endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let force = request_json.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let no_models = request_json.get("no_models").and_then(|v| v.as_bool()).unwrap_or(true);
+                let no_docker = request_json.get("no_docker").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let (status_line, resp_body) = match run_rfchunt_autoprovision_action(force, no_models, no_docker).await {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((404, msg)) => (
+                        "HTTP/1.1 404 Not Found",
                         serde_json::json!({"status": "error", "error": msg}).to_string(),
                     ),
                     Err((_, msg)) => (
@@ -24579,6 +24717,15 @@ async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
                     )
                     .await
                     {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rfchunt_autoprovision" => {
+                    let force = arguments["force"].as_bool().unwrap_or(false);
+                    let no_models = arguments["no_models"].as_bool().unwrap_or(true);
+                    let no_docker = arguments["no_docker"].as_bool().unwrap_or(false);
+                    match run_rfchunt_autoprovision_action(force, no_models, no_docker).await {
                         Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
                         Err((_, msg)) => format!("Error: {}", msg),
                     }

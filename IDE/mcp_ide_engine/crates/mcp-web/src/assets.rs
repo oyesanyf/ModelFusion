@@ -253,6 +253,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <button class="nav-btn" onclick="switchTab('tab-tasks')">Tasks</button>
             <button class="nav-btn" onclick="switchTab('tab-telemetry')">Telemetry</button>
             <button class="nav-btn" onclick="switchTab('tab-mcp')">MCP Tools</button>
+            <button class="nav-btn" onclick="switchTab('tab-hackerone')">🛡️ HackerOne</button>
             <button class="nav-btn" onclick="switchTab('tab-logs')">Logs</button>
         </nav>
     </header>
@@ -380,6 +381,41 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
                     <button class="btn-action" onclick="document.getElementById('logs-box').innerHTML = ''">Clear</button>
                 </div>
                 <div id="logs-box" class="log-container"></div>
+            </div>
+        </div>
+
+        <!-- HACKERONE INTERACTIVE HITL TAB -->
+        <div id="tab-hackerone" class="tab-pane">
+            <div class="card">
+                <div class="card-header">
+                    <span>🛡️ HackerOne Interactive Computer Use (RFCHunt MCP + HITL Gate)</span>
+                    <span class="badge">Never Bypasses CAPTCHA / Turnstile</span>
+                </div>
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.75rem;">
+                    <div class="form-group">
+                        <label>Program Handle</label>
+                        <input type="text" id="h1-program" placeholder="e.g. github, stripe" value="github">
+                    </div>
+                    <div class="form-group">
+                        <label>Action</label>
+                        <select id="h1-action">
+                            <option value="stage_draft">stage_draft (HITL Safe)</option>
+                            <option value="inspect_scope">inspect_scope</option>
+                            <option value="check_inbox">check_inbox</option>
+                            <option value="submit_approved_draft">submit_approved_draft (Requires poc_verified)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>RFCHunt Staged Draft JSON (optional)</label>
+                        <input type="text" id="h1-draft-path" placeholder="reports/hackerone/github_draft.json">
+                    </div>
+                </div>
+                <div style="display: flex; gap: 0.75rem; margin-top: 0.75rem; flex-wrap: wrap;">
+                    <button class="btn-action" onclick="runHackerOneInteractive()">Run HackerOne HITL Plan</button>
+                    <button class="btn-action" onclick="callRfcHuntHandoffSpec()">Query RFCHunt MCP Handoff Spec</button>
+                    <button class="btn-action" onclick="runRfcHuntAutoProvision()">⚡ Auto-Provision RFCHunt Tools</button>
+                </div>
+                <pre id="h1-result" style="margin-top: 1rem; background: var(--bg-primary); border: 1px solid var(--border); padding: 0.75rem; border-radius: var(--radius); overflow-x: auto; font-size: 0.82rem;">Ready for interactive HackerOne workflow...</pre>
             </div>
         </div>
     </main>
@@ -510,6 +546,70 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
             const result = await res.json();
             out.innerText = JSON.stringify(result, null, 2);
+        }
+
+        async function runHackerOneInteractive() {
+            const out = document.getElementById('h1-result');
+            out.innerText = 'Evaluating HackerOne HITL plan...';
+            const res = await fetch('/api/rfchunt/hackerone-interactive', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    program_handle: document.getElementById('h1-program').value.trim(),
+                    action: document.getElementById('h1-action').value,
+                    staged_draft_path: document.getElementById('h1-draft-path').value.trim() || undefined
+                })
+            });
+            const data = await res.json();
+            out.innerText = JSON.stringify(data, null, 2);
+        }
+
+        async function runRfcHuntAutoProvision() {
+            const out = document.getElementById('h1-result');
+            out.innerText = 'Running RFCHunt autoprovision.py (no_models=true)...';
+            const res = await fetch('/api/rfchunt/autoprovision', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ no_models: true, no_docker: true })
+            });
+            const data = await res.json();
+            out.innerText = JSON.stringify(data, null, 2);
+        }
+
+        async function callRfcHuntHandoffSpec() {
+            const out = document.getElementById('h1-result');
+            out.innerText = 'Querying rfchunt-bugbounty MCP bb_browser_handoff_spec...';
+            const res = await fetch('/api/tools/call', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    name: 'rfchunt_mcp_proxy',
+                    arguments: {
+                        server: 'rfchunt-bugbounty',
+                        tool_name: 'bb_browser_handoff_spec',
+                        arguments: {
+                            platform: 'hackerone',
+                            program_handle: document.getElementById('h1-program').value.trim() || 'github',
+                            action: document.getElementById('h1-action').value,
+                            staged_draft_path: document.getElementById('h1-draft-path').value.trim() || undefined
+                        }
+                    }
+                })
+            });
+            const data = await res.json();
+            out.innerText = JSON.stringify(data, null, 2);
+        }
+
+        async function runRfcHuntAutoProvision() {
+            const out = document.getElementById('h1-result');
+            out.innerText = 'Running RFCHunt autoprovision.py (no_models=true)...';
+            const res = await fetch('/api/rfchunt/autoprovision', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ no_models: true, no_docker: true })
+            });
+            const data = await res.json();
+            out.innerText = JSON.stringify(data, null, 2);
         }
 
         // Live SSE Log Stream

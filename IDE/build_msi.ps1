@@ -1,4 +1,4 @@
-# HugOS IDE Signed MSI Packaging Script
+﻿# HugOS IDE Signed MSI Packaging Script
 # This script compiles, copies cli.exe, signs all binaries, generates a WiX manifest, and builds/signs the final MSI.
 
 $PSScriptRoot = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition
@@ -15,6 +15,7 @@ $toolDirs = @(
     "D:\tools\nodejs",
     "D:\tools\wix\PFiles64\WiX Toolset v5.0\bin",
     "C:\Users\oyesanyf\wix_tools\PFiles64\WiX Toolset v5.0\bin",
+    (Join-Path $env:USERPROFILE ".dotnet\tools"),
     "D:\tools\gh\bin",
     "C:\Program Files\dotnet",
     "C:\Users\oyesanyf\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.MSVCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin"
@@ -657,7 +658,8 @@ if (Test-Path $patchProductJsonScript) {
 
 $verifyProductJsonScript = Join-Path $PSScriptRoot "verify_product_json.ps1"
 if (Test-Path $verifyProductJsonScript) {
-    & powershell -ExecutionPolicy Bypass -File $verifyProductJsonScript -PackDir $vsCodePackDir -CheckInstalled $false
+    $hasVerDir = @(Get-ChildItem $vsCodePackDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9a-f]{7,40}$' }).Count -gt 0
+    & powershell -ExecutionPolicy Bypass -File $verifyProductJsonScript -PackDir $vsCodePackDir -CheckInstalled $false -RequireVersionedDir $hasVerDir
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[ERROR] product.json verification failed! Aborting MSI build." -ForegroundColor Red
         Exit 1
@@ -675,6 +677,18 @@ if (Test-Path $patchWorkbenchScript) {
         Exit 1
     }
     Write-Host "[OK] Applied workbench chat enablement patches" -ForegroundColor Green
+}
+
+# 4.9755 Apply RFCHunt MCP & HackerOne Interactive Computer Use IDE migration patches
+Write-Host "[INFO] Applying RFCHunt MCP & HackerOne Interactive Computer Use IDE patches..." -ForegroundColor Yellow
+$patchRfcHuntIdeScript = Join-Path $PSScriptRoot "patch_rfchunt_ide.py"
+if (Test-Path $patchRfcHuntIdeScript) {
+    python $patchRfcHuntIdeScript "$vsCodePackDir" --skip-installed
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] patch_rfchunt_ide script failed! Aborting MSI build." -ForegroundColor Red
+        Exit 1
+    }
+    Write-Host "[OK] Applied RFCHunt MCP & HackerOne Interactive IDE patches" -ForegroundColor Green
 }
 
 # 4.976 Apply utility model preset & BYOK popup suppression patches

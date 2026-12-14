@@ -15,10 +15,14 @@ from ctypes import wintypes
 import subprocess
 import hashlib
 
-REPO_ROOT = r"D:\harfile\ModelFusion"
-WIX_EXE = r"D:\tools\wix5\wix.exe"
-if not os.path.exists(WIX_EXE):
-    WIX_EXE = r"D:\tools\wix\PFiles64\WiX Toolset v5.0\bin\wix.exe"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_wix_candidates = [
+    r"D:\tools\wix5\wix.exe",
+    r"D:\tools\wix\PFiles64\WiX Toolset v5.0\bin\wix.exe",
+    os.path.join(os.environ.get("USERPROFILE", ""), ".dotnet", "tools", "wix.exe"),
+    shutil.which("wix") or "",
+]
+WIX_EXE = next((w for w in _wix_candidates if w and os.path.isfile(w)), _wix_candidates[0])
 PFX_PATH = os.path.join(REPO_ROOT, "IDE", "hugos-signing-cert.pfx")
 PFX_PASS = "HugOSPassword123!"
 
@@ -174,9 +178,10 @@ def main():
         print("[INFO] Deploying high-res multi-layer icons across all targets...")
         subprocess.run([sys.executable, deploy_script], check=True)
 
-    # 3. Restore official Microsoft-signed binaries and runtime (only needed for IDE build)
+    # 3. Restore official Microsoft-signed binaries and runtime (only when VSCode zip archive is present)
     restore_script = os.path.join(REPO_ROOT, "IDE", "restore_microsoft_signatures.py")
-    if target in ("ide", "all") and os.path.exists(restore_script):
+    vscode_zip = os.path.join(REPO_ROOT, "IDE", "vscode-1.126.0-win32-x64.zip")
+    if target in ("ide", "all") and os.path.exists(restore_script) and os.path.exists(vscode_zip):
         print("[INFO] Restoring official Microsoft-signed VSCode binaries & commit runtime...")
         subprocess.run([sys.executable, restore_script], check=True)
 

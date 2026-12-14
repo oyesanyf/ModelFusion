@@ -1656,5 +1656,21 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
                 }
             }
         }),
+        serde_json::json!({
+            "name": "rfchunt_autoprovision",
+            "cmd": "@agent autoprovision ",
+            "icon": "⚡",
+            "category": "security",
+            "label": "RFCHunt Tool Auto-Provisioner",
+            "description": "Execute C:\\harfile\\rfchunt\\autoprovision.py (`shell=false`, process-scoped env) to auto-provision all RFCHunt security tools and isolated Cisco MCP/Skill scanners for HugOS IDE",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "force": {"type": "boolean", "default": false, "description": "Force re-provisioning of already installed tools"},
+                    "no_models": {"type": "boolean", "default": true, "description": "Skip Ollama model downloads during tool provisioning"},
+                    "no_docker": {"type": "boolean", "default": false, "description": "Skip Docker health/autofix checks"}
+                }
+            }
+        }),
     ]
 }

@@ -97,6 +97,8 @@ pub fn create_router(state: AppState) -> Router {
         // MCP Protocol Introspection & Execution
         .route("/api/tools", get(list_tools_handler))
         .route("/api/tools/call", post(call_tool_handler))
+        .route("/api/rfchunt/hackerone-interactive", post(hackerone_interactive_handler))
+        .route("/api/rfchunt/autoprovision", post(rfchunt_autoprovision_handler))
         .route("/api/resources", get(list_resources_handler))
         .route("/api/prompts", get(list_prompts_handler))
         // Model Selection & Allocation
@@ -196,6 +198,44 @@ async fn call_tool_handler(
         _meta: None,
     };
     let cancel = mcp_core::cancellation::HierarchicalCancellationToken::new_root("web_tool_call");
+    match state.mcp_server.tools().call(params, cancel, None).await {
+        Ok(res) => Ok(Json(res)),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )),
+    }
+}
+
+async fn hackerone_interactive_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<Json<CallToolResult>, (StatusCode, Json<Value>)> {
+    let params = mcp_protocol::types::CallToolParams {
+        name: "hackerone_interactive".to_string(),
+        arguments: Some(payload),
+        _meta: None,
+    };
+    let cancel = mcp_core::cancellation::HierarchicalCancellationToken::new_root("h1_interactive");
+    match state.mcp_server.tools().call(params, cancel, None).await {
+        Ok(res) => Ok(Json(res)),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )),
+    }
+}
+
+async fn rfchunt_autoprovision_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<Json<CallToolResult>, (StatusCode, Json<Value>)> {
+    let params = mcp_protocol::types::CallToolParams {
+        name: "rfchunt_autoprovision".to_string(),
+        arguments: Some(payload),
+        _meta: None,
+    };
+    let cancel = mcp_core::cancellation::HierarchicalCancellationToken::new_root("rfchunt_autoprovision");
     match state.mcp_server.tools().call(params, cancel, None).await {
         Ok(res) => Ok(Json(res)),
         Err(err) => Err((

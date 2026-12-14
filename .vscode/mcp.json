@@ -4,12 +4,12 @@
       "type": "stdio",
       "command": "C:\\Python314\\python.exe",
       "args": [
-        "c:\\harfile\\rfchunt\\mcp_server.py",
+        "C:\\harfile\\rfchunt\\mcp_server.py",
         "--db",
-        "c:\\harfile\\rfchunt\\terminator.db"
+        "C:\\harfile\\rfchunt\\terminator.db"
       ],
       "env": {
-        "PYTHONPATH": "c:\\harfile\\rfchunt",
+        "PYTHONPATH": "C:\\harfile\\rfchunt",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1"
       }
@@ -18,10 +18,10 @@
       "type": "stdio",
       "command": "C:\\Python314\\python.exe",
       "args": [
-        "c:\\harfile\\rfchunt\\bugbounty_mcp_server.py"
+        "C:\\harfile\\rfchunt\\bugbounty_mcp_server.py"
       ],
       "env": {
-        "PYTHONPATH": "c:\\harfile\\rfchunt",
+        "PYTHONPATH": "C:\\harfile\\rfchunt",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1"
       }
