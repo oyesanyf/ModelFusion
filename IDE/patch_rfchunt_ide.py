@@ -117,88 +117,311 @@ def patch_workbench_mcp_registry_content(content: str) -> Tuple[str, bool]:
     return new_content, count > 0
 
 
+def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
+    """
+    Idempotently injects `createChatParticipant("hugos.rfchunt", ...)` and
+    `createChatParticipant("hugos.hackerone", ...)` right after
+    `<vscode>.lm.registerMcpServerDefinitionProvider("modelfusion", provider);`
+    inside `ModelFusionMcpContrib._registerModelFusionMcpDefinitionProvider()`.
+    """
+    if (
+        'createChatParticipant("hugos.rfchunt"' in content
+        and 'createChatParticipant("hugos.hackerone"' in content
+        and 'createChatParticipant("hugos.hunt247"' in content
+        and 'runHackerOneVisionUrlHunt' in content
+    ):
+        return content, False
+
+    reg_pat = re.compile(
+        r"((?P<vs>[A-Za-z_$][\w$]*)\.lm\.registerMcpServerDefinitionProvider\(\s*['\"]modelfusion['\"]\s*,\s*[^)]+\)\s*;)"
+    )
+    m = reg_pat.search(content)
+    if not m:
+        return content, False
+
+    vs = m.group("vs")
+    stmt = m.group(1)
+    participant_block = (
+        f"{stmt}\n"
+        f"        try {{\n"
+        f"          if (!globalThis.__hugosRfcHuntParticipantsRegistered && {vs}.chat && typeof {vs}.chat.createChatParticipant === \"function\") {{\n"
+        f"            globalThis.__hugosRfcHuntParticipantsRegistered = true;\n"
+        f"            const _pathRf = require(\"path\");\n"
+        f"            const _vsWs = typeof vscode90 !== \"undefined\" ? vscode90 : {vs};\n"
+        f"            const _makeRfHandler = (participantRole) => async (request, _context, stream, _token) => {{\n"
+        f"              const cmd = String((request && request.command) || \"\").trim().toLowerCase();\n"
+        f"              const prompt = String((request && request.prompt) || \"\").trim();\n"
+        f"              let _bridge;\n"
+        f"              try {{\n"
+        f"                _bridge = require(_pathRf.join(__dirname, \"rfchunt_ide_bridge.js\"));\n"
+        f"              }} catch (loadErr) {{\n"
+        f"                stream.markdown(`❌ Failed to load \\`rfchunt_ide_bridge.js\\`: ${{loadErr.message}}`);\n"
+        f"                return {{ metadata: {{ command: cmd, status: \"error\" }} }};\n"
+        f"              }}\n"
+        f"              try {{\n"
+        f"                if (\n"
+        f"                  cmd === \"vision\" ||\n"
+        f"                  (/\\bvision\\b/i.test(prompt) && /https:\\/\\/(?:www\\.)?hackerone\\.com\\//i.test(prompt))\n"
+        f"                ) {{\n"
+        f"                  const urlM = prompt.match(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/i);\n"
+        f"                  const vtM = prompt.match(/--(?:vision-target|target)(?:=|\\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\\s]+))/i);\n"
+        f"                  const vmM = prompt.match(/--(?:vision-model|model)(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  stream.progress(\"Running local Computer Vision (moondream) + live CDP on HackerOne URL...\");\n"
+        f"                  const res = await _bridge.runHackerOneVisionUrlHunt({{\n"
+        f"                    url: urlM ? urlM[0] : undefined,\n"
+        f"                    goal: prompt,\n"
+        f"                    visionTarget: vtM ? (vtM[1] || vtM[2] || vtM[3]) : undefined,\n"
+        f"                    visionModel: vmM ? vmM[1] : undefined,\n"
+        f"                    executeVisionClick: /--click\\b/i.test(prompt),\n"
+        f"                    cdpPort: 9222,\n"
+        f"                    autoLaunchBrowser: true,\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: \"vision\", status: res.status }} }};\n"
+        f"                }}\n"
+        f"                if (\n"
+        f"                  participantRole === \"hunt247\" ||\n"
+        f"                  cmd === \"247\" ||\n"
+        f"                  (participantRole === \"rfchunt\" && /^247\\b/i.test(prompt)) ||\n"
+        f"                  (participantRole === \"hackerone\" && /^247\\b/i.test(prompt))\n"
+        f"                ) {{\n"
+        f"                  const subCmd = participantRole === \"hunt247\"\n"
+        f"                    ? (cmd || (prompt.split(/\\s+/)[0] || \"start\").toLowerCase().replace(/^\\//, \"\"))\n"
+        f"                    : ((prompt.replace(/^247\\b/i, \"\").trim().split(/\\s+/)[0] || \"start\").toLowerCase().replace(/^\\//, \"\"));\n"
+        f"                  const dryRun = /--dry-run\\b/i.test(prompt);\n"
+        f"                  const headlessOnly = /--headless-only\\b/i.test(prompt);\n"
+        f"                  const noBrowserHunt = /--no-browser-hunt\\b/i.test(prompt);\n"
+        f"                  const progM = prompt.match(/--program(?:=|\\s+)([A-Za-z0-9_-]{{1,64}})/i);\n"
+        f"                  const tgtM = prompt.match(/--target(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const modelM = prompt.match(/--model(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const h247Opts = {{\n"
+        f"                    dryRun,\n"
+        f"                    headlessOnly,\n"
+        f"                    noBrowserHunt,\n"
+        f"                    program: progM ? progM[1] : undefined,\n"
+        f"                    target: tgtM ? tgtM[1] : undefined,\n"
+        f"                    model: modelM ? modelM[1] : undefined,\n"
+        f"                    restart: /--restart\\b/i.test(prompt),\n"
+        f"                  }};\n"
+        f"                  if (subCmd === \"status\") {{\n"
+        f"                    const st = _bridge.getHunt247Status();\n"
+        f"                    stream.markdown(st.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"status\", status: st.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (subCmd === \"stop\") {{\n"
+        f"                    const st = _bridge.stopHunt247Daemon();\n"
+        f"                    stream.markdown(st.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"stop\", status: st.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (subCmd === \"once\") {{\n"
+        f"                    stream.progress(\"Running single @hunt247 autonomous hunt cycle...\");\n"
+        f"                    const res = await _bridge.runHunt247OnceAsync(h247Opts);\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"once\", status: res.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (subCmd === \"inbox\") {{\n"
+        f"                    stream.progress(\"Attaching live CDP (:9222) HackerOne Inbox & checking ready drafts...\");\n"
+        f"                    const h1 = await _bridge.runHackerOneInteractiveInIde({{\n"
+        f"                      action: \"check_inbox\",\n"
+        f"                      liveCdp: true,\n"
+        f"                      autoLaunchBrowser: true,\n"
+        f"                      cdpPort: 9222,\n"
+        f"                    }});\n"
+        f"                    const st = _bridge.getHunt247Status();\n"
+        f"                    stream.markdown(`${{h1.markdown}}\\n\\n---\\n\\n${{st.markdown}}`);\n"
+        f"                    return {{ metadata: {{ command: \"inbox\", status: h1.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (subCmd === \"schedule\" || subCmd === \"unschedule\") {{\n"
+        f"                    const install = subCmd === \"schedule\";\n"
+        f"                    stream.progress(`${{install ? \"Installing\" : \"Removing\"}} 24/7 Task Scheduler job...`);\n"
+        f"                    const res = await _bridge.manageHunt247ScheduleAsync(install, h247Opts);\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: subCmd, status: res.status }} }};\n"
+        f"                  }}\n"
+        f"                  stream.progress(\"Starting 24/7 autonomous RFCHunt + HackerOne hunter daemon...\");\n"
+        f"                  const res = await _bridge.startHunt247Daemon(h247Opts);\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: \"start\", status: res.status }} }};\n"
+        f"                }}\n"
+        f"                if (cmd === \"autoprovision\" || /^autoprovision\\b/i.test(prompt)) {{\n"
+        f"                  stream.progress(\"Running RFCHunt autoprovision.py...\");\n"
+        f"                  const res = await _bridge.runRfcHuntAutoProvisionAsync({{\n"
+        f"                    noModels: !/--models\\b/i.test(prompt),\n"
+        f"                    force: /--force\\b/i.test(prompt),\n"
+        f"                    noDocker: /--no-docker\\b/i.test(prompt),\n"
+        f"                  }});\n"
+        f"                  const tail = res.stdout ? `\\n\\n\\`\\`\\`text\\n${{res.stdout.slice(-1200)}}\\n\\`\\`\\`` : \"\";\n"
+        f"                  stream.markdown(res.markdown + tail);\n"
+        f"                  return {{ metadata: {{ command: \"autoprovision\", status: res.status }} }};\n"
+        f"                }}\n"
+        f"                if (\n"
+        f"                  cmd === \"rfchunt-all\" ||\n"
+        f"                  cmd === \"rfchunt-ensemble\" ||\n"
+        f"                  cmd === \"ensemble-audit\" ||\n"
+        f"                  /(?:--all\\b|--ensemble\\b|--proxy\\b)/i.test(prompt)\n"
+        f"                ) {{\n"
+        f"                  const wsFolders = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                  const defaultTarget = (wsFolders[0] && wsFolders[0].uri && wsFolders[0].uri.fsPath) || process.cwd();\n"
+        f"                  const proxyM = prompt.match(/--proxy(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const progM = prompt.match(/--program(?:=|\\s+)([A-Za-z0-9_-]{{1,64}})/i);\n"
+        f"                  const outM = prompt.match(/--output-dir(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const cleanedTokens = prompt\n"
+        f"                    .replace(/--proxy(?:=|\\s+)[^\\s]+/gi, \"\")\n"
+        f"                    .replace(/--program(?:=|\\s+)[A-Za-z0-9_-]+/gi, \"\")\n"
+        f"                    .replace(/--output-dir(?:=|\\s+)[^\\s]+/gi, \"\")\n"
+        f"                    .replace(/--(?:all|ensemble|dry-run|embedded|no-llm|stride)\\b/gi, \"\")\n"
+        f"                    .trim();\n"
+        f"                  const targetToken = cleanedTokens.split(/\\s+/).find((t) => t && !t.startsWith(\"-\")) || defaultTarget;\n"
+        f"                  stream.progress(`Running RFCHunt --all --ensemble --proxy on ${{targetToken}}...`);\n"
+        f"                  const res = await _bridge.runRfcHuntAllEnsembleProxyAsync({{\n"
+        f"                    target: targetToken,\n"
+        f"                    proxy: proxyM ? proxyM[1] : \"auto\",\n"
+        f"                    program: progM ? progM[1] : undefined,\n"
+        f"                    outputDir: outM ? outM[1] : undefined,\n"
+        f"                    dryRun: /--dry-run\\b/i.test(prompt),\n"
+        f"                    embedded: /--embedded\\b/i.test(prompt),\n"
+        f"                    noLlm: /--no-llm\\b/i.test(prompt),\n"
+        f"                    stride: /--stride\\b/i.test(prompt),\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: cmd || \"rfchunt-ensemble\", status: res.status }} }};\n"
+        f"                }}\n"
+        f"                if (\n"
+        f"                  participantRole === \"hackerone\" ||\n"
+        f"                  [\"inspect_scope\", \"check_inbox\", \"stage_draft\", \"submit_approved_draft\", \"computer-use\", \"hackerone\", \"hackerone-interactive\"].includes(cmd) ||\n"
+        f"                  /\\b(?:hackerone|inspect_scope|check_inbox|stage_draft|submit_approved_draft)\\b/i.test(prompt)\n"
+        f"                ) {{\n"
+        f"                  const action = [\"inspect_scope\", \"check_inbox\", \"stage_draft\", \"submit_approved_draft\"].includes(cmd) ? cmd : undefined;\n"
+        f"                  stream.progress(\"Connecting to live Chromium CDP for HackerOne HITL workflow...\");\n"
+        f"                  const res = await _bridge.runHackerOneInteractiveInIde({{\n"
+        f"                    action,\n"
+        f"                    goal: prompt || (cmd ? `hackerone ${{cmd}}` : \"hackerone check_inbox\"),\n"
+        f"                    liveCdp: true,\n"
+        f"                    autoLaunchBrowser: true,\n"
+        f"                    cdpPort: 9222,\n"
+        f"                    fillDraftFields: /--fill\\b/i.test(prompt),\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: cmd || \"hackerone\", status: res.status }} }};\n"
+        f"                }}\n"
+        f"                const prov = _bridge.getRfcHuntProvisionReport();\n"
+        f"                const sum = prov && prov.summary ? prov.summary : {{}};\n"
+        f"                const ready = sum.installed_count != null ? `${{sum.installed_count}}/${{sum.total}}` : \"not yet provisioned\";\n"
+        f"                stream.markdown([\n"
+        f"                  \"### 🛡️ HugOS RFCHunt Security & Bug Bounty Assistant\",\n"
+        f"                  \"\",\n"
+        f"                  `- **Provisioned Tools:** \\`${{ready}}\\` (\\`${{prov.report_path}}\\`)`,\n"
+        f"                  \"\",\n"
+        f"                  \"**Available Commands:**\",\n"
+        f"                  \"- \\`@rfchunt /autoprovision\\` — Provision RFCHunt security scanners & isolated Cisco MCP/Skill auditors\",\n"
+        f"                  \"- \\`@rfchunt /rfchunt-all\\` / \\`@rfchunt /rfchunt-ensemble\\` — Run \\`rfc_hunt_swarm.py --all --ensemble --proxy\\`\",\n"
+        f"                  \"- \\`@rfchunt /check_inbox\\` · \\`@rfchunt /inspect_scope\\` · \\`@rfchunt /stage_draft\\` — Live CDP HackerOne HITL workflows\",\n"
+        f"                ].join(\"\\n\"));\n"
+        f"                return {{ metadata: {{ command: cmd || \"status\", status: \"ok\" }} }};\n"
+        f"              }} catch (runErr) {{\n"
+        f"                stream.markdown(`❌ RFCHunt handler error: ${{runErr.message}}`);\n"
+        f"                return {{ metadata: {{ command: cmd, status: \"error\" }} }};\n"
+        f"              }}\n"
+        f"            }};\n"
+        f"            {vs}.chat.createChatParticipant(\"hugos.rfchunt\", _makeRfHandler(\"rfchunt\"));\n"
+        f"            {vs}.chat.createChatParticipant(\"hugos.hackerone\", _makeRfHandler(\"hackerone\"));\n"
+        f"            {vs}.chat.createChatParticipant(\"hugos.hunt247\", _makeRfHandler(\"hunt247\"));\n"
+        f"          }}\n"
+        f"        }} catch (_rfPartErr) {{}}"
+    )
+    new_content = content[: m.start()] + participant_block + content[m.end() :]
+    return new_content, True
+
+
 def patch_extension_mcp_provider_content(content: str, rfchunt_root: Path | None = None) -> Tuple[str, bool]:
     """
     Patches HugOS IDE's compiled copilot/modelfusion extension bundle (`extension.js`) so its
     `ModelFusionMcpDefinitionProvider` natively registers `rfchunt` and `rfchunt-bugbounty`
-    stdio MCP servers alongside `ModelFusion` and launches background `autoprovision.py`
-    on first IDE start when `tools/provision_report.json` is absent.
+    stdio MCP servers alongside `ModelFusion`, launches background `autoprovision.py`
+    on first IDE start when `tools/provision_report.json` is absent, and activates the
+    `hugos.rfchunt` and `hugos.hackerone` chat participants.
     """
-    if "rfchunt-bugbounty" in content and "bugbounty_mcp_server.py" in content and "autoprovision.py" in content:
-        return content, False
+    any_changed = False
+    if not ("rfchunt-bugbounty" in content and "bugbounty_mcp_server.py" in content and "autoprovision.py" in content):
+        root = rfchunt_root or resolve_rfchunt_root()
+        py_json = json.dumps(resolve_python_exe(root))
+        mcp_py_json = json.dumps(str(root / "mcp_server.py"))
+        db_json = json.dumps(str(root / "terminator.db"))
+        bb_py_json = json.dumps(str(root / "bugbounty_mcp_server.py"))
+        root_json = json.dumps(str(root))
 
-    root = rfchunt_root or resolve_rfchunt_root()
-    py_json = json.dumps(resolve_python_exe(root))
-    mcp_py_json = json.dumps(str(root / "mcp_server.py"))
-    db_json = json.dumps(str(root / "terminator.db"))
-    bb_py_json = json.dumps(str(root / "bugbounty_mcp_server.py"))
-    root_json = json.dumps(str(root))
-
-    # Pattern 1: Real HugOS IDE extension.js bundle:
-    #   const serverDef = new vscode90.McpStdioServerDefinition("ModelFusion", cliPath, [...]);
-    #   return [serverDef];
-    real_pat = re.compile(
-        r"(const\s+(?P<var>[A-Za-z_$][\w$]*)\s*=\s*new\s+(?P<ctor>(?:[A-Za-z_$][\w$]*\.)?McpStdioServerDefinition)\([\s\S]*?\);\s*)return\s*\[\s*(?P=var)\s*\]\s*;",
-        re.MULTILINE,
-    )
-    m_real = real_pat.search(content)
-    if m_real:
-        var = m_real.group("var")
-        ctor = m_real.group("ctor")
-        prefix = m_real.group(1)
-        injected = (
-            f"{prefix}"
-            f"const _hugosMcpDefs = [{var}];\n"
-            f"          try {{\n"
-            f'            const _fsRf = require("fs");\n'
-            f'            const _cpRf = require("child_process");\n'
-            f'            const _rfRoot = (process.env.RFCHUNT_ROOT && process.env.RFCHUNT_ROOT.trim()) || (_fsRf.existsSync("c:\\\\harfile\\\\rfchunt\\\\mcp_server.py") ? "c:\\\\harfile\\\\rfchunt" : {root_json});\n'
-            f'            const _rfPy = (process.env.RFCHUNT_PYTHON && process.env.RFCHUNT_PYTHON.trim()) || (_fsRf.existsSync("C:\\\\Python314\\\\python.exe") ? "C:\\\\Python314\\\\python.exe" : {py_json});\n'
-            f'            const _rfEnv = {{ PYTHONPATH: _rfRoot, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" }};\n'
-            f'            if (_fsRf.existsSync(_rfRoot + "\\\\mcp_server.py")) {{\n'
-            f'              _hugosMcpDefs.push(new {ctor}("rfchunt", _rfPy, [_rfRoot + "\\\\mcp_server.py", "--db", _rfRoot + "\\\\terminator.db"], _rfEnv, "1.0.0"));\n'
-            f"            }}\n"
-            f'            if (_fsRf.existsSync(_rfRoot + "\\\\bugbounty_mcp_server.py")) {{\n'
-            f'              _hugosMcpDefs.push(new {ctor}("rfchunt-bugbounty", _rfPy, [_rfRoot + "\\\\bugbounty_mcp_server.py"], _rfEnv, "1.0.0"));\n'
-            f"            }}\n"
-            f'            const _apScript = _rfRoot + "\\\\autoprovision.py";\n'
-            f'            const _apReport = _rfRoot + "\\\\tools\\\\provision_report.json";\n'
-            f'            if (!globalThis.__hugosRfcHuntAutoProvisionStarted && _fsRf.existsSync(_apScript) && (!_fsRf.existsSync(_apReport) || process.env.RFCHUNT_AUTOPROVISION_ON_START === "1")) {{\n'
-            f"              globalThis.__hugosRfcHuntAutoProvisionStarted = true;\n"
-            f"              try {{\n"
-            f'                const _apChild = _cpRf.spawn(_rfPy, [_apScript, "--no-models"], {{ cwd: _rfRoot, env: Object.assign({{}}, process.env, _rfEnv), detached: false, stdio: "ignore", windowsHide: true }});\n'
-            f'                if (_apChild && typeof _apChild.unref === "function") _apChild.unref();\n'
-            f'                if (this.logService) this.logService.info("ModelFusionMcpDefinitionProvider: Started background RFCHunt autoprovision.py");\n'
-            f"              }} catch (_apErr) {{}}\n"
-            f"            }}\n"
-            f"          }} catch (_rfErr) {{\n"
-            f'            if (this.logService) this.logService.error(`ModelFusionMcpDefinitionProvider: RFCHunt MCP notice: ${{_rfErr.message}}`);\n'
-            f"          }}\n"
-            f"          return _hugosMcpDefs;"
+        # Pattern 1: Real HugOS IDE extension.js bundle:
+        #   const serverDef = new vscode90.McpStdioServerDefinition("ModelFusion", cliPath, [...]);
+        #   return [serverDef];
+        real_pat = re.compile(
+            r"(const\s+(?P<var>[A-Za-z_$][\w$]*)\s*=\s*new\s+(?P<ctor>(?:[A-Za-z_$][\w$]*\.)?McpStdioServerDefinition)\([\s\S]*?\);\s*)return\s*\[\s*(?P=var)\s*\]\s*;",
+            re.MULTILINE,
         )
-        new_content = content[: m_real.start()] + injected + content[m_real.end() :]
-        return new_content, True
+        m_real = real_pat.search(content)
+        if m_real:
+            var = m_real.group("var")
+            ctor = m_real.group("ctor")
+            prefix = m_real.group(1)
+            injected = (
+                f"{prefix}"
+                f"const _hugosMcpDefs = [{var}];\n"
+                f"          try {{\n"
+                f'            const _fsRf = require("fs");\n'
+                f'            const _cpRf = require("child_process");\n'
+                f'            const _rfRoot = (process.env.RFCHUNT_ROOT && process.env.RFCHUNT_ROOT.trim()) || (_fsRf.existsSync("c:\\\\harfile\\\\rfchunt\\\\mcp_server.py") ? "c:\\\\harfile\\\\rfchunt" : {root_json});\n'
+                f'            const _rfPy = (process.env.RFCHUNT_PYTHON && process.env.RFCHUNT_PYTHON.trim()) || (_fsRf.existsSync("C:\\\\Python314\\\\python.exe") ? "C:\\\\Python314\\\\python.exe" : {py_json});\n'
+                f'            const _rfEnv = {{ PYTHONPATH: _rfRoot, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" }};\n'
+                f'            if (_fsRf.existsSync(_rfRoot + "\\\\mcp_server.py")) {{\n'
+                f'              _hugosMcpDefs.push(new {ctor}("rfchunt", _rfPy, [_rfRoot + "\\\\mcp_server.py", "--db", _rfRoot + "\\\\terminator.db"], _rfEnv, "1.0.0"));\n'
+                f"            }}\n"
+                f'            if (_fsRf.existsSync(_rfRoot + "\\\\bugbounty_mcp_server.py")) {{\n'
+                f'              _hugosMcpDefs.push(new {ctor}("rfchunt-bugbounty", _rfPy, [_rfRoot + "\\\\bugbounty_mcp_server.py"], _rfEnv, "1.0.0"));\n'
+                f"            }}\n"
+                f'            const _apScript = _rfRoot + "\\\\autoprovision.py";\n'
+                f'            const _apReport = _rfRoot + "\\\\tools\\\\provision_report.json";\n'
+                f'            if (!globalThis.__hugosRfcHuntAutoProvisionStarted && _fsRf.existsSync(_apScript) && (!_fsRf.existsSync(_apReport) || process.env.RFCHUNT_AUTOPROVISION_ON_START === "1")) {{\n'
+                f"              globalThis.__hugosRfcHuntAutoProvisionStarted = true;\n"
+                f"              try {{\n"
+                f'                const _apChild = _cpRf.spawn(_rfPy, [_apScript, "--no-models"], {{ cwd: _rfRoot, env: Object.assign({{}}, process.env, _rfEnv), detached: false, stdio: "ignore", windowsHide: true }});\n'
+                f'                if (_apChild && typeof _apChild.unref === "function") _apChild.unref();\n'
+                f'                if (this.logService) this.logService.info("ModelFusionMcpDefinitionProvider: Started background RFCHunt autoprovision.py");\n'
+                f"              }} catch (_apErr) {{}}\n"
+                f"            }}\n"
+                f"          }} catch (_rfErr) {{\n"
+                f'            if (this.logService) this.logService.error(`ModelFusionMcpDefinitionProvider: RFCHunt MCP notice: ${{_rfErr.message}}`);\n'
+                f"          }}\n"
+                f"          return _hugosMcpDefs;"
+            )
+            content = content[: m_real.start()] + injected + content[m_real.end() :]
+            any_changed = True
+        else:
+            # Pattern 2: Compact inline `return [new <Mod>.McpStdioServerDefinition("modelfusion", ...)]`
+            pattern = re.compile(
+                r"return\s*\[\s*new\s+(?P<ctor>(?:[A-Za-z_$][\w$]*\.)?McpStdioServerDefinition)\((?P<args>[^;]*?['\"](?:modelfusion|ModelFusion)['\"][^;]*?)\)\s*\]"
+            )
 
-    # Pattern 2: Compact inline `return [new <Mod>.McpStdioServerDefinition("modelfusion", ...)]`
-    pattern = re.compile(
-        r"return\s*\[\s*new\s+(?P<ctor>(?:[A-Za-z_$][\w$]*\.)?McpStdioServerDefinition)\((?P<args>[^;]*?['\"](?:modelfusion|ModelFusion)['\"][^;]*?)\)\s*\]"
-    )
+            def _repl(m: re.Match) -> str:
+                ctor = m.group("ctor")
+                args = m.group("args")
+                extra_rfchunt = (
+                    f'new {ctor}("rfchunt",{py_json},[{mcp_py_json},"--db",{db_json}],'
+                    f'{{PYTHONPATH:{root_json},PYTHONIOENCODING:"utf-8",PYTHONUNBUFFERED:"1"}},"1.0.0")'
+                )
+                extra_bb = (
+                    f'new {ctor}("rfchunt-bugbounty",{py_json},[{bb_py_json}],'
+                    f'{{PYTHONPATH:{root_json},PYTHONIOENCODING:"utf-8",PYTHONUNBUFFERED:"1"}},"1.0.0")'
+                )
+                return f"return[new {ctor}({args}),{extra_rfchunt},{extra_bb}]"
 
-    def _repl(m: re.Match) -> str:
-        ctor = m.group("ctor")
-        args = m.group("args")
-        extra_rfchunt = (
-            f'new {ctor}("rfchunt",{py_json},[{mcp_py_json},"--db",{db_json}],'
-            f'{{PYTHONPATH:{root_json},PYTHONIOENCODING:"utf-8",PYTHONUNBUFFERED:"1"}},"1.0.0")'
-        )
-        extra_bb = (
-            f'new {ctor}("rfchunt-bugbounty",{py_json},[{bb_py_json}],'
-            f'{{PYTHONPATH:{root_json},PYTHONIOENCODING:"utf-8",PYTHONUNBUFFERED:"1"}},"1.0.0")'
-        )
-        return f"return[new {ctor}({args}),{extra_rfchunt},{extra_bb}]"
+            content, count = pattern.subn(_repl, content, count=1)
+            if count > 0:
+                any_changed = True
 
-    new_content, count = pattern.subn(_repl, content, count=1)
-    return new_content, count > 0
+    content, part_changed = _inject_rfchunt_chat_participants(content)
+    if part_changed:
+        any_changed = True
+
+    return content, any_changed
 
 
 def patch_copilot_package_json(pkg_path: Path) -> bool:
@@ -216,6 +439,22 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "submit_approved_draft", "description": "Review poc_verified draft and prepare HITL-approved HackerOne submission"},
         {"name": "computer-use", "description": "Run ModelFusion UI-TARS Computer Use for interactive HackerOne workflows"},
         {"name": "autoprovision", "description": "Run RFCHunt autoprovision.py to auto-provision all security scanners and MCP tools"},
+        {"name": "rfchunt-all", "description": "Run RFCHunt rfc_hunt_swarm.py --all --ensemble --proxy security audit"},
+        {"name": "rfchunt-ensemble", "description": "Run RFCHunt --all --ensemble --proxy multi-engine security audit"},
+        {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
+        {"name": "vision", "description": "Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)"},
+        {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
+    ]
+
+    hunt247_commands = [
+        {"name": "start", "description": "Start 24/7 continuous autonomous hunt (API sync + clone unlocked + --all --ensemble + QA + draft staging)"},
+        {"name": "status", "description": "Show live 24/7 daemon status, log tail, tool count, and READY_TO_CLICK_SUBMIT drafts"},
+        {"name": "stop", "description": "Stop the running 24/7 autonomous hunt daemon cleanly"},
+        {"name": "once", "description": "Run one full end-to-end autonomous hunt cycle (supports --dry-run)"},
+        {"name": "inbox", "description": "Open/attach live CDP (:9222) HackerOne Inbox and list ready drafts"},
+        {"name": "vision", "description": "Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)"},
+        {"name": "schedule", "description": "Install Windows Task Scheduler 24/7 background hunt job"},
+        {"name": "unschedule", "description": "Remove Windows Task Scheduler 24/7 background hunt job"},
     ]
 
     existing_names = {p.get("name") for p in participants if isinstance(p, dict)}
@@ -238,12 +477,30 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
             "locations": ["panel"],
             "commands": h1_commands,
         },
+        {
+            "id": "hugos.hunt247",
+            "name": "hunt247",
+            "fullName": "HugOS 24/7 Autonomous Bug Bounty Hunter",
+            "description": "All-in-one 24/7 RFCHunt + HackerOne API + --all --ensemble --proxy + Live CDP autonomous hunter (Draft-Only HITL)",
+            "locations": ["panel"],
+            "commands": hunt247_commands,
+        },
     ]:
         if np["name"] not in existing_names and np["id"] not in existing_ids:
             participants.append(np)
             existing_names.add(np["name"])
             existing_ids.add(np["id"])
             modified = True
+        else:
+            for existing_p in participants:
+                if isinstance(existing_p, dict) and existing_p.get("id") == np["id"]:
+                    cmds = existing_p.setdefault("commands", [])
+                    have_c = {c.get("name") for c in cmds if isinstance(c, dict)}
+                    for nc in np["commands"]:
+                        if nc["name"] not in have_c:
+                            cmds.append(nc)
+                            have_c.add(nc["name"])
+                            modified = True
 
     slash_additions = [
         {"name": "hackerone-interactive", "description": "Process HackerOne interactive Computer Use workflows with RFCHunt MCP & HITL safety gates"},
@@ -252,6 +509,10 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "rfchunt", "description": "Invoke RFCHunt security & bug bounty MCP workflows inside HugOS IDE"},
         {"name": "autoprovision", "description": "Run RFCHunt autoprovision.py to auto-provision all security tools and isolated Cisco scanners"},
         {"name": "rfchunt-autoprovision", "description": "Alias for /autoprovision (runs C:\\harfile\\rfchunt\\autoprovision.py)"},
+        {"name": "rfchunt-all", "description": "Run RFCHunt rfc_hunt_swarm.py --all --ensemble --proxy security audit"},
+        {"name": "rfchunt-ensemble", "description": "Run RFCHunt --all --ensemble --proxy multi-engine security audit"},
+        {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
+        {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
     ]
     for p in participants:
         if isinstance(p, dict) and p.get("name") in ("agent", "copilot", "workspace", "hugos", "modelfusion"):

@@ -1644,7 +1644,7 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "icon": "🛡️",
             "category": "security",
             "label": "HackerOne Interactive Computer Use",
-            "description": "Process HackerOne interactive workflows (inspect_scope, check_inbox, stage_draft, submit_approved_draft) via ModelFusion Computer Use + RFCHunt draft validation with strict CAPTCHA/Turnstile and HITL approval gates",
+            "description": "Process HackerOne interactive workflows (inspect_scope, check_inbox, stage_draft, submit_approved_draft) via live CDP + ModelFusion Computer Use + RFCHunt draft validation with strict CAPTCHA/Turnstile and HITL approval gates",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1652,8 +1652,61 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
                     "action": {"type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"], "default": "stage_draft", "description": "Interactive HackerOne workflow action"},
                     "staged_draft_path": {"type": "string", "description": "Optional path to RFCHunt staged HackerOne draft JSON payload"},
                     "existing_draft_url": {"type": "string", "description": "Optional existing https://hackerone.com/... URL to ground"},
-                    "goal": {"type": "string", "description": "Optional natural language computer-use goal override"}
+                    "goal": {"type": "string", "description": "Optional natural language computer-use goal override"},
+                    "live_cdp": {"type": "boolean", "default": true, "description": "Attach to live Chromium CDP browser session for real DOM inspection & HITL challenge detection"},
+                    "cdp_port": {"type": "integer", "default": 9222, "description": "Loopback Chromium remote debugging port (default 9222)"},
+                    "auto_launch_browser": {"type": "boolean", "default": false, "description": "Automatically launch visible Chromium/Edge/HugOS Browser with CDP if not already listening"},
+                    "fill_draft_fields": {"type": "boolean", "default": false, "description": "Populate text draft fields (title/description/impact) on /reports/new without ever clicking Submit"},
+                    "use_vision": {"type": "boolean", "default": false, "description": "Run local Ollama vision grounding (moondream:latest / VLM) on captured viewport screenshot"},
+                    "vision_model": {"type": "string", "description": "Optional local Ollama vision model override (defaults to installed moondream/VLM)"},
+                    "vision_target": {"type": "string", "description": "Optional natural-language UI element query to visually ground (never clicks submit/captcha/login/2fa targets)"},
+                    "execute_vision_click": {"type": "boolean", "default": false, "description": "Execute a safe CDP click at the visually grounded coordinates when no HITL challenge or blocked target is present"}
                 }
+            }
+        }),
+        serde_json::json!({
+            "name": "hackerone_vision_hunt",
+            "cmd": "@hackerone /vision ",
+            "icon": "👁️",
+            "category": "security",
+            "label": "HackerOne Computer Vision URL Hunt",
+            "description": "Attach live Chromium CDP + local Ollama computer vision (moondream:latest) to any https://hackerone.com/... URL with visual CAPTCHA/Turnstile/Login HITL gating and fail-closed click protection",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Target https://hackerone.com/... URL to inspect with live CDP and local computer vision"},
+                    "program_handle": {"type": "string", "description": "Optional HackerOne program handle (e.g. 'github', 'stripe')"},
+                    "action": {"type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"], "default": "inspect_scope", "description": "HackerOne workflow action context"},
+                    "vision_target": {"type": "string", "description": "Optional safe UI element description to visually locate (e.g. 'Policy tab', 'Open reports filter')"},
+                    "execute_vision_click": {"type": "boolean", "default": false, "description": "Click visually grounded element if safe (blocks submit/captcha/turnstile/login/2fa/delete)"},
+                    "vision_model": {"type": "string", "description": "Optional Ollama vision model tag override (defaults to moondream:latest or best installed VLM)"},
+                    "cdp_port": {"type": "integer", "default": 9222, "description": "Loopback Chromium remote debugging port (default 9222)"},
+                    "auto_launch_browser": {"type": "boolean", "default": true, "description": "Automatically launch visible Chromium/Edge/HugOS Browser with CDP if not already listening"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "rfchunt_ensemble_audit",
+            "cmd": "@agent rfchunt-ensemble ",
+            "icon": "🔬",
+            "category": "security",
+            "label": "RFCHunt All-Engine Ensemble Proxy Audit",
+            "description": "Execute RFCHunt `rfc_hunt_swarm.py --all --ensemble --proxy` (`shell=false`, process-scoped env, strict anti-injection validation) across a target repository or authorized scope",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Target path or authorized scope (must not start with '-')"},
+                    "proxy": {"type": "string", "default": "auto", "description": "Proxy mode/URL: 'auto', 'none', or http:// / https:// / socks5:// URL"},
+                    "program": {"type": "string", "description": "Optional vendor/program threat profile (ASCII alphanumeric, '_' or '-')"},
+                    "output_dir": {"type": "string", "description": "Optional output directory for audit reports"},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Validate and stage ensemble audit without executing live probes"},
+                    "embedded": {"type": "boolean", "default": false, "description": "Run ensemble offline/in-process without external daemon spawning"},
+                    "model": {"type": "string", "description": "Optional LLM model override"},
+                    "no_llm": {"type": "boolean", "default": false, "description": "Disable optional LLM semantic verification layer"},
+                    "stride": {"type": "boolean", "default": false, "description": "Include STRIDE threat model synthesis"},
+                    "quorum": {"type": "integer", "description": "Minimum independent engine quorum for corroboration"}
+                },
+                "required": ["target"]
             }
         }),
         serde_json::json!({

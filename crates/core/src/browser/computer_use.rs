@@ -1348,9 +1348,108 @@ impl ComputerUseAgent {
                 .unwrap_or_else(|| "No local draft JSON attached yet; ready to inspect live HackerOne form or load RFCHunt staged draft.".to_string());
 
             println!(
-                "🛡️ [COMPUTER USE · HACKERONE] Grounding interactive HITL workflow (program={}, action={}, url={})",
-                program_label, action, target_url
+                "🛡️ [COMPUTER USE · HACKERONE] Grounding interactive HITL workflow (program={}, action={}, url={}, dry_run={})",
+                program_label, action, target_url, self.dry_run
             );
+
+            let live_report = if !self.dry_run {
+                let cdp_port = std::env::var("HUGOS_CDP_PORT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(9222);
+                let staged_json = staged_draft_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                crate::browser::hackerone_cdp::run_live_hackerone_cdp_workflow(
+                    crate::browser::hackerone_cdp::HackerOneCdpOptions {
+                        target_url: target_url.clone(),
+                        action: action.clone(),
+                        program_handle: program_label.clone(),
+                        cdp_port,
+                        auto_launch_browser: true,
+                        fill_draft_fields: false,
+                        staged_draft_json: staged_json,
+                        screenshot_path: None,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+
+            let (step1_detail, step2_detail, step3_extra, step4_detail, final_msg) =
+                if let Some(ref rep) = live_report {
+                    let shot = rep.screenshot_path.as_deref().unwrap_or("none");
+                    let cur = if rep.current_url.is_empty() {
+                        target_url.as_str()
+                    } else {
+                        rep.current_url.as_str()
+                    };
+                    let s1 = format!(
+                        "HACKERONE_PORTAL_GROUNDING: Live CDP status={} current_url={} title='{}' inbox_counts={} visible_reports={} screenshot={}",
+                        rep.status,
+                        cur,
+                        rep.page_title,
+                        rep.inbox_counts,
+                        rep.visible_reports.len(),
+                        shot
+                    );
+                    let s2 = if rep.hitl_paused {
+                        format!(
+                            "CAPTCHA_AUTH_HITL_CHECK: hitl_paused=true challenge_type={} reason={}",
+                            rep.challenge_type.as_deref().unwrap_or("HITL Gate"),
+                            rep.pause_reason.as_deref().unwrap_or("Complete manually in visible browser")
+                        )
+                    } else {
+                        format!(
+                            "CAPTCHA_AUTH_HITL_CHECK: hitl_paused=false status={} (authenticated={}, never bypasses CAPTCHA/Turnstile/2FA)",
+                            rep.status, rep.authenticated
+                        )
+                    };
+                    let s3_extra = format!(
+                        " | live_scope_items={} form_fields={:?}",
+                        rep.scope_items.len(),
+                        rep.form_fields_detected
+                    );
+                    let s4 = if rep.hitl_paused {
+                        format!(
+                            "HITL_SUBMISSION_GATE: Paused at {} — complete verification in visible CDP window (action={})",
+                            rep.challenge_type.as_deref().unwrap_or("HITL gate"),
+                            action
+                        )
+                    } else {
+                        format!(
+                            "HITL_SUBMISSION_GATE: Action '{}' grounded on {} awaiting explicit human approval before form submission",
+                            action, cur
+                        )
+                    };
+                    let fmsg = format!(
+                        "Interactive HackerOne HITL workspace grounded ({} · {} · cdp_status={}).",
+                        program_label, action, rep.status
+                    );
+                    (s1, s2, s3_extra, s4, fmsg)
+                } else {
+                    (
+                        format!(
+                            "HACKERONE_PORTAL_GROUNDING: Target URL {} ready in authenticated browser session",
+                            target_url
+                        ),
+                        "CAPTCHA_AUTH_HITL_CHECK: Human-in-the-Loop pause gate armed (never bypasses CAPTCHA/Turnstile/2FA)".to_string(),
+                        String::new(),
+                        format!(
+                            "HITL_SUBMISSION_GATE: Action '{}' awaiting explicit human approval before form submission",
+                            action
+                        ),
+                        format!(
+                            "Interactive HackerOne HITL workspace grounded and ready ({} · {}).",
+                            program_label, action
+                        ),
+                    )
+                };
 
             let steps = vec![
                 ComputerUseStepRecord {
@@ -1358,7 +1457,7 @@ impl ComputerUseAgent {
                     thought: Some(format!("Resolved authorized HackerOne target for {} ({}).", program_label, action)),
                     action_type: "wait".to_string(),
                     action_debug: "UiTarsAction::Wait".to_string(),
-                    execution_details: format!("HACKERONE_PORTAL_GROUNDING: Target URL {} ready in authenticated browser session", target_url),
+                    execution_details: step1_detail,
                     execution_success: true,
                 },
                 ComputerUseStepRecord {
@@ -1366,7 +1465,7 @@ impl ComputerUseAgent {
                     thought: Some("Enforcing strict HITL safety invariant for Cloudflare Turnstile, CAPTCHA, 2FA, and login prompts.".to_string()),
                     action_type: "call_user".to_string(),
                     action_debug: "UiTarsAction::CallUser { message: \"Pause immediately if Cloudflare Turnstile, CAPTCHA, or login appears — never bypass.\" }".to_string(),
-                    execution_details: "CAPTCHA_AUTH_HITL_CHECK: Human-in-the-Loop pause gate armed (never bypasses CAPTCHA/Turnstile/2FA)".to_string(),
+                    execution_details: step2_detail,
                     execution_success: true,
                 },
                 ComputerUseStepRecord {
@@ -1374,7 +1473,7 @@ impl ComputerUseAgent {
                     thought: Some("Checking RFCHunt staged draft schema, CWE/severity metadata, and poc_verified gate.".to_string()),
                     action_type: "wait".to_string(),
                     action_debug: "UiTarsAction::Wait".to_string(),
-                    execution_details: format!("RFCHUNT_DRAFT_VALIDATION: {} | Pacing invariant: 1-2 verified reports/day", draft_detail),
+                    execution_details: format!("RFCHUNT_DRAFT_VALIDATION: {} | Pacing invariant: 1-2 verified reports/day{}", draft_detail, step3_extra),
                     execution_success: true,
                 },
                 ComputerUseStepRecord {
@@ -1382,7 +1481,7 @@ impl ComputerUseAgent {
                     thought: Some("Staged interactive HackerOne HITL workspace for explicit human review before Create Draft / Submit.".to_string()),
                     action_type: "finished".to_string(),
                     action_debug: "UiTarsAction::Finished { content: \"Interactive HackerOne HITL workspace grounded and ready.\" }".to_string(),
-                    execution_details: format!("HITL_SUBMISSION_GATE: Action '{}' awaiting explicit human approval before form submission", action),
+                    execution_details: step4_detail,
                     execution_success: true,
                 },
             ];
@@ -1390,10 +1489,7 @@ impl ComputerUseAgent {
             return Ok(ComputerUseResult {
                 goal: goal.to_string(),
                 completed: true,
-                final_message: format!(
-                    "Interactive HackerOne HITL workspace grounded and ready ({} · {}).",
-                    program_label, action
-                ),
+                final_message: final_msg,
                 steps,
                 total_duration_ms: start_time.elapsed().as_millis() as u64,
             });

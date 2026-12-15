@@ -4721,6 +4721,46 @@ struct Args {
     #[arg(long, help = "Run ROGUE-AI workflows in deterministic offline mode")]
     rogue_ai_offline: bool,
 
+    /// Run RFCHunt `--all --ensemble --proxy` multi-engine security audit
+    #[arg(long, help = "Run RFCHunt --all --ensemble --proxy multi-engine security audit")]
+    rfchunt_ensemble: bool,
+
+    /// Target repository path or authorized scope for --rfchunt-ensemble
+    #[arg(long, help = "Target repository path or authorized scope for --rfchunt-ensemble")]
+    rfchunt_target: Option<String>,
+
+    /// Proxy mode or URL for --rfchunt-ensemble (auto, none, or http/https/socks5 URL)
+    #[arg(long, default_value = "auto", help = "Proxy mode or URL for --rfchunt-ensemble (auto, none, or http/https/socks5 URL)")]
+    rfchunt_proxy: String,
+
+    /// Optional program/vendor profile for --rfchunt-ensemble
+    #[arg(long, help = "Optional program/vendor profile for --rfchunt-ensemble")]
+    rfchunt_program: Option<String>,
+
+    /// Optional output directory for --rfchunt-ensemble reports
+    #[arg(long, help = "Optional output directory for --rfchunt-ensemble reports")]
+    rfchunt_output_dir: Option<String>,
+
+    /// Validate and stage --rfchunt-ensemble without executing live probes
+    #[arg(long, help = "Validate and stage --rfchunt-ensemble without executing live probes")]
+    rfchunt_dry_run: bool,
+
+    /// Run --rfchunt-ensemble in offline/embedded mode
+    #[arg(long, help = "Run --rfchunt-ensemble in offline/embedded mode")]
+    rfchunt_embedded: bool,
+
+    /// Disable LLM semantic verification in --rfchunt-ensemble
+    #[arg(long, help = "Disable LLM semantic verification in --rfchunt-ensemble")]
+    rfchunt_no_llm: bool,
+
+    /// Include STRIDE threat model synthesis in --rfchunt-ensemble
+    #[arg(long, help = "Include STRIDE threat model synthesis in --rfchunt-ensemble")]
+    rfchunt_stride: bool,
+
+    /// Minimum independent engine quorum for --rfchunt-ensemble
+    #[arg(long, help = "Minimum independent engine quorum for --rfchunt-ensemble")]
+    rfchunt_quorum: Option<u32>,
+
     #[arg(long, default_value = "hybrid", help = "Decision model mode: hybrid, local, cloud, or fast")]
     decision_mode: String,
 
@@ -5517,6 +5557,14 @@ pub async fn run_rfchunt_hackerone_interactive_action(
     staged_draft_path: Option<&str>,
     existing_draft_url: Option<&str>,
     goal_override: Option<&str>,
+    live_cdp: bool,
+    cdp_port: u16,
+    auto_launch_browser: bool,
+    fill_draft_fields: bool,
+    use_vision: bool,
+    vision_model: Option<&str>,
+    vision_target: Option<&str>,
+    execute_vision_click: bool,
 ) -> std::result::Result<serde_json::Value, (u16, String)> {
     let eff_action = action.unwrap_or("stage_draft").trim().to_ascii_lowercase();
     let valid_actions = [
@@ -5555,7 +5603,9 @@ pub async fn run_rfchunt_hackerone_interactive_action(
     if let Some(u) = url_clean {
         let lower = u.to_ascii_lowercase();
         if u.chars().any(|c| c.is_control() || c.is_whitespace())
-            || !(lower.starts_with("https://hackerone.com/")
+            || !(lower == "https://hackerone.com"
+                || lower == "https://www.hackerone.com"
+                || lower.starts_with("https://hackerone.com/")
                 || lower.starts_with("https://www.hackerone.com/"))
         {
             return Err((
@@ -5584,6 +5634,7 @@ pub async fn run_rfchunt_hackerone_interactive_action(
 
     let draft_path_clean = staged_draft_path.map(|p| p.trim()).filter(|p| !p.is_empty());
     let mut staged_draft_summary = serde_json::json!(null);
+    let mut staged_draft_raw: Option<serde_json::Value> = None;
     let mut poc_verified = false;
 
     if let Some(dp) = draft_path_clean {
@@ -5592,6 +5643,7 @@ pub async fn run_rfchunt_hackerone_interactive_action(
             match std::fs::read_to_string(p) {
                 Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
                     Ok(v) => {
+                        staged_draft_raw = Some(v.clone());
                         poc_verified = v.get("poc_verified").and_then(|b| b.as_bool()).unwrap_or(false);
                         let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("unknown");
                         let issues = v.get("quality_gate_issues").cloned().unwrap_or_else(|| serde_json::json!([]));
@@ -5685,7 +5737,51 @@ pub async fn run_rfchunt_hackerone_interactive_action(
         _ => {}
     }
 
-    Ok(serde_json::json!({
+    let live_cdp_result = if live_cdp {
+        let eff_port = if cdp_port == 0 { 9222 } else { cdp_port };
+        match modelfusion_core::browser::hackerone_cdp::run_live_hackerone_cdp_workflow(
+            modelfusion_core::browser::hackerone_cdp::HackerOneCdpOptions {
+                target_url: target_url.clone(),
+                action: eff_action.clone(),
+                program_handle: handle_clean.to_string(),
+                cdp_port: eff_port,
+                auto_launch_browser,
+                fill_draft_fields,
+                staged_draft_json: staged_draft_raw.clone(),
+                screenshot_path: None,
+                use_vision,
+                vision_model: vision_model
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                vision_target: vision_target
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                execute_vision_click,
+            },
+        )
+        .await
+        {
+            Ok(rep) => Some(rep),
+            Err(err) => {
+                return Err((500, format!("Live CDP HackerOne workflow failed: {}", err)));
+            }
+        }
+    } else {
+        None
+    };
+
+    let cdp_hitl_paused = live_cdp_result.as_ref().map(|r| r.hitl_paused).unwrap_or(false);
+    let cdp_pause_reason = live_cdp_result
+        .as_ref()
+        .and_then(|r| r.pause_reason.clone());
+    let vision_analysis = live_cdp_result
+        .as_ref()
+        .and_then(|r| r.vision_analysis.clone());
+    let vision_click_executed = live_cdp_result
+        .as_ref()
+        .and_then(|r| r.vision_click_executed.clone());
+
+    let mut out = serde_json::json!({
         "status": "ok",
         "platform": "hackerone",
         "program_handle": handle_clean,
@@ -5694,6 +5790,13 @@ pub async fn run_rfchunt_hackerone_interactive_action(
         "staged_draft_path": draft_path_clean,
         "staged_draft_summary": staged_draft_summary,
         "submission_blocked_reason": submission_blocked_reason,
+        "live_cdp_enabled": live_cdp,
+        "use_vision": use_vision,
+        "vision_analysis": vision_analysis,
+        "vision_click_executed": vision_click_executed,
+        "live_cdp_result": live_cdp_result,
+        "hitl_paused": cdp_hitl_paused,
+        "pause_reason": cdp_pause_reason,
         "hitl_invariants": [
             "Never bypass CAPTCHA/Turnstile, 2FA, or login gates.",
             "Pace live submissions to 1-2 verified reports/day on new accounts.",
@@ -5702,7 +5805,13 @@ pub async fn run_rfchunt_hackerone_interactive_action(
         ],
         "browser_steps": browser_steps,
         "computer_use_result": cu_res
-    }))
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if !cdp_hitl_paused {
+            obj.remove("pause_reason");
+        }
+    }
+    Ok(out)
 }
 
 /// Executes RFCHunt's `autoprovision.py` (`shell = false`, process-scoped environment only)
@@ -5770,6 +5879,251 @@ pub async fn run_rfchunt_autoprovision_action(
         "script": script.to_string_lossy(),
         "report_path": report_path.to_string_lossy(),
         "report": report,
+        "stdout_tail": stdout_tail,
+        "stderr_tail": stderr_tail
+    }))
+}
+
+pub fn validate_rfchunt_proxy(proxy: &str) -> std::result::Result<String, (u16, String)> {
+    let p = proxy.trim();
+    if p.is_empty() {
+        return Ok("auto".to_string());
+    }
+    if p.len() > 512 || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err((
+            400,
+            format!(
+                "Invalid proxy '{}': must not contain whitespace or control characters",
+                p
+            ),
+        ));
+    }
+    let lower = p.to_ascii_lowercase();
+    if lower == "auto"
+        || lower == "none"
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+    {
+        Ok(p.to_string())
+    } else {
+        Err((
+            400,
+            format!(
+                "Invalid proxy '{}': expected 'auto', 'none', or http:// / https:// / socks5:// URL",
+                p
+            ),
+        ))
+    }
+}
+
+pub fn build_rfchunt_ensemble_argv(
+    script_path: &std::path::Path,
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<&[String]>,
+) -> std::result::Result<(Vec<String>, String, String), (u16, String)> {
+    let target_clean = target.trim();
+    if target_clean.is_empty()
+        || target_clean.starts_with('-')
+        || target_clean.chars().any(|c| c.is_control())
+    {
+        return Err((
+            400,
+            "Invalid target: must be non-empty, must not start with '-', and must not contain control characters".to_string(),
+        ));
+    }
+
+    let proxy_clean = validate_rfchunt_proxy(proxy.unwrap_or("auto"))?;
+
+    let mut argv = vec![
+        script_path.to_string_lossy().to_string(),
+        "--all".to_string(),
+        "--ensemble".to_string(),
+        "--proxy".to_string(),
+        proxy_clean.clone(),
+        target_clean.to_string(),
+    ];
+
+    if let Some(prog) = program.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if prog.len() > 64 || !prog.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err((
+                400,
+                format!("Invalid program '{}': only ASCII alphanumeric, '_' and '-' allowed", prog),
+            ));
+        }
+        argv.push("--program".to_string());
+        argv.push(prog.to_string());
+    }
+
+    if let Some(od) = output_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if od.starts_with('-') || od.chars().any(|c| c.is_control()) {
+            return Err((
+                400,
+                format!("Invalid output_dir '{}': must not start with '-' or contain control chars", od),
+            ));
+        }
+        argv.push("--output-dir".to_string());
+        argv.push(od.to_string());
+    }
+
+    if dry_run {
+        argv.push("--dry-run".to_string());
+    }
+    if embedded {
+        argv.push("--embedded".to_string());
+    }
+    if let Some(m) = model.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if m.starts_with('-') || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err((
+                400,
+                format!("Invalid model '{}': must not start with '-' or contain whitespace/control chars", m),
+            ));
+        }
+        argv.push("--model".to_string());
+        argv.push(m.to_string());
+    }
+    if no_llm {
+        argv.push("--no-llm".to_string());
+    }
+    if stride {
+        argv.push("--stride".to_string());
+    }
+    if let Some(q) = quorum {
+        if q == 0 || q > 16 {
+            return Err((
+                400,
+                format!("Invalid quorum '{}': must be between 1 and 16", q),
+            ));
+        }
+        argv.push("--quorum".to_string());
+        argv.push(q.to_string());
+    }
+
+    if let Some(flags) = extra_flags {
+        const ALLOWED_EXTRA_FLAGS: &[&str] = &[
+            "--plain",
+            "--json",
+            "--poc",
+            "--deep-audit",
+            "--no-external-scanners",
+            "--no-pe-audit",
+            "--no-preflight",
+            "--no-stride",
+            "--no-har-hunt",
+            "--embedded-proxy",
+            "--gha-only",
+            "--trust-boundary-review",
+            "--coverage-fuzz",
+            "--authorized",
+            "--force-ollama",
+            "--no-fusion",
+        ];
+        for raw_flag in flags {
+            let f = raw_flag.trim();
+            if f.is_empty() {
+                continue;
+            }
+            if f.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '&' | '|' | '`' | '$' | '<' | '>' | '(' | ')'))
+                || !ALLOWED_EXTRA_FLAGS.contains(&f)
+            {
+                return Err((
+                    400,
+                    format!("Unsupported or unsafe extra flag '{}'", f),
+                ));
+            }
+            argv.push(f.to_string());
+        }
+    }
+
+    Ok((argv, target_clean.to_string(), proxy_clean))
+}
+
+/// Executes RFCHunt's `rfc_hunt_swarm.py --all --ensemble --proxy <proxy> <target>`
+/// (`shell = false`, process-scoped environment only, strict argument-injection prevention).
+pub async fn run_rfchunt_ensemble_audit_action(
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<Vec<String>>,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let script = rfchunt_root.join("rfc_hunt_swarm.py");
+    let (argv, target_clean, proxy_clean) = build_rfchunt_ensemble_argv(
+        &script,
+        target,
+        proxy,
+        program,
+        output_dir,
+        dry_run,
+        embedded,
+        model,
+        no_llm,
+        stride,
+        quorum,
+        extra_flags.as_deref(),
+    )?;
+
+    if !script.is_file() {
+        return Err((
+            404,
+            format!("RFCHunt rfc_hunt_swarm.py not found at {}", script.display()),
+        ));
+    }
+    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+        r"C:\Python314\python.exe".to_string()
+    } else {
+        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
+    };
+
+    let mut cmd = tokio::process::Command::new(&py);
+    cmd.args(&argv)
+        .current_dir(&rfchunt_root)
+        .env("PYTHONPATH", &rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| (500, format!("Failed to launch rfc_hunt_swarm.py: {}", e)))?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout_tail: String = stdout_str.chars().rev().take(3600).collect::<String>().chars().rev().collect();
+    let stderr_tail: String = stderr_str.chars().rev().take(1200).collect::<String>().chars().rev().collect();
+
+    Ok(serde_json::json!({
+        "status": if output.status.success() { "ok" } else { "error" },
+        "exit_code": output.status.code().unwrap_or(-1),
+        "rfchunt_root": rfchunt_root.to_string_lossy(),
+        "script": script.to_string_lossy(),
+        "argv": argv,
+        "target": target_clean,
+        "proxy": proxy_clean,
+        "program": program,
+        "output_dir": output_dir,
+        "dry_run": dry_run,
         "stdout_tail": stdout_tail,
         "stderr_tail": stderr_tail
     }))
@@ -6200,6 +6554,10 @@ where
                 args.remove(1);
                 args[1] = "--pull-model".to_string();
                 return args;
+            }
+            if (sub_clean == "rfchunt-all" || sub_clean == "rfchunt-ensemble" || sub_clean == "ensemble-audit") && !has_combinator {
+                args.remove(1);
+                args[1] = "rfchunt-ensemble".to_string();
             }
             let is_computer_use_tool = sub_clean == "computer-use" || sub_clean == "computer_use" || sub_clean == "computeruse"
                 || sub_clean == "ui-tars" || sub_clean == "uitars"
@@ -7233,6 +7591,75 @@ where
         | "defender-submit" | "/defender-submit" | "@agent/defender-submit" | "@agent:defender-submit"
         | "submit-defender" | "/submit-defender" | "@agent/submit-defender" | "@agent:submit-defender" => {
             args[1] = "--submit-wdsi".to_string();
+        }
+        "rfchunt-all" | "/rfchunt-all" | "@agent/rfchunt-all" | "@agent:rfchunt-all" | "@rfchunt-all"
+        | "rfchunt-ensemble" | "/rfchunt-ensemble" | "@agent/rfchunt-ensemble" | "@agent:rfchunt-ensemble" | "@rfchunt-ensemble"
+        | "ensemble-audit" | "/ensemble-audit" | "@agent/ensemble-audit" | "@agent:ensemble-audit" | "@ensemble-audit" => {
+            let mut normalized = vec![args[0].clone(), "--rfchunt-ensemble".to_string()];
+            let mut target_set = false;
+            let mut i = 2;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                if tok == "--all" || tok == "--ensemble" {
+                    i += 1;
+                    continue;
+                } else if tok == "--proxy" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-proxy".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--proxy=") {
+                    normalized.push("--rfchunt-proxy".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--program" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-program".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--program=") {
+                    normalized.push("--rfchunt-program".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--output-dir" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-output-dir".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--output-dir=") {
+                    normalized.push("--rfchunt-output-dir".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--dry-run" {
+                    normalized.push("--rfchunt-dry-run".to_string());
+                    i += 1;
+                } else if tok == "--embedded" {
+                    normalized.push("--rfchunt-embedded".to_string());
+                    i += 1;
+                } else if tok == "--no-llm" {
+                    normalized.push("--rfchunt-no-llm".to_string());
+                    i += 1;
+                } else if tok == "--stride" {
+                    normalized.push("--rfchunt-stride".to_string());
+                    i += 1;
+                } else if tok == "--quorum" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-quorum".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--quorum=") {
+                    normalized.push("--rfchunt-quorum".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    normalized.push(args[i].clone());
+                    i += 1;
+                } else if !target_set {
+                    normalized.push("--rfchunt-target".to_string());
+                    normalized.push(args[i].clone());
+                    target_set = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            return normalized;
         }
         _ => {}
     }
@@ -8928,6 +9355,41 @@ async fn run(args: Args) -> Result<()> {
             }
             Err((code, msg)) => {
                 anyhow::bail!("ROGUE-AI command failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
+    // RFCHunt All-Engine Ensemble Proxy Audit (`--all --ensemble --proxy`) CLI Dispatch
+    if args.rfchunt_ensemble {
+        let target = args
+            .rfchunt_target
+            .as_deref()
+            .or(args.folder.as_deref())
+            .or(args.file.as_deref())
+            .or(args.query.as_deref())
+            .or(args.prompt.as_deref())
+            .unwrap_or(".");
+        match run_rfchunt_ensemble_audit_action(
+            target,
+            Some(args.rfchunt_proxy.as_str()),
+            args.rfchunt_program.as_deref(),
+            args.rfchunt_output_dir.as_deref(),
+            args.rfchunt_dry_run,
+            args.rfchunt_embedded,
+            args.model.as_deref(),
+            args.rfchunt_no_llm,
+            args.rfchunt_stride,
+            args.rfchunt_quorum,
+            None,
+        )
+        .await
+        {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("RFCHunt ensemble audit failed (HTTP {}): {}", code, msg);
             }
         }
     }
@@ -18696,9 +19158,10 @@ public class ShortcutHelper {
                 return;
             }
 
-            // ── RFCHunt HackerOne Interactive Computer Use Endpoint (loopback-gated, fail-closed HITL) ──
+            // ── RFCHunt HackerOne Interactive & Vision Computer Use Endpoint (loopback-gated, fail-closed HITL) ──
             if request_path == "/api/rfchunt/hackerone-interactive"
                 || request_path == "/api/computer-use/hackerone"
+                || request_path == "/api/rfchunt/hackerone-vision"
             {
                 if !peer_addr.ip().is_loopback() {
                     let err_body = serde_json::json!({
@@ -18716,11 +19179,46 @@ public class ShortcutHelper {
                     return;
                 }
 
+                let is_vision_route = request_path == "/api/rfchunt/hackerone-vision";
                 let program_handle = request_json.get("program_handle").and_then(|v| v.as_str());
-                let action = request_json.get("action").and_then(|v| v.as_str());
+                let action = request_json
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .or(if is_vision_route { Some("inspect_scope") } else { None });
                 let staged_draft_path = request_json.get("staged_draft_path").and_then(|v| v.as_str());
-                let existing_draft_url = request_json.get("existing_draft_url").and_then(|v| v.as_str());
+                let existing_draft_url = request_json
+                    .get("existing_draft_url")
+                    .or_else(|| request_json.get("url"))
+                    .and_then(|v| v.as_str());
                 let goal_override = request_json.get("goal").and_then(|v| v.as_str());
+                let dry_run = request_json.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let live_cdp = request_json
+                    .get("live_cdp")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(if is_vision_route { true } else { !dry_run });
+                let cdp_port = request_json
+                    .get("cdp_port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(9222)
+                    .clamp(1, 65535) as u16;
+                let auto_launch_browser = request_json
+                    .get("auto_launch_browser")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(is_vision_route);
+                let fill_draft_fields = request_json
+                    .get("fill_draft_fields")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let use_vision = request_json
+                    .get("use_vision")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(is_vision_route);
+                let vision_model = request_json.get("vision_model").and_then(|v| v.as_str());
+                let vision_target = request_json.get("vision_target").and_then(|v| v.as_str());
+                let execute_vision_click = request_json
+                    .get("execute_vision_click")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
                 let (status_line, resp_body) = match run_rfchunt_hackerone_interactive_action(
                     program_handle,
@@ -18728,6 +19226,14 @@ public class ShortcutHelper {
                     staged_draft_path,
                     existing_draft_url,
                     goal_override,
+                    live_cdp,
+                    cdp_port,
+                    auto_launch_browser,
+                    fill_draft_fields,
+                    use_vision,
+                    vision_model,
+                    vision_target,
+                    execute_vision_click,
                 )
                 .await
                 {
@@ -18781,6 +19287,89 @@ public class ShortcutHelper {
 
                 let (status_line, resp_body) = match run_rfchunt_autoprovision_action(force, no_models, no_docker).await {
                     Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((404, msg)) => (
+                        "HTTP/1.1 404 Not Found",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt Ensemble Audit Endpoint (/api/rfchunt/ensemble-audit & /api/rfchunt/all-ensemble-proxy, loopback-gated) ──
+            if request_path == "/api/rfchunt/ensemble-audit"
+                || request_path == "/api/rfchunt/all-ensemble-proxy"
+            {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt ensemble audit endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let target = request_json
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let proxy = request_json.get("proxy").and_then(|v| v.as_str());
+                let program = request_json.get("program").and_then(|v| v.as_str());
+                let output_dir = request_json.get("output_dir").and_then(|v| v.as_str());
+                let dry_run = request_json.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let embedded = request_json.get("embedded").and_then(|v| v.as_bool()).unwrap_or(false);
+                let model = request_json.get("model").and_then(|v| v.as_str());
+                let no_llm = request_json.get("no_llm").and_then(|v| v.as_bool()).unwrap_or(false);
+                let stride = request_json.get("stride").and_then(|v| v.as_bool()).unwrap_or(false);
+                let quorum = request_json.get("quorum").and_then(|v| v.as_u64()).map(|q| q as u32);
+                let extra_flags: Option<Vec<String>> = request_json
+                    .get("extra_flags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    });
+
+                let (status_line, resp_body) = match run_rfchunt_ensemble_audit_action(
+                    target,
+                    proxy,
+                    program,
+                    output_dir,
+                    dry_run,
+                    embedded,
+                    model,
+                    no_llm,
+                    stride,
+                    quorum,
+                    extra_flags,
+                )
+                .await
+                {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
                     Err((404, msg)) => (
                         "HTTP/1.1 404 Not Found",
                         serde_json::json!({"status": "error", "error": msg}).to_string(),
@@ -24706,14 +25295,95 @@ async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
                     let program_handle = arguments["program_handle"].as_str();
                     let action = arguments["action"].as_str();
                     let staged_draft_path = arguments["staged_draft_path"].as_str();
-                    let existing_draft_url = arguments["existing_draft_url"].as_str();
+                    let existing_draft_url = arguments["existing_draft_url"]
+                        .as_str()
+                        .or_else(|| arguments["url"].as_str());
                     let goal = arguments["goal"].as_str();
+                    let dry_run = arguments["dry_run"].as_bool().unwrap_or(false);
+                    let live_cdp = arguments["live_cdp"].as_bool().unwrap_or(!dry_run);
+                    let cdp_port = arguments["cdp_port"].as_u64().unwrap_or(9222).clamp(1, 65535) as u16;
+                    let auto_launch_browser = arguments["auto_launch_browser"].as_bool().unwrap_or(false);
+                    let fill_draft_fields = arguments["fill_draft_fields"].as_bool().unwrap_or(false);
+                    let use_vision = arguments["use_vision"].as_bool().unwrap_or(false);
+                    let vision_model = arguments["vision_model"].as_str();
+                    let vision_target = arguments["vision_target"].as_str();
+                    let execute_vision_click = arguments["execute_vision_click"].as_bool().unwrap_or(false);
                     match run_rfchunt_hackerone_interactive_action(
                         program_handle,
                         action,
                         staged_draft_path,
                         existing_draft_url,
                         goal,
+                        live_cdp,
+                        cdp_port,
+                        auto_launch_browser,
+                        fill_draft_fields,
+                        use_vision,
+                        vision_model,
+                        vision_target,
+                        execute_vision_click,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "hackerone_vision_hunt" => {
+                    let url = arguments["url"]
+                        .as_str()
+                        .or_else(|| arguments["existing_draft_url"].as_str());
+                    let program_handle = arguments["program_handle"].as_str();
+                    let action = arguments["action"].as_str().or(Some("inspect_scope"));
+                    let vision_target = arguments["vision_target"].as_str();
+                    let execute_vision_click = arguments["execute_vision_click"].as_bool().unwrap_or(false);
+                    let vision_model = arguments["vision_model"].as_str();
+                    let cdp_port = arguments["cdp_port"].as_u64().unwrap_or(9222).clamp(1, 65535) as u16;
+                    let auto_launch_browser = arguments["auto_launch_browser"].as_bool().unwrap_or(true);
+                    match run_rfchunt_hackerone_interactive_action(
+                        program_handle,
+                        action,
+                        None,
+                        url,
+                        None,
+                        true,
+                        cdp_port,
+                        auto_launch_browser,
+                        false,
+                        true,
+                        vision_model,
+                        vision_target,
+                        execute_vision_click,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rfchunt_ensemble_audit" => {
+                    let target = arguments["target"].as_str().unwrap_or("");
+                    let proxy = arguments["proxy"].as_str();
+                    let program = arguments["program"].as_str();
+                    let output_dir = arguments["output_dir"].as_str();
+                    let dry_run = arguments["dry_run"].as_bool().unwrap_or(false);
+                    let embedded = arguments["embedded"].as_bool().unwrap_or(false);
+                    let model = arguments["model"].as_str();
+                    let no_llm = arguments["no_llm"].as_bool().unwrap_or(false);
+                    let stride = arguments["stride"].as_bool().unwrap_or(false);
+                    let quorum = arguments["quorum"].as_u64().map(|q| q as u32);
+                    match run_rfchunt_ensemble_audit_action(
+                        target,
+                        proxy,
+                        program,
+                        output_dir,
+                        dry_run,
+                        embedded,
+                        model,
+                        no_llm,
+                        stride,
+                        quorum,
+                        None,
                     )
                     .await
                     {
@@ -28912,6 +29582,68 @@ public class Pr {
             assert!(extra.windows(2).any(|w| w == ["--trigger", "injected"]));
             assert!(extra.windows(2).any(|w| w == ["--max-turns", "4"]));
         }
+    }
+
+    #[test]
+    fn test_rfchunt_ensemble_audit_validation_and_preprocess() {
+        let script = std::path::Path::new("rfc_hunt_swarm.py");
+        // Valid args
+        let (argv, tgt, prx) = super::build_rfchunt_ensemble_argv(
+            script,
+            "c:\\harfile\\ModelFusion",
+            Some("auto"),
+            Some("github"),
+            Some("reports/audit"),
+            true,
+            true,
+            None,
+            true,
+            true,
+            Some(2),
+            None,
+        )
+        .expect("valid ensemble args must succeed");
+        assert_eq!(tgt, "c:\\harfile\\ModelFusion");
+        assert_eq!(prx, "auto");
+        assert!(argv.contains(&"--all".to_string()));
+        assert!(argv.contains(&"--ensemble".to_string()));
+        assert!(argv.windows(2).any(|w| w == ["--proxy", "auto"]));
+        assert!(argv.contains(&"--dry-run".to_string()));
+
+        // Reject target starting with '-'
+        assert_eq!(
+            super::build_rfchunt_ensemble_argv(
+                script, "--evil-flag", Some("auto"), None, None, true, false, None, false, false, None, None
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Reject invalid proxy
+        assert_eq!(
+            super::build_rfchunt_ensemble_argv(
+                script, ".", Some("http://127.0.0.1:8080; whoami"), None, None, true, false, None, false, false, None, None
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Preprocess CLI args for @agent rfchunt-all & /rfchunt-ensemble
+        let p1 = super::preprocess_cli_args(vec![
+            "cli.exe".to_string(),
+            "@agent".to_string(),
+            "rfchunt-all".to_string(),
+            ".".to_string(),
+            "--proxy".to_string(),
+            "auto".to_string(),
+            "--dry-run".to_string(),
+        ]);
+        assert_eq!(p1[1], "--rfchunt-ensemble");
+        assert!(p1.windows(2).any(|w| w == ["--rfchunt-target", "."]));
+        assert!(p1.windows(2).any(|w| w == ["--rfchunt-proxy", "auto"]));
+        assert!(p1.contains(&"--rfchunt-dry-run".to_string()));
     }
 
 }

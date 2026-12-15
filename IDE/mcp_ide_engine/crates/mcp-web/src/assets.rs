@@ -409,13 +409,71 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
                         <label>RFCHunt Staged Draft JSON (optional)</label>
                         <input type="text" id="h1-draft-path" placeholder="reports/hackerone/github_draft.json">
                     </div>
+                    <div class="form-group">
+                        <label>CDP Port (Loopback Chromium)</label>
+                        <input type="number" id="h1-cdp-port" value="9222" min="1" max="65535">
+                    </div>
+                </div>
+                <div style="display: flex; gap: 1.25rem; margin-top: 0.5rem; flex-wrap: wrap; align-items: center; font-size: 0.86rem;">
+                    <label style="display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <input type="checkbox" id="h1-live-cdp" checked> Live CDP Inspection
+                    </label>
+                    <label style="display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <input type="checkbox" id="h1-auto-launch"> Auto-Launch Visible Browser
+                    </label>
+                    <label style="display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <input type="checkbox" id="h1-fill-draft"> Fill Draft Text Fields (Never Submit)
+                    </label>
                 </div>
                 <div style="display: flex; gap: 0.75rem; margin-top: 0.75rem; flex-wrap: wrap;">
-                    <button class="btn-action" onclick="runHackerOneInteractive()">Run HackerOne HITL Plan</button>
+                    <button class="btn-action" onclick="runHackerOneInteractive()">Run HackerOne Live CDP + HITL</button>
                     <button class="btn-action" onclick="callRfcHuntHandoffSpec()">Query RFCHunt MCP Handoff Spec</button>
                     <button class="btn-action" onclick="runRfcHuntAutoProvision()">⚡ Auto-Provision RFCHunt Tools</button>
                 </div>
                 <pre id="h1-result" style="margin-top: 1rem; background: var(--bg-primary); border: 1px solid var(--border); padding: 0.75rem; border-radius: var(--radius); overflow-x: auto; font-size: 0.82rem;">Ready for interactive HackerOne workflow...</pre>
+            </div>
+
+            <div class="card" style="margin-top: 1rem;">
+                <div class="card-header">
+                    <span>⚡ RFCHunt <code>--all --ensemble --proxy</code> Multi-Engine Audit</span>
+                    <span class="badge">shell=false · Anti-Injection Validated</span>
+                </div>
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.75rem;">
+                    <div class="form-group">
+                        <label>Target Repo / Scope Path</label>
+                        <input type="text" id="rf-target" value="." placeholder="c:\harfile\ModelFusion">
+                    </div>
+                    <div class="form-group">
+                        <label>Proxy Mode / URL (auto, none, http/https/socks5)</label>
+                        <input type="text" id="rf-proxy" value="auto" placeholder="auto">
+                    </div>
+                    <div class="form-group">
+                        <label>Program Profile (optional)</label>
+                        <input type="text" id="rf-program" placeholder="generic, github, stripe">
+                    </div>
+                    <div class="form-group">
+                        <label>Output Directory (optional)</label>
+                        <input type="text" id="rf-output-dir" placeholder="reports/ensemble_audit">
+                    </div>
+                </div>
+                <div style="display: flex; gap: 1.25rem; margin-top: 0.5rem; flex-wrap: wrap; align-items: center; font-size: 0.86rem;">
+                    <label style="display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <input type="checkbox" id="rf-dry-run" checked> Dry Run
+                    </label>
+                    <label style="display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <input type="checkbox" id="rf-embedded"> Embedded (Offline)
+                    </label>
+                    <label style="display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <input type="checkbox" id="rf-no-llm"> No LLM
+                    </label>
+                    <label style="display: inline-flex; align-items: center; gap: 0.4rem;">
+                        <input type="checkbox" id="rf-stride"> Include STRIDE
+                    </label>
+                </div>
+                <div style="display: flex; gap: 0.75rem; margin-top: 0.75rem; flex-wrap: wrap;">
+                    <button class="btn-action" onclick="runRfcHuntEnsembleAudit()">⚡ Run --all --ensemble --proxy</button>
+                </div>
+                <pre id="rf-ensemble-result" style="margin-top: 1rem; background: var(--bg-primary); border: 1px solid var(--border); padding: 0.75rem; border-radius: var(--radius); overflow-x: auto; font-size: 0.82rem;">Ready for RFCHunt ensemble proxy audit...</pre>
             </div>
         </div>
     </main>
@@ -550,27 +608,40 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
         async function runHackerOneInteractive() {
             const out = document.getElementById('h1-result');
-            out.innerText = 'Evaluating HackerOne HITL plan...';
+            out.innerText = 'Running live CDP + HackerOne HITL workflow...';
             const res = await fetch('/api/rfchunt/hackerone-interactive', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     program_handle: document.getElementById('h1-program').value.trim(),
                     action: document.getElementById('h1-action').value,
-                    staged_draft_path: document.getElementById('h1-draft-path').value.trim() || undefined
+                    staged_draft_path: document.getElementById('h1-draft-path').value.trim() || undefined,
+                    live_cdp: document.getElementById('h1-live-cdp').checked,
+                    cdp_port: Number(document.getElementById('h1-cdp-port').value || 9222),
+                    auto_launch_browser: document.getElementById('h1-auto-launch').checked,
+                    fill_draft_fields: document.getElementById('h1-fill-draft').checked
                 })
             });
             const data = await res.json();
             out.innerText = JSON.stringify(data, null, 2);
         }
 
-        async function runRfcHuntAutoProvision() {
-            const out = document.getElementById('h1-result');
-            out.innerText = 'Running RFCHunt autoprovision.py (no_models=true)...';
-            const res = await fetch('/api/rfchunt/autoprovision', {
+        async function runRfcHuntEnsembleAudit() {
+            const out = document.getElementById('rf-ensemble-result');
+            out.innerText = 'Executing RFCHunt --all --ensemble --proxy...';
+            const res = await fetch('/api/rfchunt/ensemble-audit', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ no_models: true, no_docker: true })
+                body: JSON.stringify({
+                    target: document.getElementById('rf-target').value.trim() || '.',
+                    proxy: document.getElementById('rf-proxy').value.trim() || 'auto',
+                    program: document.getElementById('rf-program').value.trim() || undefined,
+                    output_dir: document.getElementById('rf-output-dir').value.trim() || undefined,
+                    dry_run: document.getElementById('rf-dry-run').checked,
+                    embedded: document.getElementById('rf-embedded').checked,
+                    no_llm: document.getElementById('rf-no-llm').checked,
+                    stride: document.getElementById('rf-stride').checked
+                })
             });
             const data = await res.json();
             out.innerText = JSON.stringify(data, null, 2);
