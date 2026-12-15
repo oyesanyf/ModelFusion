@@ -130,6 +130,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'createChatParticipant("hugos.hunt247"' in content
         and 'runHackerOneVisionUrlHunt' in content
         and 'runGmailHackerOneSyncAsync' in content
+        and 'HugOS Hunt247 Live' in content
     ):
         return content, False
 
@@ -256,6 +257,20 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  }}\n"
         f"                  stream.progress(\"Starting 24/7 autonomous RFCHunt + HackerOne hunter daemon...\");\n"
         f"                  const res = await _bridge.startHunt247Daemon(h247Opts);\n"
+        f"                  try {{\n"
+        f"                    const _logPath = (res && res.log_file) || (res && res.paths && res.paths.logFile);\n"
+        f"                    if (_logPath && !h247Opts.dryRun && res.status !== \"exited_early\" && _vsWs && _vsWs.window && typeof _vsWs.window.createTerminal === \"function\") {{\n"
+        f"                      const _existingTerm = (_vsWs.window.terminals || []).find((t) => t && t.name === \"HugOS Hunt247 Live\");\n"
+        f"                      const _term = _existingTerm || _vsWs.window.createTerminal({{ name: \"HugOS Hunt247 Live\" }});\n"
+        f"                      _term.show(true);\n"
+        f"                      if (!_existingTerm) {{\n"
+        f"                        const _tailCmd = process.platform === \"win32\"\n"
+        f"                          ? `Get-Content \"${{_logPath}}\" -Wait -Tail 30`\n"
+        f"                          : `tail -f -n 30 \"${{_logPath}}\"`;\n"
+        f"                        _term.sendText(_tailCmd, true);\n"
+        f"                      }}\n"
+        f"                    }}\n"
+        f"                  }} catch (_termErr) {{}}\n"
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: \"start\", status: res.status }} }};\n"
         f"                }}\n"

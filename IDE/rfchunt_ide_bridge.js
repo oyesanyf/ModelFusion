@@ -1021,12 +1021,24 @@ function buildHunt247Argv(options = {}) {
     throw new Error(`Invalid intervalMinutes '${options.intervalMinutes}'`);
   }
 
+  const cpuCount = (require('os').cpus() || []).length || 4;
+  const swarmWorkers = options.swarmWorkers != null
+    ? Math.max(1, Math.min(8, Number(options.swarmWorkers)))
+    : (cpuCount <= 4 ? 1 : cpuCount <= 8 ? 2 : 4);
+  const maxRepos = options.maxRepos != null
+    ? Math.max(1, Math.min(12, Number(options.maxRepos)))
+    : (cpuCount <= 4 ? 2 : 4);
+
   const argv = [
     huntScript,
     '--sync-public-directory',
     '--clone-unlocked',
     '--auto-replenish',
     '--swarm',
+    '--swarm-workers',
+    String(swarmWorkers),
+    '--max-repos',
+    String(maxRepos),
     '--stage-drafts-api',
     '--cdp-url',
     `http://127.0.0.1:${cdpPort}`,
@@ -1058,12 +1070,13 @@ function buildHunt247Argv(options = {}) {
     }
     argv.push('--target', tgt);
   }
-  if (options.model && String(options.model).trim()) {
-    const model = String(options.model).trim();
-    if (model.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(model)) {
-      throw new Error(`Invalid model '${model}'`);
+  const effectiveModel = (options.model && String(options.model).trim())
+    || (cpuCount <= 4 ? 'huihui_ai/foundation-sec-abliterated:8b' : '');
+  if (effectiveModel) {
+    if (effectiveModel.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(effectiveModel)) {
+      throw new Error(`Invalid model '${effectiveModel}'`);
     }
-    argv.push('--model', model);
+    argv.push('--model', effectiveModel);
   }
   if (options.installSchedule) {
     argv.push('--install-schedule', '--run-now');
