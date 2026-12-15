@@ -714,6 +714,497 @@ fn setup_default_mcp_server(
         },
     )?;
 
+    // Tool: HackerOne Interactive Computer Use (RFCHunt HITL Safety Gate + Live CDP)
+    server.tools().register_fn(
+        "hackerone_interactive",
+        Some("Process HackerOne interactive Computer Use workflows (inspect_scope, check_inbox, stage_draft, submit_approved_draft) via live CDP + RFCHunt HITL/CAPTCHA and poc_verified gates".to_string()),
+        json!({
+            "type": "object",
+            "properties": {
+                "program_handle": { "type": "string", "description": "HackerOne program handle (e.g. 'github', 'stripe')" },
+                "action": { "type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"], "default": "stage_draft" },
+                "staged_draft_path": { "type": "string", "description": "Optional path to RFCHunt staged draft JSON" },
+                "existing_draft_url": { "type": "string", "description": "Optional https://hackerone.com/... URL" },
+                "goal": { "type": "string", "description": "Optional computer-use goal override" },
+                "live_cdp": { "type": "boolean", "default": true, "description": "Attach to live Chromium CDP session on 127.0.0.1" },
+                "cdp_port": { "type": "integer", "default": 9222, "description": "Loopback CDP port (default 9222)" },
+                "auto_launch_browser": { "type": "boolean", "default": false, "description": "Launch visible Chromium/Edge/HugOS Browser if CDP is not already running" },
+                "fill_draft_fields": { "type": "boolean", "default": false, "description": "Populate text draft fields without ever clicking Submit" }
+            }
+        }),
+        move |_ctx, args| async move {
+            let a = args.unwrap_or(json!({}));
+            let action = a["action"].as_str().unwrap_or("stage_draft").trim().to_ascii_lowercase();
+            let valid_actions = ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"];
+            if !valid_actions.contains(&action.as_str()) {
+                return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                    format!("Unsupported HackerOne action '{}'", action),
+                ));
+            }
+            let handle = a["program_handle"].as_str().unwrap_or("").trim();
+            if !handle.is_empty()
+                && (handle.len() > 64
+                    || !handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            {
+                return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                    format!("Invalid HackerOne program_handle '{}'", handle),
+                ));
+            }
+            let url_opt = a["existing_draft_url"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty());
+            if let Some(u) = url_opt {
+                let lower = u.to_ascii_lowercase();
+                if u.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || !(lower.starts_with("https://hackerone.com/") || lower.starts_with("https://www.hackerone.com/"))
+                {
+                    return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                        "existing_draft_url must be an https://hackerone.com/... URL".to_string(),
+                    ));
+                }
+            }
+            let target_url = if let Some(u) = url_opt {
+                u.to_string()
+            } else if action == "check_inbox" {
+                "https://hackerone.com/bugs".to_string()
+            } else if !handle.is_empty() {
+                if action == "inspect_scope" {
+                    format!("https://hackerone.com/{}", handle)
+                } else {
+                    format!("https://hackerone.com/{}/reports/new?type=team&report_type=vulnerability", handle)
+                }
+            } else {
+                "https://hackerone.com/bugs".to_string()
+            };
+
+            let live_cdp = a["live_cdp"].as_bool().unwrap_or(true);
+            let cdp_port = a["cdp_port"].as_u64().unwrap_or(9222).clamp(1, 65535) as u16;
+            let auto_launch_browser = a["auto_launch_browser"].as_bool().unwrap_or(false);
+            let fill_draft_fields = a["fill_draft_fields"].as_bool().unwrap_or(false);
+            let draft_path = a["staged_draft_path"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty());
+
+            // Try live loopback ModelFusion Master Server (:5000) first for full CDP + Computer Use orchestration
+            if live_cdp {
+                let forward_payload = json!({
+                    "program_handle": handle,
+                    "action": action,
+                    "staged_draft_path": draft_path,
+                    "existing_draft_url": target_url,
+                    "goal": a["goal"].as_str(),
+                    "live_cdp": live_cdp,
+                    "cdp_port": cdp_port,
+                    "auto_launch_browser": auto_launch_browser,
+                    "fill_draft_fields": fill_draft_fields
+                });
+                let timeout_secs = if auto_launch_browser { 25 } else { 8 };
+                if let Ok(resp_json) = post_loopback_5000_json("/api/rfchunt/hackerone-interactive", &forward_payload, timeout_secs).await {
+                    return Ok(CallToolResult::text(serde_json::to_string_pretty(&resp_json).unwrap()));
+                }
+            }
+
+            let mut poc_verified = false;
+            let mut staged_draft = json!(null);
+            if let Some(dp) = draft_path {
+                let p = std::path::Path::new(dp);
+                if p.is_file() {
+                    if let Ok(raw) = std::fs::read_to_string(p) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            poc_verified = v.get("poc_verified").and_then(|b| b.as_bool()).unwrap_or(false);
+                            staged_draft = v;
+                        }
+                    }
+                }
+            }
+            let submission_blocked_reason = if action == "submit_approved_draft" && !poc_verified {
+                Some("poc_verified is not true — run rfchunt bb_run_linux_poc and bb_stage_hackerone_draft first")
+            } else {
+                None
+            };
+
+            // Fallback cleanly to local RFCHunt bb_browser_handoff_spec if :5000 is offline
+            let rfchunt_root = std::env::var("RFCHUNT_ROOT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"c:\harfile\rfchunt"));
+            let bb_script = rfchunt_root.join("bugbounty_mcp_server.py");
+            let mut handoff_spec = json!(null);
+            if bb_script.is_file() {
+                let py = std::env::var("RFCHUNT_PYTHON")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+                            r"C:\Python314\python.exe".to_string()
+                        } else {
+                            "python".to_string()
+                        }
+                    });
+                let mut cmd = tokio::process::Command::new(&py);
+                cmd.arg(&bb_script)
+                    .env("PYTHONPATH", &rfchunt_root)
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUNBUFFERED", "1")
+                    .kill_on_drop(true);
+                if let Ok(client) = mcp_protocol::client::McpClient::spawn_stdio(cmd, "mcp-ide-engine", "0.1.0") {
+                    if client.initialize(mcp_protocol::types::ClientCapabilities::default()).await.is_ok() {
+                        if let Ok(spec_res) = client.call_tool(
+                            "bb_browser_handoff_spec",
+                            Some(json!({
+                                "platform": "hackerone",
+                                "program_handle": handle,
+                                "action": action,
+                                "staged_draft_path": draft_path,
+                                "existing_draft_url": target_url
+                            })),
+                        ).await {
+                            handoff_spec = serde_json::to_value(spec_res).unwrap_or(json!(null));
+                        }
+                    }
+                }
+            }
+
+            let out = json!({
+                "status": "ok",
+                "engine": "mcp-ide-engine-fallback",
+                "platform": "hackerone",
+                "program_handle": handle,
+                "action": action,
+                "target_url": target_url,
+                "live_cdp_requested": live_cdp,
+                "cdp_port": cdp_port,
+                "auto_launch_browser": auto_launch_browser,
+                "fill_draft_fields": fill_draft_fields,
+                "staged_draft_path": draft_path,
+                "poc_verified": poc_verified,
+                "staged_draft": staged_draft,
+                "submission_blocked_reason": submission_blocked_reason,
+                "bb_browser_handoff_spec": handoff_spec,
+                "hitl_invariants": [
+                    "Never bypass Cloudflare Turnstile, CAPTCHA, 2FA, or login gates.",
+                    "Pace live submissions to 1-2 verified reports/day on new accounts.",
+                    "Verify poc_verified == true before final submission."
+                ]
+            });
+            Ok(CallToolResult::text(serde_json::to_string_pretty(&out).unwrap()))
+        },
+    )?;
+
+    // Tool: RFCHunt MCP Stdio Proxy (spawns allowlisted rfchunt / rfchunt-bugbounty server over stdio)
+    server.tools().register_fn(
+        "rfchunt_mcp_proxy",
+        Some("Invokes an allowlisted tool on the local rfchunt or rfchunt-bugbounty MCP stdio server directly from MCP IDE Engine".to_string()),
+        json!({
+            "type": "object",
+            "properties": {
+                "server": { "type": "string", "enum": ["rfchunt", "rfchunt-bugbounty"], "default": "rfchunt-bugbounty" },
+                "tool_name": { "type": "string", "description": "RFCHunt MCP tool name (e.g. bb_browser_handoff_spec, get_database_stats)" },
+                "arguments": { "type": "object", "description": "JSON arguments for the target RFCHunt MCP tool" }
+            },
+            "required": ["tool_name"]
+        }),
+        move |_ctx, args| async move {
+            let a = args.unwrap_or(json!({}));
+            let srv = a["server"].as_str().unwrap_or("rfchunt-bugbounty").trim();
+            let tool_name = a["tool_name"].as_str().unwrap_or("").trim().to_string();
+            if tool_name.is_empty() {
+                return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                    "tool_name is required".to_string(),
+                ));
+            }
+            let rfchunt_root = std::env::var("RFCHUNT_ROOT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"c:\harfile\rfchunt"));
+            let py = std::env::var("RFCHUNT_PYTHON")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+                        r"C:\Python314\python.exe".to_string()
+                    } else {
+                        "python".to_string()
+                    }
+                });
+
+            let mut cmd = tokio::process::Command::new(&py);
+            match srv {
+                "rfchunt-bugbounty" => {
+                    cmd.arg(rfchunt_root.join("bugbounty_mcp_server.py"));
+                }
+                "rfchunt" => {
+                    cmd.arg(rfchunt_root.join("mcp_server.py"))
+                        .arg("--db")
+                        .arg(rfchunt_root.join("terminator.db"));
+                }
+                other => {
+                    return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                        format!("Unsupported RFCHunt server '{}'", other),
+                    ));
+                }
+            }
+            cmd.env("PYTHONPATH", &rfchunt_root)
+                .env("PYTHONIOENCODING", "utf-8")
+                .env("PYTHONUNBUFFERED", "1")
+                .kill_on_drop(true);
+
+            let client = mcp_protocol::client::McpClient::spawn_stdio(cmd, "mcp-ide-engine", "0.1.0")
+                .map_err(|e| mcp_protocol::tools::ToolExecutionError::ExecutionFailed("rfchunt_mcp_proxy".to_string(), e.to_string()))?;
+            client.initialize(mcp_protocol::types::ClientCapabilities::default()).await
+                .map_err(|e| mcp_protocol::tools::ToolExecutionError::ExecutionFailed("rfchunt_mcp_proxy".to_string(), e.to_string()))?;
+            let res = client.call_tool(&tool_name, a.get("arguments").cloned()).await
+                .map_err(|e| mcp_protocol::tools::ToolExecutionError::ExecutionFailed(tool_name.clone(), e.to_string()))?;
+            Ok(res)
+        },
+    )?;
+
+    // Tool: RFCHunt Tool Auto-Provisioner (`autoprovision.py`, shell=false, process-scoped env)
+    server.tools().register_fn(
+        "rfchunt_autoprovision",
+        Some("Runs C:\\harfile\\rfchunt\\autoprovision.py (`shell=false`) to auto-provision all RFCHunt security scanners and isolated Cisco MCP/Skill scanners for HugOS IDE".to_string()),
+        json!({
+            "type": "object",
+            "properties": {
+                "force": { "type": "boolean", "default": false },
+                "no_models": { "type": "boolean", "default": false },
+                "no_docker": { "type": "boolean", "default": false }
+            }
+        }),
+        move |_ctx, args| async move {
+            let a = args.unwrap_or(json!({}));
+            let rfchunt_root = std::env::var("RFCHUNT_ROOT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"c:\harfile\rfchunt"));
+            let script = rfchunt_root.join("autoprovision.py");
+            if !script.is_file() {
+                return Err(mcp_protocol::tools::ToolExecutionError::ExecutionFailed(
+                    "rfchunt_autoprovision".to_string(),
+                    format!("autoprovision.py not found at {}", script.display()),
+                ));
+            }
+            let py = std::env::var("RFCHUNT_PYTHON")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+                        r"C:\Python314\python.exe".to_string()
+                    } else {
+                        "python".to_string()
+                    }
+                });
+            let mut cmd = tokio::process::Command::new(&py);
+            cmd.arg(&script)
+                .current_dir(&rfchunt_root)
+                .env("PYTHONPATH", &rfchunt_root)
+                .env("PYTHONIOENCODING", "utf-8")
+                .env("PYTHONUNBUFFERED", "1")
+                .kill_on_drop(true);
+            if a["force"].as_bool().unwrap_or(false) {
+                cmd.arg("--force");
+            }
+            if a["no_models"].as_bool().unwrap_or(false) {
+                cmd.arg("--no-models");
+            }
+            if a["no_docker"].as_bool().unwrap_or(false) {
+                cmd.arg("--no-docker");
+            }
+            let output = cmd.output().await.map_err(|e| {
+                mcp_protocol::tools::ToolExecutionError::ExecutionFailed(
+                    "rfchunt_autoprovision".to_string(),
+                    format!("Failed to run autoprovision.py: {}", e),
+                )
+            })?;
+            let report_path = rfchunt_root.join("tools").join("provision_report.json");
+            let report = std::fs::read_to_string(&report_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .unwrap_or(json!(null));
+            let res_json = json!({
+                "status": if output.status.success() { "ok" } else { "error" },
+                "exit_code": output.status.code().unwrap_or(-1),
+                "script": script.to_string_lossy(),
+                "report_path": report_path.to_string_lossy(),
+                "report": report,
+                "stdout_tail": String::from_utf8_lossy(&output.stdout).chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>(),
+                "stderr_tail": String::from_utf8_lossy(&output.stderr).chars().rev().take(1000).collect::<String>().chars().rev().collect::<String>()
+            });
+            Ok(CallToolResult::text(serde_json::to_string_pretty(&res_json).unwrap()))
+        },
+    )?;
+
+    // Tool: RFCHunt All-Engine Ensemble Proxy Audit (`rfc_hunt_swarm.py --all --ensemble --proxy`)
+    server.tools().register_fn(
+        "rfchunt_ensemble_audit",
+        Some("Runs C:\\harfile\\rfchunt\\rfc_hunt_swarm.py --all --ensemble --proxy (`shell=false`, process-scoped env, strict anti-injection validation)".to_string()),
+        json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "description": "Target repo path or authorized scope (must not start with '-')" },
+                "proxy": { "type": "string", "default": "auto", "description": "'auto', 'none', or http:// / https:// / socks5:// URL" },
+                "program": { "type": "string", "description": "Optional program/vendor profile" },
+                "output_dir": { "type": "string", "description": "Optional output directory" },
+                "dry_run": { "type": "boolean", "default": false },
+                "embedded": { "type": "boolean", "default": false },
+                "model": { "type": "string" },
+                "no_llm": { "type": "boolean", "default": false },
+                "stride": { "type": "boolean", "default": false },
+                "quorum": { "type": "integer" }
+            },
+            "required": ["target"]
+        }),
+        move |_ctx, args| async move {
+            let a = args.unwrap_or(json!({}));
+            let target = a["target"].as_str().unwrap_or("").trim();
+            if target.is_empty() || target.starts_with('-') || target.chars().any(|c| c.is_control()) {
+                return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                    "target is required and must not start with '-' or contain control chars".to_string(),
+                ));
+            }
+            let proxy = a["proxy"].as_str().unwrap_or("auto").trim();
+            let proxy_valid = !proxy.is_empty()
+                && proxy.len() <= 512
+                && !proxy.chars().any(|c| c.is_whitespace() || c.is_control())
+                && (proxy == "auto"
+                    || proxy == "none"
+                    || proxy.starts_with("http://")
+                    || proxy.starts_with("https://")
+                    || proxy.starts_with("socks5://"));
+            if !proxy_valid {
+                return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                    format!("Invalid proxy '{}': must be 'auto', 'none', or http/https/socks5 URL", proxy),
+                ));
+            }
+
+            let rfchunt_root = std::env::var("RFCHUNT_ROOT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"c:\harfile\rfchunt"));
+            let script = rfchunt_root.join("rfc_hunt_swarm.py");
+            if !script.is_file() {
+                return Err(mcp_protocol::tools::ToolExecutionError::ExecutionFailed(
+                    "rfchunt_ensemble_audit".to_string(),
+                    format!("rfc_hunt_swarm.py not found at {}", script.display()),
+                ));
+            }
+            let py = std::env::var("RFCHUNT_PYTHON")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+                        r"C:\Python314\python.exe".to_string()
+                    } else {
+                        "python".to_string()
+                    }
+                });
+
+            let mut cmd = tokio::process::Command::new(&py);
+            let mut argv_log = vec![
+                script.to_string_lossy().to_string(),
+                "--all".to_string(),
+                "--ensemble".to_string(),
+                "--proxy".to_string(),
+                proxy.to_string(),
+                target.to_string(),
+            ];
+            cmd.arg(&script)
+                .arg("--all")
+                .arg("--ensemble")
+                .arg("--proxy")
+                .arg(proxy)
+                .arg(target)
+                .current_dir(&rfchunt_root)
+                .env("PYTHONPATH", &rfchunt_root)
+                .env("PYTHONIOENCODING", "utf-8")
+                .env("PYTHONUNBUFFERED", "1")
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                cmd.creation_flags(0x08000000);
+            }
+
+            if let Some(prog) = a["program"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if prog.len() > 64 || !prog.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                    return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                        format!("Invalid program '{}'", prog),
+                    ));
+                }
+                cmd.arg("--program").arg(prog);
+                argv_log.push("--program".to_string());
+                argv_log.push(prog.to_string());
+            }
+            if let Some(od) = a["output_dir"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if od.starts_with('-') || od.chars().any(|c| c.is_control()) {
+                    return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                        format!("Invalid output_dir '{}'", od),
+                    ));
+                }
+                cmd.arg("--output-dir").arg(od);
+                argv_log.push("--output-dir".to_string());
+                argv_log.push(od.to_string());
+            }
+            if a["dry_run"].as_bool().unwrap_or(false) {
+                cmd.arg("--dry-run");
+                argv_log.push("--dry-run".to_string());
+            }
+            if a["embedded"].as_bool().unwrap_or(false) {
+                cmd.arg("--embedded");
+                argv_log.push("--embedded".to_string());
+            }
+            if let Some(m) = a["model"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if m.starts_with('-') || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                        format!("Invalid model '{}'", m),
+                    ));
+                }
+                cmd.arg("--model").arg(m);
+                argv_log.push("--model".to_string());
+                argv_log.push(m.to_string());
+            }
+            if a["no_llm"].as_bool().unwrap_or(false) {
+                cmd.arg("--no-llm");
+                argv_log.push("--no-llm".to_string());
+            }
+            if a["stride"].as_bool().unwrap_or(false) {
+                cmd.arg("--stride");
+                argv_log.push("--stride".to_string());
+            }
+            if let Some(q) = a["quorum"].as_u64() {
+                if q == 0 || q > 16 {
+                    return Err(mcp_protocol::tools::ToolExecutionError::InvalidArguments(
+                        format!("Invalid quorum '{}'", q),
+                    ));
+                }
+                cmd.arg("--quorum").arg(q.to_string());
+                argv_log.push("--quorum".to_string());
+                argv_log.push(q.to_string());
+            }
+
+            let output = cmd.output().await.map_err(|e| {
+                mcp_protocol::tools::ToolExecutionError::ExecutionFailed(
+                    "rfchunt_ensemble_audit".to_string(),
+                    format!("Failed to run rfc_hunt_swarm.py: {}", e),
+                )
+            })?;
+
+            let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+            let res_json = json!({
+                "status": if output.status.success() { "ok" } else { "error" },
+                "exit_code": output.status.code().unwrap_or(-1),
+                "rfchunt_root": rfchunt_root.to_string_lossy(),
+                "script": script.to_string_lossy(),
+                "argv": argv_log,
+                "target": target,
+                "proxy": proxy,
+                "stdout_tail": stdout_str.chars().rev().take(3000).collect::<String>().chars().rev().collect::<String>(),
+                "stderr_tail": stderr_str.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>()
+            });
+            Ok(CallToolResult::text(serde_json::to_string_pretty(&res_json).unwrap()))
+        },
+    )?;
+
     // Resource: Hardware status
     server.resources().register_static_text(
         "telemetry://system/status",
@@ -738,6 +1229,46 @@ fn setup_default_mcp_server(
     );
 
     Ok(server)
+}
+
+async fn post_loopback_5000_json(
+    path: &str,
+    payload: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:5000\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        body.len(),
+        body
+    );
+
+    let fut = async {
+        let mut stream = tokio::net::TcpStream::connect("127.0.0.1:5000")
+            .await
+            .map_err(|e| format!("Failed to connect to 127.0.0.1:5000: {}", e))?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("Write failed: {}", e))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| format!("Read failed: {}", e))?;
+        let text = String::from_utf8_lossy(&raw);
+        let (_hdr, resp_body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "Malformed HTTP response from :5000".to_string())?;
+        serde_json::from_str::<serde_json::Value>(resp_body.trim())
+            .map_err(|e| format!("Invalid JSON from :5000: {}", e))
+    };
+
+    tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
+        .await
+        .map_err(|_| format!("Timed out waiting for 127.0.0.1:5000{}", path))?
 }
 
 async fn handle_run(args: RunArgs, dispatcher: &Arc<TaskDispatcher>, json_mode: bool) -> anyhow::Result<()> {

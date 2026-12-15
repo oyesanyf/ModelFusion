@@ -8,14 +8,17 @@ import os
 import shutil
 import hashlib
 
-BASE_EXT_DIR = os.path.abspath(r"d:\harfile\ModelFusion\IDE\vscode\extensions\copilot\dist")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_EXT_DIR = os.path.join(SCRIPT_DIR, "vscode", "extensions", "copilot", "dist")
 MAIN_EXT_JS = os.path.join(BASE_EXT_DIR, "extension.js")
+if not os.path.isfile(MAIN_EXT_JS):
+    MAIN_EXT_JS = os.path.join(SCRIPT_DIR, "VSCode-win32-x64", "resources", "app", "extensions", "copilot", "dist", "extension.js")
 
 LOCALAPP = os.environ.get("LOCALAPPDATA", r"C:\Users\oyesanyf\AppData\Local")
 MIRROR_PATHS = [
     MAIN_EXT_JS,
-    os.path.abspath(r"d:\harfile\ModelFusion\IDE\VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js"),
-    os.path.abspath(r"d:\harfile\ModelFusion\IDE\VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js"),
+    os.path.join(SCRIPT_DIR, "VSCode-win32-x64", "resources", "app", "extensions", "copilot", "dist", "extension.js"),
+    os.path.join(SCRIPT_DIR, "VSCode-win32-x64", "7e7950df89", "resources", "app", "extensions", "copilot", "dist", "extension.js"),
     os.path.join(LOCALAPP, r"HugOS IDE\resources\app\extensions\copilot\dist\extension.js")
 ]
 

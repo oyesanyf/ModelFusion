@@ -45,7 +45,7 @@ pub use browser::{
     AgentGoal, AgentState, AutonomousBrowserAgent, BrowserAction, BrowserActionResult,
     BrowserToolSuite, CdpClient, DomPruner, DomPrunerOptions, ElementTarget, ExtractedTable,
     GroundingBox, GroundingResult, InteractiveElement, PrunedDom, SafetyClassifier, StepAction,
-    TableExtractor, TargetInfo, VisionGroundingEngine,
+    TableExtractor, TargetInfo, VisionGroundingEngine, VisionPageAnalysis,
     ComputerUseAgent, ComputerUseResult, ComputerUseStepRecord, ExecutionResult, MouseButton,
     OsExecutor, ParsedActionStep, ScreenCapture, ScreenPerceiver, ScrollDirection, UiTarsAction,
     UiTarsActionParser,

@@ -1,0 +1,842 @@
+'use strict';
+
+/**
+ * tests/test_director_r1_r5.js
+ * Zero-dependency Node.js Verification Suite for Threat Hunt Director R1-R5.
+ *
+ * Covers:
+ *   R1: Single-owner DirectorDaemon lock (`director.lock`), loopback HTTP IPC auth
+ *       (`X-Director-Token`), second-instance proxying, stale lock recovery,
+ *       atomic `director_state.json` + `director_history.ndjson` persistence,
+ *       Draft-Only HITL flags, and `buildRfcHuntEnsembleArgs` proxy validation.
+ *   R2: Atomic `.autoprovision.lock` deduplication & stale recovery + 2-lane
+ *       (`query` vs `exec`) non-blocking `RfcHuntMcpClient` pool.
+ *   R3: Immediate `paused_hitl` transition on Turnstile/CAPTCHA with zero retries.
+ *   R4: 4-channel `DirectorLogRouter` (`ModelFusion Director`, `rfchunt`,
+ *       `rfchunt Provisioning` alongside `ModelFusion Server`) ANSI stripping,
+ *       secret redaction, rotating file logs, and compact Markdown chat UX.
+ *   R5: Static safety gate across all touched ModelFusion production files and `IDE/HugOS.wxs`.
+ */
+
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const {
+  DirectorDaemon,
+  acquireDirectorLock,
+  releaseDirectorLock,
+  sendHttpControlRequest,
+} = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
+const {
+  CHANNEL_DEFS,
+  createDirectorLogRouter,
+  formatCompactDirectorChatMarkdown,
+} = require(path.join(REPO_ROOT, 'IDE', 'director_log_router.js'));
+const bridge = require(path.join(REPO_ROOT, 'IDE', 'rfchunt_ide_bridge.js'));
+
+let passed = 0;
+let failed = 0;
+
+async function runTest(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  [PASS] ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`  [FAIL] ${name}: ${err && err.stack ? err.stack : err}`);
+  }
+}
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function removeDirSafe(dirPath) {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch (_) {}
+}
+
+function httpRequestRaw(port, method, pathname, headers = {}, bodyObj = null) {
+  return new Promise((resolve, reject) => {
+    const body = bodyObj !== null ? JSON.stringify(bodyObj) : null;
+    const reqHeaders = Object.assign({}, headers);
+    if (body !== null) {
+      reqHeaders['Content-Type'] = 'application/json';
+      reqHeaders['Content-Length'] = Buffer.byteLength(body);
+    }
+    const req = http.request(
+      { host: '127.0.0.1', port, path: pathname, method, headers: reqHeaders, timeout: 5000 },
+      (res) => {
+        let raw = '';
+        res.on('data', (c) => { raw += c; });
+        res.on('end', () => {
+          let data = null;
+          try { data = JSON.parse(raw); } catch (_) {}
+          resolve({ statusCode: res.statusCode, data, raw });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+function startMockLoopbackServer(opts = {}) {
+  const visionRequests = [];
+  const server = http.createServer((req, res) => {
+    const reqUrl = String(req.url || '').split('?')[0];
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      if (req.method === 'GET' && reqUrl === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
+      if (req.method === 'GET' && reqUrl === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'moondream:latest' }] }));
+        return;
+      }
+      if (req.method === 'POST' && reqUrl === '/api/rfchunt/gmail-sync') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          status: 'ok',
+          source_mode: 'mock',
+          private_invitations_count: 1,
+          events_parsed: 2,
+          new_events_ingested: 1,
+          new_private_invitations: [{ program_handle: 'acme', invitation_url: 'https://hackerone.com/acme' }],
+        }));
+        return;
+      }
+      if (req.method === 'POST' && reqUrl === '/api/rfchunt/hackerone-vision') {
+        visionRequests.push(raw ? JSON.parse(raw) : {});
+        if (opts.hitlChallenge) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            status: 'hitl_paused',
+            hitl_paused: true,
+            challenge_type: 'Cloudflare Turnstile',
+            pause_reason: 'Cloudflare Turnstile verification challenge visible on HackerOne',
+            live_cdp_result: {
+              status: 'hitl_paused',
+              connected: true,
+              hitl_paused: true,
+              challenge_type: 'Cloudflare Turnstile',
+              pause_reason: 'Cloudflare Turnstile verification challenge visible on HackerOne',
+              current_url: 'https://hackerone.com/bugs',
+              vision_analysis: {
+                model_used: 'moondream:latest',
+                page_summary: 'Turnstile challenge box visible',
+                visual_challenge_detected: true,
+                visual_challenge_reason: 'Cloudflare Turnstile verification challenge visible',
+              },
+            },
+          }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          status: 'ok',
+          live_cdp_result: {
+            status: 'connected',
+            connected: true,
+            hitl_paused: false,
+            page_title: 'HackerOne Bugs',
+            current_url: 'https://hackerone.com/bugs',
+            vision_analysis: {
+              model_used: 'moondream:latest',
+              page_summary: 'Authenticated inbox view',
+              visual_challenge_detected: false,
+            },
+          },
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'error', error: 'not_found' }));
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({
+        port: addr.port,
+        visionRequests,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function createMockBridge(rfchuntRoot) {
+  return {
+    resolveRfcHuntRoot: () => rfchuntRoot,
+    resolvePythonExecutable: () => process.execPath,
+    validateHackerOneUrl: bridge.validateHackerOneUrl,
+    validateProxyArg: bridge.validateProxyArg,
+    parseDirectorStages: bridge.parseDirectorStages,
+    getHunt247StatePaths: bridge.getHunt247StatePaths,
+    getRfcHuntProvisionReport: () => ({
+      exists: true,
+      report_path: path.join(rfchuntRoot, 'tools', 'provision_report.json'),
+      summary: { installed_count: 10, total: 10 },
+    }),
+    checkHackerOneEnvLocalConfigured: () => ({
+      env_local_exists: true,
+      username_configured: true,
+      token_configured: true,
+    }),
+    acquireAutoProvisionLock: bridge.acquireAutoProvisionLock,
+    releaseAutoProvisionLock: bridge.releaseAutoProvisionLock,
+    invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+      if (toolName === 'rfchunt_provision_tools') {
+        return { status: 'ok', installed_count: 10, total: 10 };
+      }
+      if (toolName === 'art_sync_gmail_hackerone_rl') {
+        return {
+          status: 'ok',
+          private_invitations_count: 1,
+          events_parsed: 2,
+          new_events_ingested: 1,
+          new_private_invitations: [{ program_handle: 'demo', invitation_url: 'https://hackerone.com/demo' }],
+        };
+      }
+      return { status: 'ok' };
+    },
+    buildRfcHuntEnsembleArgs: (opts) => bridge.buildRfcHuntEnsembleArgs(opts),
+  };
+}
+
+function createDummyRfcHuntRoot(tmpRoot) {
+  fs.mkdirSync(path.join(tmpRoot, 'tools'), { recursive: true });
+  fs.mkdirSync(path.join(tmpRoot, 'out', 'autonomous_hunt'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpRoot, 'tools', 'provision_report.json'),
+    JSON.stringify({ installed_count: 10, total: 10 }),
+    'utf8'
+  );
+  fs.writeFileSync(path.join(tmpRoot, 'rfc_hunt_swarm.py'), '# dummy\n', 'utf8');
+  fs.writeFileSync(path.join(tmpRoot, 'hunt.py'), '# dummy\n', 'utf8');
+  fs.writeFileSync(path.join(tmpRoot, 'autoprovision.py'), '# dummy\n', 'utf8');
+  fs.writeFileSync(path.join(tmpRoot, 'mcp_server.py'), '# dummy\n', 'utf8');
+  fs.writeFileSync(path.join(tmpRoot, 'bugbounty_mcp_server.py'), '# dummy\n', 'utf8');
+  return tmpRoot;
+}
+
+function stripCommentsForSafetyScan(content, ext) {
+  if (ext === '.py' || ext === '.sh') {
+    return content
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+  }
+  if (ext === '.bat') {
+    return content
+      .split(/\r?\n/)
+      .filter((line) => {
+        const t = line.trim().toLowerCase();
+        return !t.startsWith('rem ') && t !== 'rem' && !t.startsWith('::');
+      })
+      .join('\n');
+  }
+  // JS / Rust: strip block comments and single-line // comments
+  return content
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*\/\/.*$/, ''))
+    .join('\n');
+}
+
+async function main() {
+  console.log('======================================================================');
+  console.log('Threat Hunt Director R1-R5 Comprehensive Verification Suite');
+  console.log('======================================================================\n');
+
+  // -------------------------------------------------------------------------
+  // R1: Single-Owner Lock, Loopback IPC Auth, Proxying & Stale Lock Recovery
+  // -------------------------------------------------------------------------
+  await runTest('R1.1: DirectorDaemon acquires atomic director.lock & authenticates loopback IPC (401 on missing/bad token)', async () => {
+    const tmpDir = makeTempDir('director-r1-lock-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    let d1 = null;
+    try {
+      d1 = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: createMockBridge(tmpRfc),
+      });
+      const lockRes = await d1.ensureControlServerAndLock();
+      assert.strictEqual(lockRes.acquired, true, 'First daemon must acquire lock');
+      assert.ok(Number.isInteger(lockRes.port) && lockRes.port > 0, 'Ephemeral loopback port assigned');
+      assert.ok(fs.existsSync(d1.paths.lockPath), 'director.lock exists on disk');
+
+      const lockData = JSON.parse(fs.readFileSync(d1.paths.lockPath, 'utf8'));
+      assert.strictEqual(lockData.pid, process.pid);
+      assert.strictEqual(lockData.port, lockRes.port);
+      assert.ok(typeof lockData.control_token === 'string' && lockData.control_token.length >= 32);
+
+      // Missing token -> 401
+      const noTok = await httpRequestRaw(lockRes.port, 'GET', '/status');
+      assert.strictEqual(noTok.statusCode, 401);
+      assert.strictEqual(noTok.data.error, 'unauthorized_director_token');
+
+      // Wrong token -> 401
+      const badTok = await httpRequestRaw(lockRes.port, 'GET', '/status', { 'X-Director-Token': 'wrong-token' });
+      assert.strictEqual(badTok.statusCode, 401);
+
+      // Valid token -> 200 + Draft-Only flags
+      const goodStatus = await sendHttpControlRequest(lockRes.port, lockData.control_token, 'GET', '/status');
+      assert.strictEqual(goodStatus.statusCode, 200);
+      assert.strictEqual(goodStatus.data.submission_allowed, false);
+      assert.strictEqual(goodStatus.data.auto_submit_forbidden, true);
+      assert.strictEqual(goodStatus.data.lock_active, true);
+
+      // Second daemon in same process must not split-brain; ensureControlServerAndLock returns acquired=false
+      const d2 = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: createMockBridge(tmpRfc),
+      });
+      const res2 = await d2.ensureControlServerAndLock();
+      assert.strictEqual(res2.acquired, false, 'Second daemon must yield to active lock');
+      assert.strictEqual(res2.holder.port, lockRes.port);
+      const proxiedPlan = await d2.runOnce({ dryRun: true, stages: ['preflight'] });
+      assert.strictEqual(proxiedPlan.proxied, true, 'Second daemon proxies control calls to owner');
+      assert.strictEqual(proxiedPlan.submission_allowed, false);
+      await d2.dispose();
+    } finally {
+      if (d1) await d1.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R1.2: Cross-process second DirectorDaemon proxies pause/stop to active owner without split-brain', async () => {
+    const tmpDir = makeTempDir('director-r1-xproc-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const orchestratorPath = path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js');
+
+    const childScript = `
+      const { DirectorDaemon } = require(${JSON.stringify(orchestratorPath)});
+      const d = new DirectorDaemon({ logDir: ${JSON.stringify(logDir)}, rfchuntRoot: ${JSON.stringify(tmpRfc)}, writeFiles: true });
+      (async () => {
+        const res = await d.ensureControlServerAndLock();
+        process.stdout.write(JSON.stringify(res) + '\\n');
+        setTimeout(() => {}, 15000);
+      })();
+    `;
+    const child = spawn(process.execPath, ['-e', childScript], {
+      cwd: REPO_ROOT,
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    try {
+      const childLockInfo = await new Promise((resolve, reject) => {
+        let buf = '';
+        const timer = setTimeout(() => reject(new Error('Child daemon startup timed out')), 8000);
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+          buf += chunk;
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            clearTimeout(timer);
+            resolve(JSON.parse(buf.slice(0, nl).trim()));
+          }
+        });
+        child.on('error', (err) => { clearTimeout(timer); reject(err); });
+      });
+
+      assert.strictEqual(childLockInfo.acquired, true, 'Child process acquired lock');
+      const dLocal = new DirectorDaemon({ logDir, rfchuntRoot: tmpRfc, writeFiles: true });
+
+      const pauseRes = await dLocal.pause('Cross-process pause test');
+      assert.strictEqual(pauseRes.proxied, true, 'Pause proxied to child owner');
+      assert.strictEqual(pauseRes.loop_state, 'paused_user');
+
+      const stopRes = await dLocal.stop({ reason: 'Cross-process stop test' });
+      assert.strictEqual(stopRes.proxied, true, 'Stop proxied to child owner');
+      assert.strictEqual(stopRes.loop_state, 'stopped');
+
+      await dLocal.dispose();
+    } finally {
+      try { child.kill(); } catch (_) {}
+      await new Promise((r) => setTimeout(r, 150));
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R1.3: Stale director.lock recovery works atomically for dead PID (999999) and expired heartbeat (>45s)', async () => {
+    const tmpDir = makeTempDir('director-r1-stale-');
+    const lockPath = path.join(tmpDir, 'director.lock');
+    try {
+      // Case A: dead PID 999999 even with fresh timestamp
+      fs.writeFileSync(lockPath, JSON.stringify({
+        pid: 999999,
+        port: 54321,
+        control_token: 'dead',
+        started_at: new Date().toISOString(),
+        heartbeat_at: new Date().toISOString(),
+      }), 'utf8');
+
+      const recA = acquireDirectorLock(lockPath, {
+        pid: process.pid,
+        port: 55555,
+        control_token: 'tok-a',
+        started_at: new Date().toISOString(),
+        heartbeat_at: new Date().toISOString(),
+      });
+      assert.strictEqual(recA.acquired, true, 'Dead PID lock must be recovered atomically');
+      releaseDirectorLock(lockPath, 'tok-a');
+      assert.strictEqual(fs.existsSync(lockPath), false);
+
+      // Case B: live PID but heartbeat_at > 45s old
+      const oldIso = new Date(Date.now() - 60000).toISOString();
+      fs.writeFileSync(lockPath, JSON.stringify({
+        pid: process.pid,
+        port: 54322,
+        control_token: 'stale-hb',
+        started_at: oldIso,
+        heartbeat_at: oldIso,
+      }), 'utf8');
+
+      const recB = acquireDirectorLock(lockPath, {
+        pid: process.pid,
+        port: 55556,
+        control_token: 'tok-b',
+        started_at: new Date().toISOString(),
+        heartbeat_at: new Date().toISOString(),
+      });
+      assert.strictEqual(recB.acquired, true, 'Expired heartbeat (>45s) lock must be recovered atomically');
+      releaseDirectorLock(lockPath, 'tok-b');
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R1.4: Lifecycle start247 -> pause -> resume -> stop persists director_state.json + director_history.ndjson & validates proxy args', async () => {
+    const tmpDir = makeTempDir('director-r1-life-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const mockSrv = await startMockLoopbackServer({ hitlChallenge: false });
+    let daemon = null;
+    try {
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        port: mockSrv.port,
+        writeFiles: true,
+        intervalMinutes: 5,
+        bridge: createMockBridge(tmpRfc),
+      });
+
+      const startRes = await daemon.start247({
+        target: tmpRfc,
+        program: 'acme',
+        stages: ['preflight', 'gmail_rl_sync', 'hackerone_vision_cdp'],
+        intervalMinutes: 5,
+      });
+      assert.strictEqual(startRes.accepted, true);
+
+      // Wait until cycle 1 finishes and enters cooldown_wait
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline && daemon.state.loop_state !== 'cooldown_wait') {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.strictEqual(daemon.state.loop_state, 'cooldown_wait', 'Cycle 1 should transition into cooldown_wait');
+      assert.strictEqual(daemon.state.cycle_number, 1);
+
+      const paused = await daemon.pause('User pause in R1.4');
+      assert.strictEqual(paused.loop_state, 'paused_user');
+
+      const resumed = await daemon.resume({
+        stages: ['preflight', 'gmail_rl_sync'],
+      });
+      assert.strictEqual(resumed.accepted, true);
+      assert.strictEqual(resumed.resumed_from, 'paused_user');
+
+      const deadline2 = Date.now() + 8000;
+      while (Date.now() < deadline2 && daemon.state.cycle_number < 2) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(daemon.state.cycle_number >= 2, 'Resumed daemon executes cycle 2');
+
+      const stopped = await daemon.stop({ reason: 'Lifecycle test complete' });
+      assert.strictEqual(stopped.loop_state, 'stopped');
+      assert.strictEqual(stopped.submission_allowed, false);
+      assert.strictEqual(stopped.auto_submit_forbidden, true);
+      assert.strictEqual(fs.existsSync(daemon.paths.lockPath), false, 'stop() releases director.lock');
+
+      const persistedState = JSON.parse(fs.readFileSync(daemon.paths.statePath, 'utf8'));
+      assert.strictEqual(persistedState.loop_state, 'stopped');
+      assert.strictEqual(persistedState.submission_allowed, false);
+      assert.strictEqual(persistedState.auto_submit_forbidden, true);
+
+      const historyLines = fs.readFileSync(daemon.paths.historyPath, 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+      assert.ok(historyLines.length >= 4, 'History NDJSON records lifecycle transitions');
+      assert.ok(historyLines.some((e) => e.event === 'cycle_complete'), 'History NDJSON includes cycle_complete');
+
+      // buildRfcHuntEnsembleArgs proxy + --json invariants
+      const builtNone = bridge.buildRfcHuntEnsembleArgs({
+        target: tmpRfc,
+        proxy: 'none',
+        rfchuntRoot: tmpRfc,
+        dryRun: true,
+      });
+      assert.ok(builtNone.argv.includes('--no-auto-proxy'), 'proxy=none must emit --no-auto-proxy');
+      assert.ok(!builtNone.argv.includes('--proxy'), 'proxy=none must not emit --proxy');
+      assert.strictEqual(builtNone.argv[builtNone.argv.length - 1], '--json', 'Ensemble args must append --json');
+
+      const builtLoopback = bridge.buildRfcHuntEnsembleArgs({
+        target: tmpRfc,
+        proxy: 'http://127.0.0.1:8080',
+        rfchuntRoot: tmpRfc,
+      });
+      assert.ok(builtLoopback.argv.includes('--proxy') && builtLoopback.argv.includes('http://127.0.0.1:8080'));
+      assert.strictEqual(builtLoopback.argv[builtLoopback.argv.length - 1], '--json');
+
+      assert.throws(
+        () => bridge.buildRfcHuntEnsembleArgs({ target: tmpRfc, proxy: 'http://evil.example:8080', rfchuntRoot: tmpRfc }),
+        /non-loopback proxy/i,
+        'Non-loopback proxy http://evil.example:8080 must be rejected'
+      );
+    } finally {
+      if (daemon) await daemon.dispose();
+      await mockSrv.close();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // R2: Atomic .autoprovision.lock & 2-Lane RfcHuntMcpClient Pool
+  // -------------------------------------------------------------------------
+  await runTest('R2.1: acquireAutoProvisionLock deduplicates live holders and recovers stale locks', async () => {
+    const tmpDir = makeTempDir('director-r2-aplock-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    try {
+      const h1 = bridge.acquireAutoProvisionLock(tmpRfc, 'owner_1');
+      assert.strictEqual(h1.acquired, true, 'First lock acquisition succeeds');
+      assert.ok(fs.existsSync(h1.lockPath));
+
+      const h2 = bridge.acquireAutoProvisionLock(tmpRfc, 'owner_2');
+      assert.strictEqual(h2.acquired, false, 'Live holder blocks duplicate autoprovision');
+      assert.strictEqual(h2.holder.pid, process.pid);
+
+      bridge.releaseAutoProvisionLock(h1);
+      assert.strictEqual(fs.existsSync(h1.lockPath), false);
+
+      // Write stale lock (>45s heartbeat) and recover
+      const staleIso = new Date(Date.now() - 60000).toISOString();
+      fs.writeFileSync(h1.lockPath, JSON.stringify({
+        pid: 999999,
+        owner: 'crashed_ide',
+        started_at: staleIso,
+        heartbeat_at: staleIso,
+      }), 'utf8');
+
+      const h3 = bridge.acquireAutoProvisionLock(tmpRfc, 'owner_3');
+      assert.strictEqual(h3.acquired, true, 'Stale .autoprovision.lock recovered atomically');
+      bridge.releaseAutoProvisionLock(h3);
+      assert.strictEqual(fs.existsSync(h3.lockPath), false);
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R2.2: RfcHuntMcpClient separates query and exec lanes so long exec calls never block fast query calls', async () => {
+    const tmpDir = makeTempDir('director-r2-mcplane-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    // Write mock bugbounty_mcp_server.py runnable via Node (pythonExecutable: process.execPath)
+    const mockMcpScript = `
+      let buf = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05' } }) + '\\n');
+          } else if (msg.method === 'tools/call') {
+            const tool = msg.params && msg.params.name;
+            const delay = tool === 'bb_run_fast_ooda' ? 500 : 10;
+            setTimeout(() => {
+              process.stdout.write(JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tool, pid: process.pid }) }] }
+              }) + '\\n');
+            }, delay);
+          }
+        }
+      });
+    `;
+    fs.writeFileSync(path.join(tmpRfc, 'bugbounty_mcp_server.py'), mockMcpScript, 'utf8');
+
+    const client = new bridge.RfcHuntMcpClient({
+      rfchuntRoot: tmpRfc,
+      pythonExecutable: process.execPath,
+    });
+    try {
+      const completionOrder = [];
+      const execPromise = client.invokeTool('rfchunt-bugbounty', 'bb_run_fast_ooda', { target: tmpRfc }).then((res) => {
+        completionOrder.push({ lane: 'exec', res });
+        return res;
+      });
+      // Allow exec initialize to kick off, then invoke fast query tool on the query lane
+      await new Promise((r) => setTimeout(r, 40));
+      const queryStart = Date.now();
+      const queryPromise = client.invokeTool('rfchunt-bugbounty', 'bb_check_drafts', {}).then((res) => {
+        completionOrder.push({ lane: 'query', elapsedMs: Date.now() - queryStart, res });
+        return res;
+      });
+
+      const [execRes, queryRes] = await Promise.all([execPromise, queryPromise]);
+      assert.strictEqual(execRes.ok, true);
+      assert.strictEqual(queryRes.ok, true);
+      assert.notStrictEqual(execRes.pid, queryRes.pid, 'query and exec lanes must run in separate worker processes');
+      assert.strictEqual(completionOrder[0].lane, 'query', 'Fast query lane must finish ahead of slow exec lane');
+      assert.strictEqual(client.lanes.size, 2, 'Client must maintain 2 distinct lane workers');
+    } finally {
+      client.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // R3: HITL Pause Gate
+  // -------------------------------------------------------------------------
+  await runTest('R3: Stage 3 Turnstile/HITL pause immediately transitions DirectorDaemon to paused_hitl with zero retries', async () => {
+    const tmpDir = makeTempDir('director-r3-hitl-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const mockSrv = await startMockLoopbackServer({ hitlChallenge: true });
+    let hitlCallbacks = 0;
+    let daemon = null;
+    try {
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        port: mockSrv.port,
+        writeFiles: true,
+        bridge: createMockBridge(tmpRfc),
+        onHitlPause: () => { hitlCallbacks++; },
+      });
+
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        stages: ['preflight', 'hackerone_vision_cdp', 'qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'paused_hitl');
+      assert.strictEqual(daemon.state.loop_state, 'paused_hitl');
+      assert.ok(/Turnstile/i.test(daemon.state.hitl_pause_reason || ''), 'hitl_pause_reason records Turnstile challenge');
+      assert.strictEqual(hitlCallbacks, 1, 'onHitlPause callback fired once');
+      assert.strictEqual(mockSrv.visionRequests.length, 1, 'Zero bypass/retry calls after HITL pause');
+      assert.strictEqual(report.stages_executed.length, 2, 'Subsequent stages (qa_and_handoff) halted immediately on HITL pause');
+      assert.strictEqual(report.submission_allowed, false);
+    } finally {
+      if (daemon) await daemon.dispose();
+      await mockSrv.close();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // R4: 4-Channel DirectorLogRouter & Compact Chat UX
+  // -------------------------------------------------------------------------
+  await runTest('R4: DirectorLogRouter strips ANSI, redacts all secrets across 3 OutputChannels & formats compact Markdown', async () => {
+    const tmpDir = makeTempDir('director-r4-logs-');
+    const createdChannels = new Map();
+    const mockVscode = {
+      window: {
+        createOutputChannel(name) {
+          const rec = {
+            name,
+            lines: [],
+            shown: 0,
+            append(txt) { this.lines.push(...String(txt).split(/\r?\n/).filter(Boolean)); },
+            appendLine(txt) { this.lines.push(...String(txt).split(/\r?\n/)); },
+            show() { this.shown++; },
+            clear() { this.lines.length = 0; },
+            dispose() {},
+          };
+          createdChannels.set(name, rec);
+          return rec;
+        },
+      },
+    };
+
+    const secretEnv = {
+      HACKERONE_API_TOKEN: 'raw_h1_api_tok_987654',
+      RFCHUNT_IMAP_PASSWORD: 'raw_imap_pass_987654',
+      RFCHUNT_GMAIL_ACCESS_TOKEN: 'raw_gmail_acc_987654',
+      RFCHUNT_GMAIL_REFRESH_TOKEN: 'raw_gmail_ref_987654',
+      RFCHUNT_SUPERVISOR_TOKEN: 'raw_sup_tok_987654',
+      HACKERONE_SESSION_COOKIE: 'raw_h1_cookie_987654',
+    };
+
+    const router = createDirectorLogRouter(mockVscode, {
+      logDir: tmpDir,
+      flushIntervalMs: 10,
+      extraEnv: secretEnv,
+    });
+    try {
+      assert.deepStrictEqual(
+        Array.from(createdChannels.keys()).sort(),
+        ['ModelFusion Director', 'rfchunt', 'rfchunt Provisioning'].sort(),
+        'Creates 3 sibling OutputChannels alongside ModelFusion Server'
+      );
+      assert.strictEqual(CHANNEL_DEFS.director.name, 'ModelFusion Director');
+      assert.strictEqual(CHANNEL_DEFS.rfchunt.name, 'rfchunt');
+      assert.strictEqual(CHANNEL_DEFS.provision.name, 'rfchunt Provisioning');
+
+      router.info(
+        'director',
+        'stage_1',
+        '\x1b[32mStarting\x1b[0m HACKERONE_API_TOKEN=secretA RFCHUNT_IMAP_PASSWORD=secretB ' +
+        'RFCHUNT_GMAIL_ACCESS_TOKEN=secretC RFCHUNT_GMAIL_REFRESH_TOKEN=secretD ' +
+        'RFCHUNT_SUPERVISOR_TOKEN=secretE HACKERONE_SESSION_COOKIE=secretF ' +
+        'Authorization: Bearer tok_bearer_123456 Authorization: Basic dXNlcjpwYXNz'
+      );
+      router.warn('rfchunt', 'scanner', `\x1b[31mLeaked raw\x1b[0m ${secretEnv.HACKERONE_API_TOKEN} ${secretEnv.RFCHUNT_GMAIL_REFRESH_TOKEN}`);
+      router.info('provision', 'autoprovision', `\x1b[36mProvisioning\x1b[0m ${secretEnv.RFCHUNT_SUPERVISOR_TOKEN}`);
+      router.flushAll();
+
+      const dirLines = createdChannels.get('ModelFusion Director').lines.join('\n');
+      const rfcLines = createdChannels.get('rfchunt').lines.join('\n');
+      const provLines = createdChannels.get('rfchunt Provisioning').lines.join('\n');
+      const combined = `${dirLines}\n${rfcLines}\n${provLines}`;
+
+      assert.ok(!/\x1b\[/.test(combined), 'ANSI escape sequences stripped');
+      for (const forbidden of [
+        'secretA', 'secretB', 'secretC', 'secretD', 'secretE', 'secretF',
+        'tok_bearer_123456', 'dXNlcjpwYXNz',
+        secretEnv.HACKERONE_API_TOKEN,
+        secretEnv.RFCHUNT_IMAP_PASSWORD,
+        secretEnv.RFCHUNT_GMAIL_ACCESS_TOKEN,
+        secretEnv.RFCHUNT_GMAIL_REFRESH_TOKEN,
+        secretEnv.RFCHUNT_SUPERVISOR_TOKEN,
+        secretEnv.HACKERONE_SESSION_COOKIE,
+      ]) {
+        assert.ok(!combined.includes(forbidden), `Secret value leaked: ${forbidden}`);
+      }
+      assert.ok(combined.includes('[REDACTED]'), 'Secrets replaced with [REDACTED]');
+      assert.ok(/^\[\d{4}-\d{2}-\d{2}T/.test(dirLines), 'Structured ISO-8601 UTC prefix present');
+
+      // Check on-disk log files also redacted
+      const diskDirLog = fs.readFileSync(router.getLogFilePath('director'), 'utf8');
+      assert.ok(!diskDirLog.includes('tok_bearer_123456') && diskDirLog.includes('[REDACTED]'));
+
+      // Check compact Markdown chat UX
+      const md = formatCompactDirectorChatMarkdown({
+        loop_state: 'cooldown_wait',
+        cycle_number: 2,
+        active_program: 'github',
+        active_target: 'c:\\harfile\\ModelFusion',
+        drafts_ready_count: 1,
+        next_tick_at: new Date().toISOString(),
+        last_report: {
+          stages_executed: [
+            { stage: 'preflight', status: 'ok', duration_ms: 420, key_output: 'tools=10/10' },
+            { stage: 'qa_and_handoff', status: 'ok', duration_ms: 190, key_output: 'ready_drafts=1' },
+          ],
+        },
+      });
+      assert.ok(md.includes('| Stage | Status | Time | Summary |'), 'Renders compact Markdown stage table');
+      assert.ok(md.includes('command:hugos.director.showLogs'), 'Includes showLogs command link');
+      assert.ok(!/\[Director 2026-/.test(md), 'Never dumps raw [Director 2026-...] blocks into Chat');
+      assert.ok(!/\/schedule\b|\/unschedule\b|submit_approved_draft/.test(md), 'Never mentions deprecated /schedule or submit_approved_draft');
+    } finally {
+      router.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // R5: Static Safety Gate Across All Touched ModelFusion Production Files
+  // -------------------------------------------------------------------------
+  await runTest('R5: Static Safety Gate across all 12 touched ModelFusion files & IDE/HugOS.wxs', async () => {
+    const productionFiles = [
+      'IDE/director_orchestrator.js',
+      'IDE/director_log_router.js',
+      'IDE/rfchunt_ide_bridge.js',
+      'IDE/patch_rfchunt_ide.py',
+      'IDE/patch_extension_hidden.py',
+      'browser/ui/app.js',
+      'browser/extension/background.js',
+      'browser/Chromium-win32-x64/hugos-browser.bat',
+      'crates/cli/src/browser_fusion.rs',
+      'crates/cli/src/gmail_sync.rs',
+      'crates/model_selection/src/memory.rs',
+      'crates/core/src/rfchunt_bridge.rs',
+    ];
+
+    const forbiddenPatterns = [
+      { label: 'shell: true', re: /\bshell\s*:\s*true\b/i },
+      { label: 'shell=True', re: /\bshell\s*=\s*True\b/ },
+      { label: 'wscript', re: /\bwscript\b/i },
+      { label: 'run_hidden.vbs', re: /run_hidden\.vbs/i },
+      { label: 'schtasks', re: /\bschtasks\b/i },
+      { label: 'winget', re: /\bwinget\b/i },
+      { label: 'OllamaSetup.exe', re: /OllamaSetup\.exe/i },
+      { label: 'confirmHackerOneSubmit', re: /\bconfirmHackerOneSubmit\b/ },
+    ];
+
+    for (const rel of productionFiles) {
+      const abs = path.join(REPO_ROOT, rel);
+      assert.ok(fs.existsSync(abs), `Missing production file: ${rel}`);
+      let raw = fs.readFileSync(abs, 'utf8');
+      // In crates/model_selection/src/memory.rs, ensure_ffmpeg_available() is unrelated pre-existing FFmpeg code;
+      // verify Ollama/R1-R5 code in memory.rs (everything outside ensure_ffmpeg_available) has zero winget/OllamaSetup.exe.
+      if (rel === 'crates/model_selection/src/memory.rs') {
+        raw = raw.replace(
+          /pub fn ensure_ffmpeg_available\([\s\S]*?\n\}\s*\n/,
+          'pub fn ensure_ffmpeg_available() { /* ffmpeg helper excluded from R5 Ollama check */ }\n'
+        );
+      }
+      const codeOnly = stripCommentsForSafetyScan(raw, path.extname(rel).toLowerCase());
+      for (const pat of forbiddenPatterns) {
+        const match = codeOnly.match(pat.re);
+        assert.ok(!match, `Forbidden token '${pat.label}' found in ${rel}: ${match ? match[0] : ''}`);
+      }
+    }
+
+    const wxsPath = path.join(REPO_ROOT, 'IDE', 'HugOS.wxs');
+    assert.ok(fs.existsSync(wxsPath), 'IDE/HugOS.wxs exists');
+    const wxsRaw = fs.readFileSync(wxsPath, 'utf8');
+    assert.ok(!/<Environment\b[^>]*\bId\s*=\s*["']PATH["']/i.test(wxsRaw), 'IDE/HugOS.wxs must never mutate PATH via <Environment Id="PATH">');
+  });
+
+  console.log('\n======================================================================');
+  console.log(`Director R1-R5 Results: ${passed}/${passed + failed} passed`);
+  console.log('======================================================================');
+  if (failed > 0) {
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

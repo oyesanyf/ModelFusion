@@ -562,48 +562,16 @@ pub fn find_system_chromium() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Spawns the HugOS Intelligent Chromium Browser with optional startup URL.
-/// Fallbacks gracefully through:
-/// 1. `hugos-browser.bat` launcher script (if available).
-/// 2. Direct native launch of Google Chrome / Microsoft Edge with remote debugging port 9222.
-/// 3. Default system browser invocation on the Master CLI HTTP endpoint.
+/// Spawns the HugOS Intelligent Chromium Browser with optional startup URL (`shell = false`).
+/// Launches the direct native Chromium/Chrome/Edge binary via `find_system_chromium()` or
+/// `modelfusion_core::browser::hackerone_cdp::discover_chromium_binary()` with remote debugging
+/// port 9222, `CREATE_NO_WINDOW`, and `Stdio::null()` (never invokes `wscript.exe` or `cmd /c`).
 pub fn launch_hugos_browser(url: Option<&str>) -> Result<(), String> {
     let start_url = url.unwrap_or("http://localhost:5000/index.html");
 
-    // Strategy 1: hugos-browser.bat / hugos-browser.vbs script
-    if let Some(bat_path) = find_browser_launcher_bat() {
-        let bat_path = strip_verbatim_prefix(bat_path);
-        let vbs_path = bat_path.with_extension("vbs");
-        if vbs_path.is_file() {
-            println!("🚀 [BROWSER] Spawning HugOS Browser Engine silently via VBS launcher: {}", vbs_path.display());
-            let mut cmd = std::process::Command::new("wscript.exe");
-            cmd.args(["//B", "//nologo", vbs_path.to_str().unwrap()]);
-            cmd.arg(start_url);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-            }
-            if let Ok(_) = cmd.spawn() {
-                return Ok(());
-            }
-        }
-
-        println!("🚀 [BROWSER] Spawning HugOS Browser Engine via batch launcher: {}", bat_path.display());
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/c", bat_path.to_str().unwrap()]);
-        cmd.arg(start_url);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        cmd.spawn().map_err(|e| format!("Failed to spawn hugos-browser.bat: {}", e))?;
-        return Ok(());
-    }
-
-    // Strategy 2: Direct native launch of Chrome / Edge with CDP port 9222
-    if let Some(chrome_bin) = find_system_chromium() {
+    if let Some(chrome_bin) = find_system_chromium()
+        .or_else(modelfusion_core::browser::hackerone_cdp::discover_chromium_binary)
+    {
         let bin_name = chrome_bin.file_name().and_then(|n| n.to_str()).unwrap_or("chromium");
         println!("🚀 [BROWSER] Spawning HugOS Browser Engine via native executable ({}): {}", bin_name, chrome_bin.display());
 
@@ -626,7 +594,10 @@ pub fn launch_hugos_browser(url: Option<&str>) -> Result<(), String> {
            .arg(format!("--user-data-dir={}", user_data_dir.display()))
            .arg("--disable-backgrounding-occluded-windows")
            .arg("--no-first-run")
-           .arg("--no-default-browser-check");
+           .arg("--no-default-browser-check")
+           .stdin(std::process::Stdio::null())
+           .stdout(std::process::Stdio::null())
+           .stderr(std::process::Stdio::null());
 
         // Extension discovery
         let ext_candidates = [
@@ -657,21 +628,30 @@ pub fn launch_hugos_browser(url: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
 
-    // Strategy 3: Default system browser
+    // Fallback: Default system browser (direct binary launch, shell=false)
     println!("🌐 [BROWSER] Spawning default system browser on {}", start_url);
     #[cfg(windows)]
     {
         let mut cmd = std::process::Command::new("rundll32.exe");
-        cmd.args(["url.dll,FileProtocolHandler", start_url]);
+        cmd.args(["url.dll,FileProtocolHandler", start_url])
+           .stdin(std::process::Stdio::null())
+           .stdout(std::process::Stdio::null())
+           .stderr(std::process::Stdio::null());
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        let _ = cmd.spawn();
+        cmd.spawn().map_err(|e| format!("Failed to spawn default system browser: {}", e))?;
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(start_url).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(start_url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn xdg-open: {}", e))?;
     }
 
     Ok(())

@@ -146,15 +146,32 @@ impl CdpClient {
     /// Creates a new browser tab navigating to the specified URL.
     pub async fn create_target(&self, url: &str) -> Result<TargetInfo, String> {
         let endpoint = format!("{}/json/new?{}", self.base_url(), url);
-        let resp = self
-            .http_client
-            .put(&endpoint)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to create new CDP target at {}: {}", endpoint, e))?;
-        resp.json::<TargetInfo>()
-            .await
-            .map_err(|e| format!("Failed to parse new target JSON: {}", e))
+        if let Ok(resp) = self.http_client.put(&endpoint).send().await {
+            if resp.status().is_success() {
+                if let Ok(target) = resp.json::<TargetInfo>().await {
+                    return Ok(target);
+                }
+            }
+        }
+
+        if url != "about:blank" {
+            let blank_endpoint = format!("{}/json/new?about:blank", self.base_url());
+            let resp = self
+                .http_client
+                .put(&blank_endpoint)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to create new CDP target at {}: {}", blank_endpoint, e))?;
+            let mut target = resp
+                .json::<TargetInfo>()
+                .await
+                .map_err(|e| format!("Failed to parse new target JSON: {}", e))?;
+            self.navigate(&target, url).await?;
+            target.url = url.to_string();
+            return Ok(target);
+        }
+
+        Err(format!("Failed to create new CDP target at {}", endpoint))
     }
 
     /// Activates (brings to front) the target tab.
@@ -213,11 +230,11 @@ impl CdpClient {
         // Connect and dispatch over RFC 6455 WebSocket
         let active_host = self.active_host();
         let response_str = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(15),
             Self::execute_ws_transaction(&active_host, self.port, ws_url, req_id, &payload_str),
         )
         .await
-        .map_err(|_| format!("CDP command '{}' timed out after 10s", method))??;
+        .map_err(|_| format!("CDP command '{}' timed out after 15s", method))??;
 
         let parsed: CdpResponse = serde_json::from_str(&response_str)
             .map_err(|e| format!("Failed to parse CDP response JSON: {}. Raw: {}", e, response_str))?;
@@ -271,7 +288,7 @@ impl CdpClient {
         // 2. Read handshake response
         let mut buffer = [0u8; 4096];
         let mut handshake_read = 0;
-        let mut header_complete = false;
+        let mut header_end: Option<usize> = None;
 
         while handshake_read < buffer.len() {
             let n = stream
@@ -282,19 +299,17 @@ impl CdpClient {
                 return Err("CDP socket closed during handshake".to_string());
             }
             handshake_read += n;
-            let resp_str = String::from_utf8_lossy(&buffer[..handshake_read]);
-            if resp_str.contains("\r\n\r\n") {
+            if let Some(pos) = buffer[..handshake_read].windows(4).position(|w| w == b"\r\n\r\n") {
+                let resp_str = String::from_utf8_lossy(&buffer[..pos + 4]);
                 if !resp_str.starts_with("HTTP/1.1 101") {
                     return Err(format!("Invalid WebSocket handshake response: {}", resp_str));
                 }
-                header_complete = true;
+                header_end = Some(pos + 4);
                 break;
             }
         }
 
-        if !header_complete {
-            return Err("Incomplete WebSocket handshake from CDP server".to_string());
-        }
+        let header_end = header_end.ok_or_else(|| "Incomplete WebSocket handshake from CDP server".to_string())?;
 
         // 3. Send masked client frame with text payload
         let payload_bytes = payload.as_bytes();
@@ -325,10 +340,64 @@ impl CdpClient {
             .map_err(|e| format!("Frame write failed: {}", e))?;
 
         // 4. Read incoming WebSocket frames until we get the response for expected_id
-        let mut incoming = Vec::new();
+        // Preserve any trailing bytes that arrived alongside the HTTP 101 handshake response.
+        let mut incoming = buffer[header_end..handshake_read].to_vec();
         let mut read_buf = [0u8; 8192];
+        let mut fragmented_text: Option<Vec<u8>> = None;
 
         loop {
+            while let Some((fin, opcode, frame_payload)) = Self::try_decode_ws_frame(&mut incoming) {
+                let complete_text: Option<String> = match opcode {
+                    1 => {
+                        // Text frame (may be standalone or start of a fragmented message)
+                        if fin {
+                            fragmented_text = None;
+                            String::from_utf8(frame_payload).ok()
+                        } else {
+                            fragmented_text = Some(frame_payload);
+                            None
+                        }
+                    }
+                    0 => {
+                        // Continuation frame
+                        if let Some(ref mut acc) = fragmented_text {
+                            acc.extend_from_slice(&frame_payload);
+                            if fin {
+                                let full = std::mem::take(acc);
+                                fragmented_text = None;
+                                String::from_utf8(full).ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    8 => {
+                        // Close frame
+                        return Err("CDP WebSocket closed before response received".to_string());
+                    }
+                    _ => {
+                        // Ignore Ping (9), Pong (10), binary (2), etc. without stalling
+                        None
+                    }
+                };
+
+                if let Some(decoded_text) = complete_text {
+                    let is_match = serde_json::from_str::<serde_json::Value>(&decoded_text)
+                        .ok()
+                        .and_then(|v| v.get("id").and_then(|idv| idv.as_u64()))
+                        .map(|id| id == expected_id)
+                        .unwrap_or_else(|| {
+                            decoded_text.contains(&format!("\"id\":{}", expected_id))
+                                || decoded_text.contains(&format!("\"id\": {}", expected_id))
+                        });
+                    if is_match {
+                        return Ok(decoded_text);
+                    }
+                }
+            }
+
             let n = stream
                 .read(&mut read_buf)
                 .await
@@ -337,27 +406,18 @@ impl CdpClient {
                 break;
             }
             incoming.extend_from_slice(&read_buf[..n]);
-
-            // Attempt decoding frames from incoming buffer
-            if let Some(decoded_text) = Self::try_decode_ws_text_frame(&mut incoming) {
-                if decoded_text.contains(&format!("\"id\":{}", expected_id))
-                    || decoded_text.contains(&format!("\"id\": {}", expected_id))
-                {
-                    return Ok(decoded_text);
-                }
-            }
         }
 
         Err("Connection ended before receiving CDP response".to_string())
     }
 
-    /// Decodes a server-to-client RFC-6455 unmasked text frame.
-    fn try_decode_ws_text_frame(buffer: &mut Vec<u8>) -> Option<String> {
+    /// Decodes a single RFC-6455 WebSocket frame into `(fin, opcode, payload)`.
+    fn try_decode_ws_frame(buffer: &mut Vec<u8>) -> Option<(bool, u8, Vec<u8>)> {
         if buffer.len() < 2 {
             return None;
         }
 
-        let _fin = (buffer[0] & 0x80) != 0;
+        let fin = (buffer[0] & 0x80) != 0;
         let opcode = buffer[0] & 0x0F;
         let masked = (buffer[1] & 0x80) != 0;
         let mut payload_len = (buffer[1] & 0x7F) as usize;
@@ -380,18 +440,36 @@ impl CdpClient {
             offset = 10;
         }
 
-        if masked {
+        let mask_bytes = if masked {
+            if buffer.len() < offset + 4 {
+                return None;
+            }
+            let m = [buffer[offset], buffer[offset + 1], buffer[offset + 2], buffer[offset + 3]];
             offset += 4;
-        }
+            Some(m)
+        } else {
+            None
+        };
 
         if buffer.len() < offset + payload_len {
             return None;
         }
 
-        let payload = buffer[offset..offset + payload_len].to_vec();
+        let mut payload = buffer[offset..offset + payload_len].to_vec();
+        if let Some(m) = mask_bytes {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
         // Drain processed frame from buffer
         buffer.drain(..offset + payload_len);
 
+        Some((fin, opcode, payload))
+    }
+
+    /// Decodes a server-to-client RFC-6455 unmasked text frame.
+    fn try_decode_ws_text_frame(buffer: &mut Vec<u8>) -> Option<String> {
+        let (_fin, opcode, payload) = Self::try_decode_ws_frame(buffer)?;
         if opcode == 1 {
             String::from_utf8(payload).ok()
         } else {
@@ -551,5 +629,49 @@ mod tests {
         let decoded = CdpClient::try_decode_ws_text_frame(&mut frame);
         assert_eq!(decoded, Some(message.to_string()));
         assert!(frame.is_empty());
+    }
+
+    #[test]
+    fn test_decode_ws_fragmented_and_ping_frames() {
+        let mut stream_bytes = Vec::new();
+        // 1. Ping frame (0x89, empty)
+        stream_bytes.push(0x89);
+        stream_bytes.push(0x00);
+
+        // 2. Event frame (should be skipped in loop by caller, decoded cleanly)
+        let evt = r#"{"method":"Page.loadEventFired","params":{}}"#;
+        stream_bytes.push(0x81);
+        stream_bytes.push(evt.len() as u8);
+        stream_bytes.extend_from_slice(evt.as_bytes());
+
+        // 3. Fragmented text response: part 1 (fin=0, opcode=1) + part 2 (fin=1, opcode=0)
+        let part1 = r#"{"id":42,"result":"#;
+        let part2 = r#"{"value":"fragmented_ok"}}"#;
+        stream_bytes.push(0x01); // !FIN + text
+        stream_bytes.push(part1.len() as u8);
+        stream_bytes.extend_from_slice(part1.as_bytes());
+
+        stream_bytes.push(0x80); // FIN + continuation
+        stream_bytes.push(part2.len() as u8);
+        stream_bytes.extend_from_slice(part2.as_bytes());
+
+        let (fin0, op0, _) = CdpClient::try_decode_ws_frame(&mut stream_bytes).unwrap();
+        assert!(fin0 && op0 == 9);
+
+        let (fin1, op1, p1) = CdpClient::try_decode_ws_frame(&mut stream_bytes).unwrap();
+        assert!(fin1 && op1 == 1);
+        assert_eq!(String::from_utf8(p1).unwrap(), evt);
+
+        let (fin2, op2, p2) = CdpClient::try_decode_ws_frame(&mut stream_bytes).unwrap();
+        assert!(!fin2 && op2 == 1);
+        let (fin3, op3, p3) = CdpClient::try_decode_ws_frame(&mut stream_bytes).unwrap();
+        assert!(fin3 && op3 == 0);
+        let mut combined = p2;
+        combined.extend_from_slice(&p3);
+        assert_eq!(
+            String::from_utf8(combined).unwrap(),
+            r#"{"id":42,"result":{"value":"fragmented_ok"}}"#
+        );
+        assert!(stream_bytes.is_empty());
     }
 }

@@ -1,4 +1,4 @@
-# HugOS IDE Signed MSI Packaging Script
+﻿# HugOS IDE Signed MSI Packaging Script
 # This script compiles, copies cli.exe, signs all binaries, generates a WiX manifest, and builds/signs the final MSI.
 
 $PSScriptRoot = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition
@@ -15,6 +15,7 @@ $toolDirs = @(
     "D:\tools\nodejs",
     "D:\tools\wix\PFiles64\WiX Toolset v5.0\bin",
     "C:\Users\oyesanyf\wix_tools\PFiles64\WiX Toolset v5.0\bin",
+    (Join-Path $env:USERPROFILE ".dotnet\tools"),
     "D:\tools\gh\bin",
     "C:\Program Files\dotnet",
     "C:\Users\oyesanyf\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.MSVCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin"
@@ -149,9 +150,21 @@ $versionedDirs = @(Get-ChildItem $vsCodePackDir -Directory | Where-Object { $_.N
 $versionedComplete = ($versionedDirs.Count -gt 0) -and (Test-Path (Join-Path $vsCodePackDir "7e7950df89\locales\ms.pak"))
 if ($exeSig.Status -ne 'Valid' -or $exeSig.SignerCertificate.Subject -notlike '*Microsoft*' -or -not $versionedComplete) {
     Write-Host "[INFO] Restoring Electron binary & versioned runtime from VSCode 1.126.0..." -ForegroundColor Yellow
+    if (-not (Test-Path $vscodeDlZip)) {
+        Write-Host "[INFO] Downloading VSCode 1.126.0 archive to $vscodeDlZip..." -ForegroundColor Yellow
+        & curl.exe -fSL --retry 3 -o $vscodeDlZip $vscodeDlUrl
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $vscodeDlZip)) {
+            Write-Host "[ERROR] Failed to download VSCode 1.126.0 archive from $vscodeDlUrl!" -ForegroundColor Red
+            Exit 1
+        }
+    }
     $restoreScript = Join-Path $PSScriptRoot "restore_microsoft_signatures.py"
     if (Test-Path $restoreScript) {
         python $restoreScript
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[ERROR] restore_microsoft_signatures.py failed!" -ForegroundColor Red
+            Exit 1
+        }
     }
     Write-Host "[OK] Extracted versioned runtime and restored HugOS.exe via restore_microsoft_signatures.py" -ForegroundColor Green
     $versionedDirs = @(Get-ChildItem $vsCodePackDir -Directory | Where-Object { $_.Name -match '^[0-9a-f]{7,40}$' })
@@ -657,7 +670,8 @@ if (Test-Path $patchProductJsonScript) {
 
 $verifyProductJsonScript = Join-Path $PSScriptRoot "verify_product_json.ps1"
 if (Test-Path $verifyProductJsonScript) {
-    & powershell -ExecutionPolicy Bypass -File $verifyProductJsonScript -PackDir $vsCodePackDir -CheckInstalled $false
+    $hasVerDir = @(Get-ChildItem $vsCodePackDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9a-f]{7,40}$' }).Count -gt 0
+    & powershell -ExecutionPolicy Bypass -File $verifyProductJsonScript -PackDir $vsCodePackDir -CheckInstalled $false -RequireVersionedDir $hasVerDir
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[ERROR] product.json verification failed! Aborting MSI build." -ForegroundColor Red
         Exit 1
@@ -769,6 +783,18 @@ if (Test-Path $patchErrShieldScript) {
     Write-Host "[OK] Applied Error Shielding across extension bundles" -ForegroundColor Green
 }
 
+# 4.983 Apply RFCHunt MCP & HackerOne Interactive Computer Use IDE migration patches
+Write-Host "[INFO] Applying RFCHunt MCP & HackerOne Interactive Computer Use IDE patches..." -ForegroundColor Yellow
+$patchRfcHuntIdeScript = Join-Path $PSScriptRoot "patch_rfchunt_ide.py"
+if (Test-Path $patchRfcHuntIdeScript) {
+    python $patchRfcHuntIdeScript "$vsCodePackDir" --skip-installed
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] patch_rfchunt_ide script failed! Aborting MSI build." -ForegroundColor Red
+        Exit 1
+    }
+    Write-Host "[OK] Applied RFCHunt MCP & HackerOne Interactive IDE patches" -ForegroundColor Green
+}
+
 # 4.98 Ensure 100% parity and presence across all versioned runtime directories
 Write-Host "[INFO] Synchronizing all configuration, settings, extensions, and ReST-RL to versioned runtime directories..." -ForegroundColor Yellow
 $versionedDirs = @(Get-ChildItem $vsCodePackDir -Directory | Where-Object { $_.Name -match '^[0-9a-f]{7,40}$' })
@@ -807,8 +833,8 @@ foreach ($vDir in $versionedDirs) {
         Copy-Item -Path $srcPkg -Destination (Join-Path $vCopilotDir "package.json") -Force
     }
     
-    # 4. Copilot dist/{extension.js,test-extension.js,sanity-test-extension.js}
-    foreach ($bundleName in @('extension.js', 'test-extension.js', 'sanity-test-extension.js')) {
+    # 4. Copilot dist/{extension.js,test-extension.js,sanity-test-extension.js,rfchunt_ide_bridge.js,director_orchestrator.js,director_log_router.js}
+    foreach ($bundleName in @('extension.js', 'test-extension.js', 'sanity-test-extension.js', 'rfchunt_ide_bridge.js', 'director_orchestrator.js', 'director_log_router.js')) {
         $srcExt = Join-Path $vsCodePackDir "resources\app\extensions\copilot\dist\$bundleName"
         if (Test-Path $srcExt) {
             $dstExt = Join-Path $vCopilotDistDir $bundleName

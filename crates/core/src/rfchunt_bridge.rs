@@ -9,7 +9,11 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
 
 /// Allowlisted RFCHunt CLI subcommands that ModelFusion can orchestrate safely.
 pub const ALLOWED_RFCHUNT_SUBCOMMANDS: &[&str] = &[
@@ -84,22 +88,9 @@ pub fn resolve_rfchunt_python(root: &Path) -> String {
     "python".to_string()
 }
 
-/// Validates that an endpoint URL uses `http://` or `https://` and targets a loopback host only.
-/// Fails closed on IMDS (`169.254.169.254`), external hosts, `file://`, `javascript:`, or userinfo.
-pub fn is_loopback_endpoint(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else {
-        return false;
-    };
-
+/// Validates that the authority (host[:port]) portion of a URL targets loopback only
+/// (`127.0.0.1`, `localhost`, `[::1]`) with no userinfo (`@`).
+fn is_loopback_authority(rest: &str) -> bool {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return false;
@@ -122,6 +113,698 @@ pub fn is_loopback_endpoint(url: &str) -> bool {
     };
 
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Validates that an endpoint URL uses `http://` or `https://` and targets a loopback host only.
+/// Fails closed on IMDS (`169.254.169.254`), external hosts, `file://`, `javascript:`, or userinfo.
+pub fn is_loopback_endpoint(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+
+    is_loopback_authority(rest)
+}
+
+/// Validates an RFCHunt proxy setting, rejecting non-loopback proxies to prevent SSRF/exfiltration.
+/// Permits ONLY `"auto"`, `"none"`, or `http://` / `https://` / `socks5://` targeting loopback hosts
+/// (`127.0.0.1`, `localhost`, `[::1]`).
+pub fn validate_rfchunt_proxy(proxy: &str) -> Result<String> {
+    let p = proxy.trim();
+    if p.is_empty() {
+        return Ok("auto".to_string());
+    }
+    if p.len() > 512 || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!(
+            "Invalid proxy '{}': must not contain whitespace or control characters",
+            p
+        );
+    }
+    let lower = p.to_ascii_lowercase();
+    if lower == "auto" {
+        return Ok("auto".to_string());
+    }
+    if lower == "none" {
+        return Ok("none".to_string());
+    }
+
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("socks5://") {
+        r
+    } else {
+        bail!(
+            "Invalid proxy '{}': expected 'auto', 'none', or loopback http:// / https:// / socks5:// URL",
+            p
+        );
+    };
+
+    if !is_loopback_authority(rest) {
+        bail!(
+            "Refusing non-loopback proxy '{}': only 127.0.0.1, localhost, or [::1] allowed",
+            p
+        );
+    }
+
+    Ok(p.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Process Liveness & Windows Job Object Tree Termination
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win_job_ffi {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const PROCESS_SET_QUOTA: u32 = 0x0100;
+    pub const PROCESS_TERMINATE: u32 = 0x0001;
+    pub const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    pub struct JobObjectBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    pub struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    pub struct JobObjectExtendedLimitInformation {
+        pub basic_limit_information: JobObjectBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> Handle;
+        pub fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: i32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        pub fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        pub fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> Handle;
+        pub fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
+        pub fn CloseHandle(h_object: Handle) -> i32;
+    }
+}
+
+/// RAII wrapper around a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// When dropped (including on parent exit or panic), Windows immediately terminates all assigned
+/// child process trees. On non-Windows platforms this is a lightweight no-op stub.
+pub struct WindowsJobObject {
+    #[cfg(windows)]
+    handle: win_job_ffi::Handle,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WindowsJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsJobObject {}
+
+impl WindowsJobObject {
+    /// Creates a new Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    pub fn new_kill_on_close() -> Result<Self> {
+        #[cfg(windows)]
+        {
+            use win_job_ffi::*;
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                bail!(
+                    "CreateJobObjectW failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                }
+                bail!("SetInformationJobObject failed: {}", err);
+            }
+            Ok(Self { handle })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    /// Assigns a `tokio::process::Child` process to this Job Object.
+    pub fn assign_child(&self, child: &tokio::process::Child) -> Result<()> {
+        #[cfg(windows)]
+        {
+            if let Some(raw) = child.raw_handle() {
+                let ok = unsafe {
+                    win_job_ffi::AssignProcessToJobObject(
+                        self.handle,
+                        raw as win_job_ffi::Handle,
+                    )
+                };
+                if ok == 0 {
+                    bail!(
+                        "AssignProcessToJobObject failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Ok(())
+        }
+    }
+
+    /// Assigns an arbitrary OS PID to this Job Object.
+    pub fn assign_pid(&self, pid: u32) -> Result<()> {
+        #[cfg(windows)]
+        {
+            use win_job_ffi::*;
+            let proc_handle = unsafe {
+                OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid)
+            };
+            if proc_handle.is_null() {
+                bail!(
+                    "OpenProcess({}) failed: {}",
+                    pid,
+                    std::io::Error::last_os_error()
+                );
+            }
+            let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(proc_handle);
+            }
+            if ok == 0 {
+                bail!("AssignProcessToJobObject({}) failed: {}", pid, err);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            Ok(())
+        }
+    }
+}
+
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if !self.handle.is_null() {
+                unsafe {
+                    win_job_ffi::CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+static PARENT_LIFETIME_JOB: OnceLock<Option<WindowsJobObject>> = OnceLock::new();
+
+/// Assigns a long-lived child daemon (such as `DirectorDaemon`) to a process-lifetime Job Object
+/// so it remains alive across individual HTTP requests while still terminating immediately if the
+/// parent ModelFusion process crashes or exits.
+pub fn assign_to_parent_lifetime_job(child: &tokio::process::Child) -> Result<()> {
+    let job_opt = PARENT_LIFETIME_JOB.get_or_init(|| WindowsJobObject::new_kill_on_close().ok());
+    if let Some(job) = job_opt {
+        job.assign_child(child)?;
+    }
+    Ok(())
+}
+
+/// Checks whether an OS process ID is currently alive.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use win_job_ffi::*;
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(h, &mut exit_code) };
+        unsafe {
+            CloseHandle(h);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(&format!("/proc/{}", pid)).exists()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atomic tools/.autoprovision.lock Protocol (45s Stale Recovery)
+// ---------------------------------------------------------------------------
+
+pub const AUTOPROVISION_LOCK_STALE_SECS: i64 = 45;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoprovisionLockInfo {
+    pub pid: u32,
+    pub started_at: String,
+    pub heartbeat_at: String,
+    pub owner: String,
+}
+
+/// RAII guard for `tools/.autoprovision.lock`. Unlinks the lockfile on drop if owned by this PID.
+pub struct AutoprovisionLockGuard {
+    pub path: PathBuf,
+    pub pid: u32,
+    pub owner: String,
+    pub started_at: String,
+}
+
+impl AutoprovisionLockGuard {
+    /// Refreshes `heartbeat_at` atomically in `tools/.autoprovision.lock`.
+    pub fn refresh_heartbeat(&self) -> Result<()> {
+        let info = AutoprovisionLockInfo {
+            pid: self.pid,
+            started_at: self.started_at.clone(),
+            heartbeat_at: chrono::Utc::now().to_rfc3339(),
+            owner: self.owner.clone(),
+        };
+        let payload = serde_json::to_string_pretty(&info)?;
+        let tmp = self.path.with_extension("lock.tmp");
+        std::fs::write(&tmp, payload.as_bytes())?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+impl Drop for AutoprovisionLockGuard {
+    fn drop(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.path) {
+            if let Ok(info) = serde_json::from_str::<AutoprovisionLockInfo>(&raw) {
+                if info.pid == self.pid {
+                    let _ = std::fs::remove_file(&self.path);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn is_autoprovision_lock_live(lock_path: &Path) -> bool {
+    let raw = match std::fs::read_to_string(lock_path) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let info: AutoprovisionLockInfo = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !is_pid_alive(info.pid) {
+        return false;
+    }
+    match chrono::DateTime::parse_from_rfc3339(&info.heartbeat_at) {
+        Ok(hb) => {
+            let age = chrono::Utc::now()
+                .signed_duration_since(hb.with_timezone(&chrono::Utc))
+                .num_seconds();
+            age <= AUTOPROVISION_LOCK_STALE_SECS
+        }
+        Err(_) => false,
+    }
+}
+
+/// Atomically acquires `<rfchunt_root>/tools/.autoprovision.lock` via `O_CREAT | O_EXCL` (`create_new(true)`).
+/// Returns `Ok(Some(guard))` when acquired, or `Ok(None)` when another live provisioner holds a fresh lock.
+/// Stale locks (`!is_pid_alive || heartbeat_age > 45s`) are unlinked and re-acquired atomically.
+pub fn acquire_autoprovision_lock(
+    rfchunt_root: &Path,
+    owner: &str,
+) -> Result<Option<AutoprovisionLockGuard>> {
+    let tools_dir = rfchunt_root.join("tools");
+    std::fs::create_dir_all(&tools_dir)?;
+    let lock_path = tools_dir.join(".autoprovision.lock");
+    let pid = std::process::id();
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for _attempt in 0..3 {
+        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut f) => {
+                let info = AutoprovisionLockInfo {
+                    pid,
+                    started_at: now.clone(),
+                    heartbeat_at: now.clone(),
+                    owner: owner.to_string(),
+                };
+                let json = serde_json::to_string_pretty(&info)?;
+                f.write_all(json.as_bytes())?;
+                f.sync_all()?;
+                return Ok(Some(AutoprovisionLockGuard {
+                    path: lock_path,
+                    pid,
+                    owner: owner.to_string(),
+                    started_at: now,
+                }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_autoprovision_lock_live(&lock_path) {
+                    return Ok(None);
+                }
+                // Stale lock: remove and retry atomic creation
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    if is_autoprovision_lock_live(&lock_path) {
+        Ok(None)
+    } else {
+        bail!("Failed to acquire atomic autoprovision lock at {}", lock_path.display())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Consolidated Tokio Subprocess Builders (shell=false, CREATE_NO_WINDOW, Stdio::null)
+// ---------------------------------------------------------------------------
+
+/// Builds validated argv for `rfc_hunt_swarm.py --all --ensemble` (`--proxy <proxy>` or
+/// `--no-auto-proxy` when `proxy == "none"`, always including `--json`).
+pub fn build_rfchunt_swarm_argv(
+    script_path: &Path,
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<&[String]>,
+) -> Result<(Vec<String>, String, String)> {
+    let target_clean = target.trim();
+    if target_clean.is_empty()
+        || target_clean.starts_with('-')
+        || target_clean.chars().any(|c| c.is_control())
+    {
+        bail!(
+            "Invalid target: must be non-empty, must not start with '-', and must not contain control characters"
+        );
+    }
+
+    let proxy_clean = validate_rfchunt_proxy(proxy.unwrap_or("auto"))?;
+
+    let mut argv = vec![
+        script_path.to_string_lossy().into_owned(),
+        "--all".to_string(),
+        "--ensemble".to_string(),
+    ];
+    if proxy_clean == "none" {
+        argv.push("--no-auto-proxy".to_string());
+    } else {
+        argv.push("--proxy".to_string());
+        argv.push(proxy_clean.clone());
+    }
+    argv.push(target_clean.to_string());
+
+    if let Some(prog) = program.map(str::trim).filter(|s| !s.is_empty()) {
+        if prog.len() > 64 || !prog.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            bail!(
+                "Invalid program '{}': only ASCII alphanumeric, '_' and '-' allowed",
+                prog
+            );
+        }
+        argv.push("--program".to_string());
+        argv.push(prog.to_string());
+    }
+
+    if let Some(od) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        if od.starts_with('-') || od.chars().any(|c| c.is_control()) {
+            bail!(
+                "Invalid output_dir '{}': must not start with '-' or contain control chars",
+                od
+            );
+        }
+        argv.push("--output-dir".to_string());
+        argv.push(od.to_string());
+    }
+
+    if dry_run {
+        argv.push("--dry-run".to_string());
+    }
+    if embedded {
+        argv.push("--embedded".to_string());
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        if m.starts_with('-') || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!(
+                "Invalid model '{}': must not start with '-' or contain whitespace/control chars",
+                m
+            );
+        }
+        argv.push("--model".to_string());
+        argv.push(m.to_string());
+    }
+    if no_llm {
+        argv.push("--no-llm".to_string());
+    }
+    if stride {
+        argv.push("--stride".to_string());
+    }
+    if let Some(q) = quorum {
+        if q == 0 || q > 16 {
+            bail!("Invalid quorum '{}': must be between 1 and 16", q);
+        }
+        argv.push("--quorum".to_string());
+        argv.push(q.to_string());
+    }
+
+    if let Some(flags) = extra_flags {
+        const ALLOWED_EXTRA_FLAGS: &[&str] = &[
+            "--plain",
+            "--json",
+            "--poc",
+            "--deep-audit",
+            "--no-external-scanners",
+            "--no-pe-audit",
+            "--no-preflight",
+            "--no-stride",
+            "--no-har-hunt",
+            "--embedded-proxy",
+            "--gha-only",
+            "--trust-boundary-review",
+            "--coverage-fuzz",
+            "--authorized",
+            "--force-ollama",
+            "--no-fusion",
+        ];
+        for raw_flag in flags {
+            let f = raw_flag.trim();
+            if f.is_empty() {
+                continue;
+            }
+            if f.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, ';' | '&' | '|' | '`' | '$' | '<' | '>' | '(' | ')')
+            }) || !ALLOWED_EXTRA_FLAGS.contains(&f)
+            {
+                bail!("Unsupported or unsafe extra flag '{}'", f);
+            }
+            if !argv.iter().any(|existing| existing == f) {
+                argv.push(f.to_string());
+            }
+        }
+    }
+
+    if !argv.iter().any(|a| a == "--json") {
+        argv.push("--json".to_string());
+    }
+
+    Ok((argv, target_clean.to_string(), proxy_clean))
+}
+
+/// Builds a `tokio::process::Command` for `rfc_hunt_swarm.py` with `Stdio::null()` stdin,
+/// `CREATE_NO_WINDOW`, `kill_on_drop(true)`, and process-scoped UTF-8 Python env.
+pub fn build_rfchunt_swarm_command(
+    rfchunt_root: &Path,
+    python_exe: &str,
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<&[String]>,
+) -> Result<(tokio::process::Command, Vec<String>, String, String)> {
+    let script = rfchunt_root.join("rfc_hunt_swarm.py");
+    let (argv, target_clean, proxy_clean) = build_rfchunt_swarm_argv(
+        &script,
+        target,
+        proxy,
+        program,
+        output_dir,
+        dry_run,
+        embedded,
+        model,
+        no_llm,
+        stride,
+        quorum,
+        extra_flags,
+    )?;
+
+    let mut cmd = tokio::process::Command::new(python_exe);
+    cmd.args(&argv)
+        .current_dir(rfchunt_root)
+        .env("PYTHONPATH", rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    Ok((cmd, argv, target_clean, proxy_clean))
+}
+
+/// Builds a `tokio::process::Command` for `autoprovision.py` with `--no-models`, `--json-stream`,
+/// `--parent-pid <pid>`, `Stdio::null()` stdin, `CREATE_NO_WINDOW`, and `kill_on_drop(true)`.
+pub fn build_autoprovision_command(
+    rfchunt_root: &Path,
+    python_exe: &str,
+    force: bool,
+    no_models: bool,
+    no_docker: bool,
+    json_stream: bool,
+    parent_pid: u32,
+) -> Result<tokio::process::Command> {
+    let script = rfchunt_root.join("autoprovision.py");
+    let mut cmd = tokio::process::Command::new(python_exe);
+    cmd.arg(&script)
+        .current_dir(rfchunt_root)
+        .env("PYTHONPATH", rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    if force {
+        cmd.arg("--force");
+    }
+    if no_models {
+        cmd.arg("--no-models");
+    }
+    if no_docker {
+        cmd.arg("--no-docker");
+    }
+    if json_stream {
+        cmd.arg("--json-stream");
+    }
+    if parent_pid > 0 {
+        cmd.arg("--parent-pid");
+        cmd.arg(parent_pid.to_string());
+    }
+    Ok(cmd)
+}
+
+/// Builds a `tokio::process::Command` for `node.exe director_orchestrator.js --daemon --parent-pid <pid>`
+/// with `Stdio::null()` stdin/stdout/stderr, `CREATE_NO_WINDOW`, and `kill_on_drop(false)` when detached
+/// (managed by parent-lifetime Job Object and `director.lock` + `--parent-pid`).
+pub fn build_director_daemon_command(
+    node_exe: &str,
+    orchestrator_script: &Path,
+    parent_pid: u32,
+    extra_args: &[String],
+    detached: bool,
+) -> Result<tokio::process::Command> {
+    for arg in extra_args {
+        if arg.chars().any(|c| c.is_control()) {
+            bail!("Refusing control character in director daemon argument");
+        }
+    }
+    let mut cmd = tokio::process::Command::new(node_exe);
+    cmd.arg(orchestrator_script)
+        .arg("--daemon")
+        .arg("--parent-pid")
+        .arg(parent_pid.to_string())
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .kill_on_drop(!detached);
+    if detached {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    Ok(cmd)
 }
 
 /// Dynamic hardware-budget tier for ROGUE-AI evaluation and live simulation.
@@ -394,10 +1077,19 @@ pub async fn execute_rfchunt_command(
     cmd.args(&spec.args)
         .current_dir(&spec.working_dir)
         .envs(&spec.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    let job = WindowsJobObject::new_kill_on_close().ok();
+    let child = cmd.spawn()?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+
     let timeout_dur = std::time::Duration::from_secs(cfg.timeout_secs.max(10));
-    let out = tokio::time::timeout(timeout_dur, cmd.output())
+    let out = tokio::time::timeout(timeout_dur, child.wait_with_output())
         .await
         .map_err(|_| anyhow::anyhow!("RFCHunt '{}' timed out after {}s", subcommand, timeout_dur.as_secs()))??;
 
@@ -596,5 +1288,137 @@ mod tests {
         assert_eq!(high_budget.tier, "full_weight");
         assert!(high_budget.use_docker);
         assert!(!high_budget.offline_fallback);
+    }
+
+    #[test]
+    fn test_validate_rfchunt_proxy_and_swarm_argv() {
+        assert_eq!(validate_rfchunt_proxy("auto").unwrap(), "auto");
+        assert_eq!(validate_rfchunt_proxy("NONE").unwrap(), "none");
+        assert_eq!(
+            validate_rfchunt_proxy("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_rfchunt_proxy("socks5://localhost:1080").unwrap(),
+            "socks5://localhost:1080"
+        );
+        assert_eq!(
+            validate_rfchunt_proxy("https://[::1]:8443").unwrap(),
+            "https://[::1]:8443"
+        );
+
+        // Non-loopback proxies MUST fail closed
+        assert!(validate_rfchunt_proxy("http://evil.example:8080").is_err());
+        assert!(validate_rfchunt_proxy("https://169.254.169.254:80").is_err());
+        assert!(validate_rfchunt_proxy("socks5://10.0.0.5:1080").is_err());
+        assert!(validate_rfchunt_proxy("http://user@127.0.0.1:8080").is_err());
+        assert!(validate_rfchunt_proxy("http://127.0.0.1:8080; whoami").is_err());
+
+        let script = Path::new("rfc_hunt_swarm.py");
+        let (argv_none, _, prx_none) = build_rfchunt_swarm_argv(
+            script,
+            "c:\\harfile\\ModelFusion",
+            Some("none"),
+            Some("github"),
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("proxy == none must succeed");
+        assert_eq!(prx_none, "none");
+        assert!(argv_none.contains(&"--no-auto-proxy".to_string()));
+        assert!(!argv_none.contains(&"--proxy".to_string()));
+        assert!(argv_none.contains(&"--json".to_string()));
+
+        // Leading '-' target rejected
+        assert!(build_rfchunt_swarm_argv(
+            script,
+            "-evil",
+            Some("auto"),
+            None,
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            None,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_autoprovision_lock_and_stale_recovery() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mf_autoprov_lock_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("tools")).unwrap();
+
+        // Acquire first lock
+        let guard = acquire_autoprovision_lock(&tmp, "server")
+            .expect("first acquire should succeed")
+            .expect("lock guard should be Some");
+        // Second caller while live must get Ok(None)
+        let second = acquire_autoprovision_lock(&tmp, "ide")
+            .expect("second acquire should not error");
+        assert!(second.is_none(), "live lock must block duplicate acquisition");
+        drop(guard);
+
+        // Write a stale lock (dead PID + old timestamp)
+        let lock_path = tmp.join("tools").join(".autoprovision.lock");
+        let stale = AutoprovisionLockInfo {
+            pid: 999_999_991,
+            started_at: "2020-01-01T00:00:00Z".to_string(),
+            heartbeat_at: "2020-01-01T00:00:00Z".to_string(),
+            owner: "crashed".to_string(),
+        };
+        std::fs::write(&lock_path, serde_json::to_string(&stale).unwrap()).unwrap();
+
+        let recovered = acquire_autoprovision_lock(&tmp, "server")
+            .expect("stale lock recovery should succeed")
+            .expect("recovered lock guard should be Some");
+        assert_eq!(recovered.pid, std::process::id());
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_windows_job_object_and_builders() {
+        #[cfg(windows)]
+        assert_eq!(
+            std::mem::size_of::<win_job_ffi::JobObjectExtendedLimitInformation>(),
+            144
+        );
+        let job = WindowsJobObject::new_kill_on_close().expect("Job Object creation must succeed");
+        drop(job);
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+
+        let _cmd_ap = build_autoprovision_command(
+            Path::new("."),
+            "python",
+            false,
+            true,
+            false,
+            true,
+            std::process::id(),
+        )
+        .expect("autoprovision command builder must succeed");
+
+        let _cmd_dir = build_director_daemon_command(
+            "node",
+            Path::new("IDE/director_orchestrator.js"),
+            std::process::id(),
+            &[],
+            true,
+        )
+        .expect("director daemon command builder must succeed");
     }
 }

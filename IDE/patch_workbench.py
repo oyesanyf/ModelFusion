@@ -363,6 +363,25 @@ def patch_workbench_content(content):
         content = content.replace(t12_u_orig, t12_u_repl, 1)
         changed = True
 
+    # 13. Allow rfchunt & rfchunt-bugbounty MCP servers alongside modelfusion in mcpRegistry
+    if ".rfchunt" not in content or "rfchunt-bugbounty" not in content:
+        mcp_pat = re.compile(
+            r"(?P<var>[A-Za-z_$][\w$]*)\.id\.endsWith\((?P<q>['\"])\.modelfusion(?P=q)\)\s*\|\|\s*(?P=var)\.label\s*===\s*(?P<q2>['\"])modelfusion(?P=q2)"
+        )
+        def _mcp_repl(m):
+            v = m.group("var")
+            q = m.group("q")
+            return (
+                f"{v}.id.endsWith({q}.modelfusion{q})||{v}.label==={q}modelfusion{q}"
+                f"||{v}.id.includes({q}.modelfusion{q})"
+                f"||{v}.id.endsWith({q}.rfchunt{q})||{v}.id.includes({q}.rfchunt{q})||{v}.label==={q}rfchunt{q}"
+                f"||{v}.id.endsWith({q}.rfchunt-bugbounty{q})||{v}.id.includes({q}.rfchunt-bugbounty{q})||{v}.label==={q}rfchunt-bugbounty{q}"
+            )
+        new_content, mcp_count = mcp_pat.subn(_mcp_repl, content)
+        if mcp_count > 0:
+            content = new_content
+            changed = True
+
     return content, changed
 
 def patch_workbench_file(file_path, node_path):

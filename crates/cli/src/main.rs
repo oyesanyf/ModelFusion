@@ -25,6 +25,7 @@ pub use decision_engine::{
 };
 pub mod tool_help;
 pub use tool_help::{format_tool_help_card, is_help_token, is_known_tool_or_model, is_conversational_prompt};
+pub mod gmail_sync;
 
 use anyhow::Result;
 use clap::Parser;
@@ -118,6 +119,133 @@ pub fn get_browser_event_channel() -> &'static tokio::sync::broadcast::Sender<St
         let (tx, _rx) = tokio::sync::broadcast::channel(100);
         tx
     })
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Channel Threat Hunt Director Log Broadcaster (director / rfchunt / provision)
+// ---------------------------------------------------------------------------
+
+pub const RFCHUNT_LOG_RING_CAPACITY: usize = 200;
+
+struct LogChannelState {
+    ring: std::collections::VecDeque<String>,
+    tx: tokio::sync::broadcast::Sender<String>,
+}
+
+impl LogChannelState {
+    fn new() -> Self {
+        let (tx, _rx) = tokio::sync::broadcast::channel(512);
+        Self {
+            ring: std::collections::VecDeque::with_capacity(RFCHUNT_LOG_RING_CAPACITY),
+            tx,
+        }
+    }
+}
+
+pub struct DirectorLogBroadcaster {
+    director: std::sync::Mutex<LogChannelState>,
+    rfchunt: std::sync::Mutex<LogChannelState>,
+    provision: std::sync::Mutex<LogChannelState>,
+}
+
+impl DirectorLogBroadcaster {
+    fn new() -> Self {
+        Self {
+            director: std::sync::Mutex::new(LogChannelState::new()),
+            rfchunt: std::sync::Mutex::new(LogChannelState::new()),
+            provision: std::sync::Mutex::new(LogChannelState::new()),
+        }
+    }
+
+    fn channel_mutex(&self, channel: &str) -> Option<&std::sync::Mutex<LogChannelState>> {
+        match channel.trim().to_ascii_lowercase().as_str() {
+            "director" => Some(&self.director),
+            "rfchunt" => Some(&self.rfchunt),
+            "provision" => Some(&self.provision),
+            _ => None,
+        }
+    }
+
+    pub fn publish(&self, channel: &str, level: &str, stage: &str, raw_line: &str) {
+        let Some(mtx) = self.channel_mutex(channel) else {
+            return;
+        };
+        let stripped = strip_ansi_escapes(raw_line);
+        let scrubbed = gmail_sync::scrub_secrets_and_pii(stripped.trim_end_matches(['\r', '\n']));
+        if scrubbed.trim().is_empty() {
+            return;
+        }
+        let json_line = serde_json::json!({
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "channel": channel.trim().to_ascii_lowercase(),
+            "level": level,
+            "stage": stage,
+            "message": scrubbed,
+        })
+        .to_string();
+
+        if let Ok(mut guard) = mtx.lock() {
+            if guard.ring.len() >= RFCHUNT_LOG_RING_CAPACITY {
+                guard.ring.pop_front();
+            }
+            guard.ring.push_back(json_line.clone());
+            let _ = guard.tx.send(json_line);
+        }
+    }
+
+    pub fn subscribe(
+        &self,
+        channel: &str,
+    ) -> Option<(Vec<String>, tokio::sync::broadcast::Receiver<String>)> {
+        let mtx = self.channel_mutex(channel)?;
+        let guard = mtx.lock().ok()?;
+        let snapshot: Vec<String> = guard.ring.iter().cloned().collect();
+        let rx = guard.tx.subscribe();
+        Some((snapshot, rx))
+    }
+}
+
+static RFCHUNT_LOG_BROADCASTER: OnceLock<DirectorLogBroadcaster> = OnceLock::new();
+
+pub fn get_rfchunt_log_broadcaster() -> &'static DirectorLogBroadcaster {
+    RFCHUNT_LOG_BROADCASTER.get_or_init(DirectorLogBroadcaster::new)
+}
+
+/// Preserves explicit `fusion=false` or `fusion_models=1` without auto-scaling, and caps
+/// CPU-only auto-panels (`free_vram <= 0.0`) using `SystemMemory::derive_fusion_model_count()`.
+pub fn resolve_effective_fusion_models(
+    fusion_enabled: bool,
+    raw_fusion_models: usize,
+    rl_panel_size: usize,
+    sys_mem: &model_selection::memory::SystemMemory,
+) -> usize {
+    if !fusion_enabled || raw_fusion_models == 1 {
+        return 1;
+    }
+    if raw_fusion_models == 0 {
+        let derived = sys_mem.derive_fusion_model_count();
+        if sys_mem.gpu_vram_free_gb <= 0.0 {
+            derived
+        } else {
+            derived.max(rl_panel_size)
+        }
+    } else {
+        raw_fusion_models
+    }
+}
+
+/// CLI wrapper preserving explicit `--fusion-models 1` while auto-scaling only when `0`.
+pub fn resolve_cli_effective_fusion_models(
+    args_fusion_models: usize,
+    sys_mem: &model_selection::memory::SystemMemory,
+) -> usize {
+    if args_fusion_models == 1 {
+        1
+    } else if args_fusion_models == 0 {
+        sys_mem.derive_fusion_model_count()
+    } else {
+        args_fusion_models
+    }
 }
 
 pub fn is_browser_agent_directive(text: &str) -> bool {
@@ -4721,6 +4849,70 @@ struct Args {
     #[arg(long, help = "Run ROGUE-AI workflows in deterministic offline mode")]
     rogue_ai_offline: bool,
 
+    /// Run RFCHunt `--all --ensemble --proxy` multi-engine security audit
+    #[arg(long, help = "Run RFCHunt --all --ensemble --proxy multi-engine security audit")]
+    rfchunt_ensemble: bool,
+
+    /// Target repository path or authorized scope for --rfchunt-ensemble
+    #[arg(long, help = "Target repository path or authorized scope for --rfchunt-ensemble")]
+    rfchunt_target: Option<String>,
+
+    /// Proxy mode or URL for --rfchunt-ensemble (auto, none, or http/https/socks5 URL)
+    #[arg(long, default_value = "auto", help = "Proxy mode or URL for --rfchunt-ensemble (auto, none, or http/https/socks5 URL)")]
+    rfchunt_proxy: String,
+
+    /// Optional program/vendor profile for --rfchunt-ensemble
+    #[arg(long, help = "Optional program/vendor profile for --rfchunt-ensemble")]
+    rfchunt_program: Option<String>,
+
+    /// Optional output directory for --rfchunt-ensemble reports
+    #[arg(long, help = "Optional output directory for --rfchunt-ensemble reports")]
+    rfchunt_output_dir: Option<String>,
+
+    /// Validate and stage --rfchunt-ensemble without executing live probes
+    #[arg(long, help = "Validate and stage --rfchunt-ensemble without executing live probes")]
+    rfchunt_dry_run: bool,
+
+    /// Run --rfchunt-ensemble in offline/embedded mode
+    #[arg(long, help = "Run --rfchunt-ensemble in offline/embedded mode")]
+    rfchunt_embedded: bool,
+
+    /// Disable LLM semantic verification in --rfchunt-ensemble
+    #[arg(long, help = "Disable LLM semantic verification in --rfchunt-ensemble")]
+    rfchunt_no_llm: bool,
+
+    /// Include STRIDE threat model synthesis in --rfchunt-ensemble
+    #[arg(long, help = "Include STRIDE threat model synthesis in --rfchunt-ensemble")]
+    rfchunt_stride: bool,
+
+    /// Minimum independent engine quorum for --rfchunt-ensemble
+    #[arg(long, help = "Minimum independent engine quorum for --rfchunt-ensemble")]
+    rfchunt_quorum: Option<u32>,
+
+    /// Run or control the HugOS Threat Hunt Director
+    #[arg(long, help = "Run or control the HugOS Threat Hunt Director")]
+    rfchunt_director: bool,
+
+    /// Action for --rfchunt-director (run_once, start_247, pause_247, resume_247, stop_247, status, plan)
+    #[arg(long, default_value = "run_once", help = "Action for --rfchunt-director (run_once, start_247, pause_247, resume_247, stop_247, status, plan)")]
+    rfchunt_director_action: String,
+
+    /// Cycle interval in minutes for 24/7 --rfchunt-director (min 5)
+    #[arg(long, help = "Cycle interval in minutes for 24/7 --rfchunt-director (min 5)")]
+    rfchunt_director_interval: Option<u64>,
+
+    /// Maximum cycles for 24/7 --rfchunt-director (0 = continuous)
+    #[arg(long, help = "Maximum cycles for 24/7 --rfchunt-director (0 = continuous)")]
+    rfchunt_director_max_cycles: Option<u64>,
+
+    /// Strict https://hackerone.com/... URL for --rfchunt-director
+    #[arg(long, help = "Strict https://hackerone.com/... URL for --rfchunt-director")]
+    rfchunt_director_hackerone_url: Option<String>,
+
+    /// Loopback CDP port for --rfchunt-director
+    #[arg(long, help = "Loopback CDP port for --rfchunt-director")]
+    rfchunt_director_cdp_port: Option<u16>,
+
     #[arg(long, default_value = "hybrid", help = "Decision model mode: hybrid, local, cloud, or fast")]
     decision_mode: String,
 
@@ -5509,6 +5701,1308 @@ async fn run_rfchunt_rogue_ai_action(
     }
 }
 
+/// Executes an interactive HackerOne Computer Use workflow grounded against RFCHunt's staged
+/// draft schema and HITL/CAPTCHA invariants. Fail-closed on invalid handles, actions, or URLs.
+pub async fn run_rfchunt_hackerone_interactive_action(
+    program_handle: Option<&str>,
+    action: Option<&str>,
+    staged_draft_path: Option<&str>,
+    existing_draft_url: Option<&str>,
+    goal_override: Option<&str>,
+    live_cdp: bool,
+    cdp_port: u16,
+    auto_launch_browser: bool,
+    fill_draft_fields: bool,
+    use_vision: bool,
+    vision_model: Option<&str>,
+    vision_target: Option<&str>,
+    execute_vision_click: bool,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let eff_action = action.unwrap_or("stage_draft").trim().to_ascii_lowercase();
+    if eff_action == "submit_approved_draft" {
+        return Err((403, "draft_only_hitl_enforced".to_string()));
+    }
+    let valid_actions = [
+        "inspect_scope",
+        "check_inbox",
+        "stage_draft",
+    ];
+    if !valid_actions.contains(&eff_action.as_str()) {
+        return Err((
+            400,
+            format!(
+                "Invalid HackerOne interactive action '{}'; must be one of {:?}",
+                eff_action, valid_actions
+            ),
+        ));
+    }
+
+    let handle_clean = program_handle.unwrap_or("").trim();
+    if !handle_clean.is_empty()
+        && (handle_clean.len() > 64
+            || !handle_clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    {
+        return Err((
+            400,
+            format!(
+                "Invalid HackerOne program_handle '{}': only ASCII alphanumeric, '_' and '-' allowed",
+                handle_clean
+            ),
+        ));
+    }
+
+    let url_clean = existing_draft_url.map(|u| u.trim()).filter(|u| !u.is_empty());
+    if let Some(u) = url_clean {
+        let lower = u.to_ascii_lowercase();
+        if u.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !(lower == "https://hackerone.com"
+                || lower == "https://www.hackerone.com"
+                || lower.starts_with("https://hackerone.com/")
+                || lower.starts_with("https://www.hackerone.com/"))
+        {
+            return Err((
+                400,
+                "Invalid existing_draft_url: must be an https://hackerone.com/... URL".to_string(),
+            ));
+        }
+    }
+
+    let target_url = if let Some(u) = url_clean {
+        u.to_string()
+    } else if eff_action == "check_inbox" {
+        "https://hackerone.com/bugs".to_string()
+    } else if !handle_clean.is_empty() {
+        if eff_action == "inspect_scope" {
+            format!("https://hackerone.com/{}", handle_clean)
+        } else {
+            format!(
+                "https://hackerone.com/{}/reports/new?type=team&report_type=vulnerability",
+                handle_clean
+            )
+        }
+    } else {
+        "https://hackerone.com/bugs".to_string()
+    };
+
+    let draft_path_clean = staged_draft_path.map(|p| p.trim()).filter(|p| !p.is_empty());
+    let mut staged_draft_summary = serde_json::json!(null);
+    let mut staged_draft_raw: Option<serde_json::Value> = None;
+
+    if let Some(dp) = draft_path_clean {
+        let p = std::path::Path::new(dp);
+        if p.is_file() {
+            match std::fs::read_to_string(p) {
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(v) => {
+                        staged_draft_raw = Some(v.clone());
+                        let poc_verified = v.get("poc_verified").and_then(|b| b.as_bool()).unwrap_or(false);
+                        let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("unknown");
+                        let issues = v.get("quality_gate_issues").cloned().unwrap_or_else(|| serde_json::json!([]));
+                        let draft_ready = st == "staged_ready" && poc_verified;
+                        staged_draft_summary = serde_json::json!({
+                            "loaded": true,
+                            "path": dp,
+                            "status": st,
+                            "program_handle": v.get("program_handle").and_then(|s| s.as_str()).unwrap_or(handle_clean),
+                            "title": v.get("title").and_then(|s| s.as_str()).unwrap_or(""),
+                            "asset": v.get("asset").and_then(|s| s.as_str()).unwrap_or(""),
+                            "weakness_cwe": v.get("weakness_cwe").and_then(|s| s.as_str()).unwrap_or(""),
+                            "severity_rating": v.get("severity_rating").and_then(|s| s.as_str()).unwrap_or(""),
+                            "poc_verified": poc_verified,
+                            "quality_gate_issues": issues,
+                            "draft_ready_for_hitl": draft_ready
+                        });
+                    }
+                    Err(e) => {
+                        return Err((400, format!("Failed to parse staged_draft_path JSON: {}", e)));
+                    }
+                },
+                Err(e) => {
+                    return Err((400, format!("Failed to read staged_draft_path '{}': {}", dp, e)));
+                }
+            }
+        } else {
+            staged_draft_summary = serde_json::json!({
+                "loaded": false,
+                "path": dp,
+                "note": "Staged draft file not found on disk yet; stage with rfchunt-bugbounty bb_stage_hackerone_draft first."
+            });
+        }
+    }
+
+    let submission_blocked_reason: Option<String> = None;
+
+    let effective_goal = if let Some(g) = goal_override.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if modelfusion_core::browser::computer_use::ComputerUseAgent::is_hackerone_goal(g) {
+            g.to_string()
+        } else {
+            format!("Process HackerOne interactive workflow: {}", g)
+        }
+    } else {
+        let mut parts = vec![
+            "Process HackerOne interactive workflow".to_string(),
+            format!("action={}", eff_action),
+        ];
+        if !handle_clean.is_empty() {
+            parts.push(format!("program={}", handle_clean));
+        }
+        parts.push(target_url.clone());
+        if let Some(dp) = draft_path_clean {
+            parts.push(format!("draft={}", dp));
+        }
+        parts.join(" ")
+    };
+
+    let endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT")
+        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    let agent = modelfusion_core::browser::computer_use::ComputerUseAgent::new(
+        endpoint,
+        "ui-tars",
+        10,
+        true,
+    );
+    let cu_res = agent
+        .run(&effective_goal)
+        .await
+        .map_err(|e| (500, format!("Computer Use execution error: {}", e)))?;
+
+    let mut browser_steps = vec![
+        format!("Open {} in the authenticated HugOS Browser / IDE session.", target_url),
+        "If Cloudflare Turnstile, CAPTCHA, 2FA, or login prompt appears, pause immediately and ask the user to complete it in the visible browser pane (never bypass).".to_string(),
+    ];
+    match eff_action.as_str() {
+        "inspect_scope" => browser_steps.push("Extract in-scope assets, max severities, Signal requirements, and out-of-scope rules.".to_string()),
+        "check_inbox" => browser_steps.push("Inspect report statuses (New/Triaged/Resolved/Duplicate/Informative) and confirm whether Submit is enabled.".to_string()),
+        "stage_draft" => {
+            browser_steps.push(format!("Populate Asset, Weakness (CWE), Severity, Title, Description, and Impact from staged RFCHunt draft ({}).", draft_path_clean.unwrap_or("workspace payload")));
+            browser_steps.push("Click `Create Draft` ONLY (never auto-submit; manual Submit Report in visible browser).".to_string());
+        }
+        _ => {}
+    }
+
+    let live_cdp_result = if live_cdp {
+        let eff_port = if cdp_port == 0 { 9222 } else { cdp_port };
+        match modelfusion_core::browser::hackerone_cdp::run_live_hackerone_cdp_workflow(
+            modelfusion_core::browser::hackerone_cdp::HackerOneCdpOptions {
+                target_url: target_url.clone(),
+                action: eff_action.clone(),
+                program_handle: handle_clean.to_string(),
+                cdp_port: eff_port,
+                auto_launch_browser,
+                fill_draft_fields,
+                staged_draft_json: staged_draft_raw.clone(),
+                screenshot_path: None,
+                use_vision,
+                vision_model: vision_model
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                vision_target: vision_target
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                execute_vision_click,
+            },
+        )
+        .await
+        {
+            Ok(rep) => Some(rep),
+            Err(err) => {
+                return Err((500, format!("Live CDP HackerOne workflow failed: {}", err)));
+            }
+        }
+    } else {
+        None
+    };
+
+    let cdp_hitl_paused = live_cdp_result.as_ref().map(|r| r.hitl_paused).unwrap_or(false);
+    let cdp_pause_reason = live_cdp_result
+        .as_ref()
+        .and_then(|r| r.pause_reason.clone());
+    let vision_analysis = live_cdp_result
+        .as_ref()
+        .and_then(|r| r.vision_analysis.clone());
+    let vision_click_executed = live_cdp_result
+        .as_ref()
+        .and_then(|r| r.vision_click_executed.clone());
+
+    let mut out = serde_json::json!({
+        "status": "ok",
+        "platform": "hackerone",
+        "program_handle": handle_clean,
+        "action": eff_action,
+        "target_url": target_url,
+        "staged_draft_path": draft_path_clean,
+        "staged_draft_summary": staged_draft_summary,
+        "submission_allowed": false,
+        "submission_blocked_reason": submission_blocked_reason,
+        "live_cdp_enabled": live_cdp,
+        "use_vision": use_vision,
+        "vision_analysis": vision_analysis,
+        "vision_click_executed": vision_click_executed,
+        "live_cdp_result": live_cdp_result,
+        "hitl_paused": cdp_hitl_paused,
+        "pause_reason": cdp_pause_reason,
+        "hitl_invariants": [
+            "Never bypass CAPTCHA/Turnstile, 2FA, or login gates.",
+            "Pace live submissions to 1-2 verified reports/day on new accounts.",
+            "Verify `poc_verified == true` before final submission.",
+            "Require explicit human confirmation before clicking Submit Report."
+        ],
+        "browser_steps": browser_steps,
+        "computer_use_result": cu_res
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if !cdp_hitl_paused {
+            obj.remove("pause_reason");
+        }
+    }
+    Ok(out)
+}
+
+/// Executes RFCHunt's `autoprovision.py` (`shell = false`, process-scoped environment only,
+/// atomic `tools/.autoprovision.lock`, Windows Job Object binding, and live `provision` SSE streaming).
+pub async fn run_rfchunt_autoprovision_action(
+    force: bool,
+    no_models: bool,
+    no_docker: bool,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    use tokio::io::AsyncBufReadExt;
+
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let script = rfchunt_root.join("autoprovision.py");
+    if !script.is_file() {
+        return Err((
+            404,
+            format!("RFCHunt autoprovision.py not found at {}", script.display()),
+        ));
+    }
+
+    let lock_guard = match modelfusion_core::rfchunt_bridge::acquire_autoprovision_lock(
+        &rfchunt_root,
+        "server",
+    ) {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            get_rfchunt_log_broadcaster().publish(
+                "provision",
+                "INFO",
+                "autoprovision",
+                "autoprovision.py already running under active tools/.autoprovision.lock — attaching to live stream",
+            );
+            return Ok(serde_json::json!({
+                "status": "already_running",
+                "ok": true,
+                "rfchunt_root": rfchunt_root.to_string_lossy(),
+                "script": script.to_string_lossy(),
+                "log_stream": "/api/rfchunt/logs/stream?channel=provision",
+                "note": "Another autoprovision.py process already holds tools/.autoprovision.lock"
+            }));
+        }
+        Err(e) => {
+            return Err((
+                500,
+                format!("Failed to acquire atomic tools/.autoprovision.lock: {}", e),
+            ));
+        }
+    };
+
+    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+        r"C:\Python314\python.exe".to_string()
+    } else {
+        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
+    };
+
+    let mut cmd = modelfusion_core::rfchunt_bridge::build_autoprovision_command(
+        &rfchunt_root,
+        &py,
+        force,
+        no_models,
+        no_docker,
+        true,
+        std::process::id(),
+    )
+    .map_err(|e| (500, format!("Failed to build autoprovision command: {}", e)))?;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    get_rfchunt_log_broadcaster().publish(
+        "provision",
+        "INFO",
+        "autoprovision",
+        &format!("Launching {} --no-models={} --json-stream", script.display(), no_models),
+    );
+
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (500, format!("Failed to launch autoprovision.py: {}", e)))?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut lines_buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let mut reader = tokio::io::BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                get_rfchunt_log_broadcaster().publish("provision", "INFO", "autoprovision", &line);
+                lines_buf.push(line);
+            }
+        }
+        lines_buf.join("\n")
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut lines_buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let mut reader = tokio::io::BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                get_rfchunt_log_broadcaster().publish("provision", "WARN", "autoprovision", &line);
+                lines_buf.push(line);
+            }
+        }
+        lines_buf.join("\n")
+    });
+
+    let mut hb_interval = tokio::time::interval(std::time::Duration::from_secs(10));
+    let status = loop {
+        tokio::select! {
+            res = child.wait() => {
+                break res.map_err(|e| (500, format!("autoprovision.py wait failed: {}", e)))?;
+            }
+            _ = hb_interval.tick() => {
+                let _ = lock_guard.refresh_heartbeat();
+            }
+        }
+    };
+    drop(lock_guard);
+    drop(job);
+
+    let stdout_str = stdout_task.await.unwrap_or_default();
+    let stderr_str = stderr_task.await.unwrap_or_default();
+
+    let report_path = rfchunt_root.join("tools").join("provision_report.json");
+    let report = std::fs::read_to_string(&report_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::json!(null));
+
+    let stdout_tail: String = stdout_str.chars().rev().take(2400).collect::<String>().chars().rev().collect();
+    let stderr_tail: String = stderr_str.chars().rev().take(1200).collect::<String>().chars().rev().collect();
+
+    Ok(serde_json::json!({
+        "status": if status.success() { "ok" } else { "error" },
+        "exit_code": status.code().unwrap_or(-1),
+        "rfchunt_root": rfchunt_root.to_string_lossy(),
+        "script": script.to_string_lossy(),
+        "report_path": report_path.to_string_lossy(),
+        "report": report,
+        "stdout_tail": stdout_tail,
+        "stderr_tail": stderr_tail
+    }))
+}
+
+pub fn validate_rfchunt_proxy(proxy: &str) -> std::result::Result<String, (u16, String)> {
+    modelfusion_core::rfchunt_bridge::validate_rfchunt_proxy(proxy)
+        .map_err(|e| (400, e.to_string()))
+}
+
+pub fn build_rfchunt_ensemble_argv(
+    script_path: &std::path::Path,
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<&[String]>,
+) -> std::result::Result<(Vec<String>, String, String), (u16, String)> {
+    modelfusion_core::rfchunt_bridge::build_rfchunt_swarm_argv(
+        script_path,
+        target,
+        proxy,
+        program,
+        output_dir,
+        dry_run,
+        embedded,
+        model,
+        no_llm,
+        stride,
+        quorum,
+        extra_flags,
+    )
+    .map_err(|e| (400, e.to_string()))
+}
+
+/// Executes RFCHunt's `rfc_hunt_swarm.py --all --ensemble --proxy <proxy> <target>`
+/// (`shell = false`, process-scoped environment only, strict argument-injection prevention,
+/// Windows Job Object binding, and live `rfchunt` log streaming).
+pub async fn run_rfchunt_ensemble_audit_action(
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<Vec<String>>,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    use tokio::io::AsyncBufReadExt;
+
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let script = rfchunt_root.join("rfc_hunt_swarm.py");
+    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+        r"C:\Python314\python.exe".to_string()
+    } else {
+        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
+    };
+
+    let (mut cmd, argv, target_clean, proxy_clean) =
+        modelfusion_core::rfchunt_bridge::build_rfchunt_swarm_command(
+            &rfchunt_root,
+            &py,
+            target,
+            proxy,
+            program,
+            output_dir,
+            dry_run,
+            embedded,
+            model,
+            no_llm,
+            stride,
+            quorum,
+            extra_flags.as_deref(),
+        )
+        .map_err(|e| (400, e.to_string()))?;
+
+    if !script.is_file() {
+        return Err((
+            404,
+            format!("RFCHunt rfc_hunt_swarm.py not found at {}", script.display()),
+        ));
+    }
+
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    get_rfchunt_log_broadcaster().publish(
+        "rfchunt",
+        "INFO",
+        "ensemble_audit",
+        &format!("Launching rfc_hunt_swarm.py --all --ensemble (proxy={}, target={})", proxy_clean, target_clean),
+    );
+
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (500, format!("Failed to launch rfc_hunt_swarm.py: {}", e)))?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut lines_buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let mut reader = tokio::io::BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                get_rfchunt_log_broadcaster().publish("rfchunt", "INFO", "ensemble_audit", &line);
+                lines_buf.push(line);
+            }
+        }
+        lines_buf.join("\n")
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut lines_buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let mut reader = tokio::io::BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                get_rfchunt_log_broadcaster().publish("rfchunt", "WARN", "ensemble_audit", &line);
+                lines_buf.push(line);
+            }
+        }
+        lines_buf.join("\n")
+    });
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| (500, format!("rfc_hunt_swarm.py wait failed: {}", e)))?;
+    drop(job);
+
+    let stdout_str = stdout_task.await.unwrap_or_default();
+    let stderr_str = stderr_task.await.unwrap_or_default();
+    let stdout_tail: String = stdout_str.chars().rev().take(3600).collect::<String>().chars().rev().collect();
+    let stderr_tail: String = stderr_str.chars().rev().take(1200).collect::<String>().chars().rev().collect();
+
+    Ok(serde_json::json!({
+        "status": if status.success() { "ok" } else { "error" },
+        "exit_code": status.code().unwrap_or(-1),
+        "rfchunt_root": rfchunt_root.to_string_lossy(),
+        "script": script.to_string_lossy(),
+        "argv": argv,
+        "target": target_clean,
+        "proxy": proxy_clean,
+        "program": program,
+        "output_dir": output_dir,
+        "dry_run": dry_run,
+        "stdout_tail": stdout_tail,
+        "stderr_tail": stderr_tail
+    }))
+}
+
+pub fn validate_hackerone_url(url: &str) -> std::result::Result<String, (u16, String)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err((
+            400,
+            "Invalid hackerone_url: must be non-empty and must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "https://hackerone.com"
+        || lower == "https://www.hackerone.com"
+        || lower.starts_with("https://hackerone.com/")
+        || lower.starts_with("https://www.hackerone.com/")
+    {
+        Ok(trimmed.to_string())
+    } else {
+        Err((
+            400,
+            format!(
+                "Invalid hackerone_url '{}': strict allowlist permits only https://hackerone.com/... URLs",
+                trimmed
+            ),
+        ))
+    }
+}
+
+pub fn validate_rfchunt_director_payload(
+    payload: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    const ALLOWED_ACTIONS: &[&str] = &[
+        "run_once",
+        "start_247",
+        "pause_247",
+        "resume_247",
+        "stop_247",
+        "status",
+        "plan",
+    ];
+    const ALLOWED_STAGES: &[&str] = &[
+        "preflight",
+        "gmail_rl_sync",
+        "hackerone_vision_cdp",
+        "program_rank",
+        "fast_ooda",
+        "ensemble_audit",
+        "qa_and_handoff",
+    ];
+
+    let mut out = match payload.as_object() {
+        Some(obj) => obj.clone(),
+        None => serde_json::Map::new(),
+    };
+
+    let raw_action = match payload.get("action") {
+        Some(v) if !v.is_null() => v
+            .as_str()
+            .ok_or_else(|| (400, "Invalid action: expected string".to_string()))?
+            .trim()
+            .to_ascii_lowercase(),
+        _ => "run_once".to_string(),
+    };
+    let normalized_action = match raw_action.as_str() {
+        "" | "run" | "run_once" => "run_once",
+        "start" | "start_247" => "start_247",
+        "pause" | "pause_247" => "pause_247",
+        "resume" | "resume_247" => "resume_247",
+        "stop" | "stop_247" => "stop_247",
+        "status" => "status",
+        "plan" => "plan",
+        other => {
+            return Err((
+                400,
+                format!(
+                    "Invalid director action '{}'. Allowed: {}",
+                    other,
+                    ALLOWED_ACTIONS.join(", ")
+                ),
+            ));
+        }
+    };
+    out.insert(
+        "action".to_string(),
+        serde_json::Value::String(normalized_action.to_string()),
+    );
+    if normalized_action == "plan" {
+        out.insert("dry_run".to_string(), serde_json::Value::Bool(true));
+    }
+
+    if let Some(iv) = payload.get("interval_minutes").or_else(|| payload.get("intervalMinutes")) {
+        if !iv.is_null() {
+            let n = iv
+                .as_u64()
+                .ok_or_else(|| (400, "Invalid interval_minutes: expected integer >= 5".to_string()))?;
+            if n < 5 {
+                return Err((
+                    400,
+                    format!("Invalid interval_minutes '{}': minimum is 5 minutes", n),
+                ));
+            }
+            out.insert("interval_minutes".to_string(), serde_json::Value::Number(n.into()));
+        }
+    }
+
+    if let Some(mc) = payload.get("max_cycles").or_else(|| payload.get("maxCycles")) {
+        if !mc.is_null() {
+            let n = mc
+                .as_u64()
+                .ok_or_else(|| (400, "Invalid max_cycles: expected non-negative integer".to_string()))?;
+            out.insert("max_cycles".to_string(), serde_json::Value::Number(n.into()));
+        }
+    }
+
+    if let Some(mca) = payload.get("max_concurrent_audits").or_else(|| payload.get("maxConcurrentAudits")) {
+        if !mca.is_null() {
+            let n = mca
+                .as_u64()
+                .ok_or_else(|| (400, "Invalid max_concurrent_audits: expected integer 1..8".to_string()))?;
+            if n == 0 || n > 8 {
+                return Err((
+                    400,
+                    format!("Invalid max_concurrent_audits '{}': must be 1..8", n),
+                ));
+            }
+            out.insert("max_concurrent_audits".to_string(), serde_json::Value::Number(n.into()));
+        }
+    }
+
+    if let Some(tgt_raw) = payload.get("target").and_then(|v| v.as_str()) {
+        let tgt = tgt_raw.trim();
+        if !tgt.is_empty() {
+            if tgt.starts_with('-') || tgt.chars().any(|c| c.is_control()) {
+                return Err((
+                    400,
+                    format!(
+                        "Invalid target '{}': must not start with '-' or contain control characters",
+                        tgt
+                    ),
+                ));
+            }
+            out.insert("target".to_string(), serde_json::Value::String(tgt.to_string()));
+        }
+    }
+
+    if let Some(prog_raw) = payload.get("program").and_then(|v| v.as_str()) {
+        let prog = prog_raw.trim();
+        if !prog.is_empty() {
+            if prog.len() > 64 || !prog.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return Err((
+                    400,
+                    format!(
+                        "Invalid program '{}': only ASCII alphanumeric, '_' and '-' allowed (1..64 chars)",
+                        prog
+                    ),
+                ));
+            }
+            out.insert("program".to_string(), serde_json::Value::String(prog.to_string()));
+        }
+    }
+
+    let proxy_raw = payload.get("proxy").and_then(|v| v.as_str()).unwrap_or("auto");
+    let proxy_clean = validate_rfchunt_proxy(proxy_raw)?;
+    out.insert("proxy".to_string(), serde_json::Value::String(proxy_clean));
+
+    let h1_url_opt = payload
+        .get("hackerone_url")
+        .or_else(|| payload.get("hackeroneUrl"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Some(h1_url) = h1_url_opt {
+        let valid_url = validate_hackerone_url(h1_url)?;
+        out.insert("hackerone_url".to_string(), serde_json::Value::String(valid_url));
+    }
+
+    if let Some(stages_val) = payload.get("stages") {
+        let mut parsed_stages: Vec<String> = Vec::new();
+        if let Some(arr) = stages_val.as_array() {
+            if arr.is_empty() {
+                return Err((400, "Invalid stages: array cannot be empty".to_string()));
+            }
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(|x| x.trim().to_string())
+                    .ok_or_else(|| (400, "Invalid stages: all elements must be strings".to_string()))?;
+                if !ALLOWED_STAGES.contains(&s.as_str()) {
+                    return Err((
+                        400,
+                        format!(
+                            "Invalid director stage '{}'. Allowed: {}",
+                            s,
+                            ALLOWED_STAGES.join(", ")
+                        ),
+                    ));
+                }
+                if !parsed_stages.contains(&s) {
+                    parsed_stages.push(s);
+                }
+            }
+        } else if let Some(s_str) = stages_val.as_str() {
+            let trimmed = s_str.trim();
+            if !trimmed.is_empty() {
+                for tok in trimmed.split(',') {
+                    let s = tok.trim().to_string();
+                    if !ALLOWED_STAGES.contains(&s.as_str()) {
+                        return Err((
+                            400,
+                            format!(
+                                "Invalid director stage '{}'. Allowed: {}",
+                                s,
+                                ALLOWED_STAGES.join(", ")
+                            ),
+                        ));
+                    }
+                    if !parsed_stages.contains(&s) {
+                        parsed_stages.push(s);
+                    }
+                }
+            }
+        } else if !stages_val.is_null() {
+            return Err((
+                400,
+                "Invalid stages: expected array of stage names or comma-separated string".to_string(),
+            ));
+        }
+        if !parsed_stages.is_empty() {
+            out.insert(
+                "stages".to_string(),
+                serde_json::Value::Array(parsed_stages.into_iter().map(serde_json::Value::String).collect()),
+            );
+        }
+    }
+
+    if let Some(cdp_val) = payload.get("cdp_port").or_else(|| payload.get("cdpPort")) {
+        if let Some(n) = cdp_val.as_u64() {
+            if n == 0 || n > 65535 {
+                return Err((400, format!("Invalid cdp_port '{}': must be 1..65535", n)));
+            }
+            out.insert("cdp_port".to_string(), serde_json::Value::Number(n.into()));
+        } else if !cdp_val.is_null() {
+            return Err((400, "Invalid cdp_port: expected integer 1..65535".to_string()));
+        }
+    }
+
+    Ok(serde_json::Value::Object(out))
+}
+
+fn resolve_rfchunt_ide_bridge_js() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(
+                parent
+                    .join("..")
+                    .join("7e7950df89")
+                    .join("resources")
+                    .join("app")
+                    .join("extensions")
+                    .join("copilot")
+                    .join("dist")
+                    .join("rfchunt_ide_bridge.js"),
+            );
+            candidates.push(
+                parent
+                    .join("..")
+                    .join("..")
+                    .join("IDE")
+                    .join("rfchunt_ide_bridge.js"),
+            );
+        }
+    }
+    candidates.push(std::path::PathBuf::from("IDE").join("rfchunt_ide_bridge.js"));
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                std::path::PathBuf::from(trimmed)
+                    .join("HugOS IDE")
+                    .join("7e7950df89")
+                    .join("resources")
+                    .join("app")
+                    .join("extensions")
+                    .join("copilot")
+                    .join("dist")
+                    .join("rfchunt_ide_bridge.js"),
+            );
+        }
+    }
+    candidates.push(
+        std::path::PathBuf::from("IDE")
+            .join("VSCode-win32-x64")
+            .join("resources")
+            .join("app")
+            .join("extensions")
+            .join("copilot")
+            .join("dist")
+            .join("rfchunt_ide_bridge.js"),
+    );
+    candidates.push(std::path::PathBuf::from(r"c:\harfile\ModelFusion\IDE\rfchunt_ide_bridge.js"));
+
+    candidates.into_iter().find(|p| {
+        p.is_file()
+            && std::fs::read_to_string(p)
+                .map(|s| s.contains("--director-json"))
+                .unwrap_or(false)
+    })
+}
+
+fn resolve_node_executable() -> String {
+    for cand in [
+        r"D:\tools\nodejs\node.exe",
+        r"C:\Program Files\nodejs\node.exe",
+        r"C:\Program Files (x86)\nodejs\node.exe",
+    ] {
+        if std::path::Path::new(cand).is_file() {
+            return cand.to_string();
+        }
+    }
+    "node".to_string()
+}
+
+fn resolve_director_orchestrator_js() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(
+                parent
+                    .join("..")
+                    .join("7e7950df89")
+                    .join("resources")
+                    .join("app")
+                    .join("extensions")
+                    .join("copilot")
+                    .join("dist")
+                    .join("director_orchestrator.js"),
+            );
+            candidates.push(
+                parent
+                    .join("..")
+                    .join("..")
+                    .join("IDE")
+                    .join("director_orchestrator.js"),
+            );
+        }
+    }
+    candidates.push(std::path::PathBuf::from("IDE").join("director_orchestrator.js"));
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                std::path::PathBuf::from(trimmed)
+                    .join("HugOS IDE")
+                    .join("7e7950df89")
+                    .join("resources")
+                    .join("app")
+                    .join("extensions")
+                    .join("copilot")
+                    .join("dist")
+                    .join("director_orchestrator.js"),
+            );
+        }
+    }
+    candidates.push(
+        std::path::PathBuf::from("IDE")
+            .join("VSCode-win32-x64")
+            .join("resources")
+            .join("app")
+            .join("extensions")
+            .join("copilot")
+            .join("dist")
+            .join("director_orchestrator.js"),
+    );
+    candidates.push(std::path::PathBuf::from(
+        r"c:\harfile\ModelFusion\IDE\director_orchestrator.js",
+    ));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_director_logs_dir() -> std::path::PathBuf {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed).join("HugOS IDE").join("logs");
+        }
+    }
+    std::path::PathBuf::from(".hugos_ide_logs")
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DirectorLockInfo {
+    pid: u32,
+    port: u16,
+    control_token: String,
+    #[allow(dead_code)]
+    owner: Option<String>,
+    #[allow(dead_code)]
+    started_at: Option<String>,
+    heartbeat_at: String,
+}
+
+fn read_live_director_lock() -> Option<DirectorLockInfo> {
+    let lock_path = resolve_director_logs_dir().join("director.lock");
+    if !lock_path.is_file() {
+        return None;
+    }
+    let raw = match std::fs::read_to_string(&lock_path) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    let info: DirectorLockInfo = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = std::fs::remove_file(&lock_path);
+            return None;
+        }
+    };
+    let pid_alive = modelfusion_core::rfchunt_bridge::is_pid_alive(info.pid);
+    let hb_fresh = chrono::DateTime::parse_from_rfc3339(&info.heartbeat_at)
+        .map(|hb| {
+            chrono::Utc::now()
+                .signed_duration_since(hb.with_timezone(&chrono::Utc))
+                .num_seconds()
+                <= 45
+        })
+        .unwrap_or(false);
+    if pid_alive && hb_fresh && info.port > 0 && !info.control_token.trim().is_empty() {
+        Some(info)
+    } else {
+        let _ = std::fs::remove_file(&lock_path);
+        None
+    }
+}
+
+async fn forward_to_live_director_control(
+    lock: &DirectorLockInfo,
+    payload: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let url = format!("http://127.0.0.1:{}/control", lock.port);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| (500, format!("Failed to create HTTP client for Director IPC: {}", e)))?;
+    let resp = client
+        .post(&url)
+        .header("X-Director-Token", lock.control_token.trim())
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| (502, format!("Failed to reach live DirectorDaemon at {}: {}", url, e)))?;
+    let status = resp.status();
+    let json_val: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"status": if status.is_success() { "ok" } else { "error" }}));
+    if !status.is_success() {
+        let err_msg = json_val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("DirectorDaemon control request rejected")
+            .to_string();
+        return Err((status.as_u16(), err_msg));
+    }
+    Ok(json_val)
+}
+
+pub async fn get_rfchunt_director_status() -> std::result::Result<serde_json::Value, (u16, String)> {
+    if let Some(lock) = read_live_director_lock() {
+        if let Ok(live) = forward_to_live_director_control(
+            &lock,
+            &serde_json::json!({"action": "status"}),
+        )
+        .await
+        {
+            return Ok(live);
+        }
+    }
+
+    let state_path = resolve_director_logs_dir().join("director_state.json");
+    if state_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&state_path) {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.entry("daemon_running").or_insert(serde_json::Value::Bool(false));
+                }
+                return Ok(parsed);
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "status": "ok",
+        "daemon_running": false,
+        "loop_state": "idle",
+        "cycle_number": 0,
+        "state_path": state_path.to_string_lossy(),
+        "log_stream": "/api/rfchunt/logs/stream?channel=director"
+    }))
+}
+
+/// Executes or controls the HugOS Threat Hunt Director:
+/// - For `start_247` / `pause_247` / `resume_247` / `stop_247` / `status`: routes to live `director.lock`
+///   daemon over loopback IPC (`X-Director-Token`), or spawns detached `director_orchestrator.js --daemon`
+///   and returns immediately (`http_status: 202`).
+/// - For `run_once` / `plan`: executes `rfchunt_ide_bridge.js --director-json` under a Windows Job Object
+///   and streams logs to the `director` SSE channel.
+pub async fn run_rfchunt_director_action(
+    payload: serde_json::Value,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let normalized = validate_rfchunt_director_payload(&payload)?;
+    let action = normalized
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("run_once")
+        .to_string();
+
+    if let Some(lock) = read_live_director_lock() {
+        if matches!(
+            action.as_str(),
+            "start_247" | "pause_247" | "resume_247" | "stop_247" | "status"
+        ) {
+            let mut resp = forward_to_live_director_control(&lock, &normalized).await?;
+            if action == "start_247" {
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert("http_status".to_string(), serde_json::json!(202));
+                    obj.insert("proxied_to_live_daemon".to_string(), serde_json::json!(true));
+                }
+            }
+            return Ok(resp);
+        }
+    }
+
+    if action == "status" {
+        return get_rfchunt_director_status().await;
+    }
+    if matches!(action.as_str(), "pause_247" | "resume_247" | "stop_247") {
+        return Ok(serde_json::json!({
+            "status": "ok",
+            "action": action,
+            "daemon_running": false,
+            "loop_state": "stopped",
+            "message": "No active DirectorDaemon holds director.lock"
+        }));
+    }
+
+    let node_exe = resolve_node_executable();
+
+    if action == "start_247" {
+        let orchestrator_js = resolve_director_orchestrator_js().ok_or_else(|| {
+            (
+                404,
+                "director_orchestrator.js not found in HugOS IDE or repository IDE/ directory"
+                    .to_string(),
+            )
+        })?;
+        let mut extra_args = Vec::new();
+        if let Some(t) = normalized.get("target").and_then(|v| v.as_str()) {
+            extra_args.push("--target".to_string());
+            extra_args.push(t.to_string());
+        }
+        if let Some(p) = normalized.get("program").and_then(|v| v.as_str()) {
+            extra_args.push("--program".to_string());
+            extra_args.push(p.to_string());
+        }
+        if let Some(prx) = normalized.get("proxy").and_then(|v| v.as_str()) {
+            extra_args.push("--proxy".to_string());
+            extra_args.push(prx.to_string());
+        }
+        if let Some(iv) = normalized.get("interval_minutes").and_then(|v| v.as_u64()) {
+            extra_args.push("--interval-minutes".to_string());
+            extra_args.push(iv.to_string());
+        }
+        if let Some(mc) = normalized.get("max_cycles").and_then(|v| v.as_u64()) {
+            extra_args.push("--max-cycles".to_string());
+            extra_args.push(mc.to_string());
+        }
+        if let Some(cdp) = normalized.get("cdp_port").and_then(|v| v.as_u64()) {
+            extra_args.push("--cdp-port".to_string());
+            extra_args.push(cdp.to_string());
+        }
+
+        let mut cmd = modelfusion_core::rfchunt_bridge::build_director_daemon_command(
+            &node_exe,
+            &orchestrator_js,
+            std::process::id(),
+            &extra_args,
+            true,
+        )
+        .map_err(|e| (400, format!("Invalid director daemon args: {}", e)))?;
+
+        let child = cmd.spawn().map_err(|e| {
+            (
+                500,
+                format!("Failed to spawn DirectorDaemon ({}): {}", orchestrator_js.display(), e),
+            )
+        })?;
+        let _ = modelfusion_core::rfchunt_bridge::assign_to_parent_lifetime_job(&child);
+        let child_pid = child.id().unwrap_or(0);
+
+        get_rfchunt_log_broadcaster().publish(
+            "director",
+            "INFO",
+            "daemon",
+            &format!(
+                "Spawned detached DirectorDaemon PID={} ({})",
+                child_pid,
+                orchestrator_js.display()
+            ),
+        );
+
+        return Ok(serde_json::json!({
+            "status": "accepted",
+            "http_status": 202,
+            "action": "start_247",
+            "loop_state": "starting",
+            "daemon_pid": child_pid,
+            "script": orchestrator_js.to_string_lossy(),
+            "log_stream": "/api/rfchunt/logs/stream?channel=director"
+        }));
+    }
+
+    let bridge_path = resolve_rfchunt_ide_bridge_js().ok_or_else(|| {
+        (
+            404,
+            "rfchunt_ide_bridge.js not found in HugOS IDE or repository IDE/ directory".to_string(),
+        )
+    })?;
+    let input_json = serde_json::to_string(&normalized)
+        .map_err(|e| (400, format!("Failed to serialize director payload: {}", e)))?;
+
+    let mut cmd = tokio::process::Command::new(&node_exe);
+    cmd.arg(&bridge_path)
+        .arg("--director-json")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    get_rfchunt_log_broadcaster().publish(
+        "director",
+        "INFO",
+        &action,
+        &format!("Running Threat Hunt Director ({})", action),
+    );
+
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (500, format!("Failed to spawn node for Threat Hunt Director: {}", e)))?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input_json.as_bytes())
+            .await
+            .map_err(|e| (500, format!("Failed to write director payload to stdin: {}", e)))?;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut lines_buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let mut reader = tokio::io::BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !line.starts_with("__DIRECTOR_JSON__") {
+                    get_rfchunt_log_broadcaster().publish("director", "INFO", "director", &line);
+                }
+                lines_buf.push(line);
+            }
+        }
+        lines_buf.join("\n")
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut lines_buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let mut reader = tokio::io::BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                get_rfchunt_log_broadcaster().publish("director", "WARN", "director", &line);
+                lines_buf.push(line);
+            }
+        }
+        lines_buf.join("\n")
+    });
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| (500, format!("Threat Hunt Director execution failed: {}", e)))?;
+    drop(job);
+
+    let stdout_str = stdout_task.await.unwrap_or_default();
+    let stderr_str = stderr_task.await.unwrap_or_default();
+
+    if let Some(idx) = stdout_str.rfind("__DIRECTOR_JSON__") {
+        let json_part = stdout_str[idx + "__DIRECTOR_JSON__".len()..].trim();
+        let line = json_part.lines().next().unwrap_or(json_part).trim();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) {
+            if parsed.get("stages_executed").is_none()
+                && parsed.get("status").and_then(|v| v.as_str()) == Some("error")
+            {
+                let err_msg = parsed
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Threat Hunt Director validation/execution failed");
+                return Err((400, err_msg.to_string()));
+            }
+            return Ok(parsed);
+        }
+    }
+
+    if !status.success() {
+        let err_tail: String = stderr_str.chars().rev().take(800).collect::<String>().chars().rev().collect();
+        return Err((
+            500,
+            format!(
+                "Threat Hunt Director exited with {:?}: {}",
+                status.code(),
+                err_tail
+            ),
+        ));
+    }
+
+    Err((
+        500,
+        "Threat Hunt Director did not emit __DIRECTOR_JSON__ output".to_string(),
+    ))
+}
+
 pub fn run_raptor_pipeline(mode: &str, target_opt: Option<&str>) -> serde_json::Value {
     let clean_mode = if mode.trim().is_empty() { "all" } else { mode.trim() };
     let target_raw = target_opt.unwrap_or(".").trim();
@@ -5833,6 +7327,11 @@ where
                 } else if sub_clean == "job" && (next_tok == "application" || next_tok == "applications" || next_tok == "apply") {
                     args.remove(3);
                     sub_clean = "apply-jobs".to_string();
+                } else if (sub_clean == "hackerone" || sub_clean == "h1") && (next_tok == "interactive" || next_tok == "draft" || next_tok == "submit" || next_tok == "inbox" || next_tok == "scope") {
+                    if next_tok == "interactive" {
+                        args.remove(3);
+                    }
+                    sub_clean = "hackerone-interactive".to_string();
                 }
             }
             if (sub_clean == "markers" || sub_clean == "marker" || sub_clean == "som") && !has_combinator {
@@ -5930,6 +7429,14 @@ where
                 args[1] = "--pull-model".to_string();
                 return args;
             }
+            if (sub_clean == "rfchunt-all" || sub_clean == "rfchunt-ensemble" || sub_clean == "ensemble-audit") && !has_combinator {
+                args.remove(1);
+                args[1] = "rfchunt-ensemble".to_string();
+            }
+            if (sub_clean == "director" || sub_clean == "threat-hunt-director" || sub_clean == "threat_hunt_director") && !has_combinator {
+                args.remove(1);
+                args[1] = "director".to_string();
+            }
             let is_computer_use_tool = sub_clean == "computer-use" || sub_clean == "computer_use" || sub_clean == "computeruse"
                 || sub_clean == "ui-tars" || sub_clean == "uitars"
                 || sub_clean == "exam-solver" || sub_clean == "examsolver"
@@ -5948,7 +7455,10 @@ where
                 || sub_clean == "job-apply" || sub_clean == "jobapply"
                 || sub_clean == "career-ops" || sub_clean == "careerops"
                 || sub_clean == "job-eval" || sub_clean == "jobeval" || sub_clean == "eval-job"
-                || sub_clean == "jobs" || sub_clean == "job";
+                || sub_clean == "jobs" || sub_clean == "job"
+                || sub_clean == "hackerone-interactive" || sub_clean == "hackerone_interactive"
+                || sub_clean == "hackerone" || sub_clean == "h1-interactive" || sub_clean == "h1_interactive"
+                || sub_clean == "h1-draft" || sub_clean == "h1-submit" || sub_clean == "bugbounty-interactive";
 
             if is_computer_use_tool && !has_combinator {
                 let tool_kind = sub_clean.to_string();
@@ -6033,6 +7543,15 @@ where
                             "Search and apply for jobs matching candidate profile and resume".to_string()
                         } else if !combined_raw.to_lowercase().starts_with("search") && !combined_raw.to_lowercase().starts_with("apply") && !combined_raw.to_lowercase().starts_with("eval") {
                             format!("Search and apply for jobs: {}", combined_raw)
+                        } else {
+                            combined_raw
+                        }
+                    }
+                    "hackerone-interactive" | "hackerone_interactive" | "hackerone" | "h1-interactive" | "h1_interactive" | "h1-draft" | "h1-submit" | "bugbounty-interactive" => {
+                        if combined_raw.is_empty() {
+                            "Process HackerOne interactive workflow: inspect inbox, review staged RFCHunt drafts, and pause at HITL/CAPTCHA gates".to_string()
+                        } else if !combined_raw.to_lowercase().contains("hackerone") {
+                            format!("Process HackerOne interactive workflow for {}", combined_raw)
                         } else {
                             combined_raw
                         }
@@ -6363,6 +7882,11 @@ where
         } else if (verb == "eval" || verb == "evaluate") && (next_tok == "job" || next_tok == "jobs") {
             args.remove(2);
             verb = "career-ops".to_string();
+        } else if (verb == "hackerone" || verb == "h1") && (next_tok == "interactive" || next_tok == "draft" || next_tok == "submit" || next_tok == "inbox" || next_tok == "scope") {
+            if next_tok == "interactive" {
+                args.remove(2);
+            }
+            verb = "hackerone-interactive".to_string();
         }
     }
 
@@ -6690,7 +8214,13 @@ where
         | "eval-job" | "evaljob" | "/eval-job" | "@eval-job" | "@agent/eval-job"
         | "job-application" | "jobapplication" | "/job-application" | "@job-application" | "@agent/job-application"
         | "job-apply" | "jobapply" | "/job-apply" | "@job-apply" | "@agent/job-apply"
-        | "jobs" | "job" | "/jobs" | "/job" | "@jobs" | "@job" | "@agent/jobs" | "@agent/job" => {
+        | "jobs" | "job" | "/jobs" | "/job" | "@jobs" | "@job" | "@agent/jobs" | "@agent/job"
+        | "hackerone-interactive" | "hackerone_interactive" | "/hackerone-interactive" | "@hackerone-interactive" | "@agent/hackerone-interactive"
+        | "hackerone" | "/hackerone" | "@hackerone" | "@agent/hackerone"
+        | "h1-interactive" | "h1_interactive" | "/h1-interactive" | "@h1-interactive" | "@agent/h1-interactive"
+        | "h1-draft" | "/h1-draft" | "@h1-draft" | "@agent/h1-draft"
+        | "h1-submit" | "/h1-submit" | "@h1-submit" | "@agent/h1-submit"
+        | "bugbounty-interactive" | "/bugbounty-interactive" | "@bugbounty-interactive" | "@agent/bugbounty-interactive" => {
             let tool_kind = verb.trim_start_matches('/').trim_start_matches('@').trim_start_matches("agent/").trim_start_matches("agent:").to_lowercase();
             args[1] = "--computer-use".to_string();
             let combined_raw = if args.len() > 2 {
@@ -6772,6 +8302,15 @@ where
                         "Search and apply for jobs matching candidate profile and resume".to_string()
                     } else if !combined_raw.to_lowercase().starts_with("search") && !combined_raw.to_lowercase().starts_with("apply") && !combined_raw.to_lowercase().starts_with("eval") {
                         format!("Search and apply for jobs: {}", combined_raw)
+                    } else {
+                        combined_raw
+                    }
+                }
+                "hackerone-interactive" | "hackerone_interactive" | "hackerone" | "h1-interactive" | "h1_interactive" | "h1-draft" | "h1-submit" | "bugbounty-interactive" => {
+                    if combined_raw.is_empty() {
+                        "Process HackerOne interactive workflow: inspect inbox, review staged RFCHunt drafts, and pause at HITL/CAPTCHA gates".to_string()
+                    } else if !combined_raw.to_lowercase().contains("hackerone") {
+                        format!("Process HackerOne interactive workflow for {}", combined_raw)
                     } else {
                         combined_raw
                     }
@@ -6930,6 +8469,166 @@ where
         | "defender-submit" | "/defender-submit" | "@agent/defender-submit" | "@agent:defender-submit"
         | "submit-defender" | "/submit-defender" | "@agent/submit-defender" | "@agent:submit-defender" => {
             args[1] = "--submit-wdsi".to_string();
+        }
+        "rfchunt-all" | "/rfchunt-all" | "@agent/rfchunt-all" | "@agent:rfchunt-all" | "@rfchunt-all"
+        | "rfchunt-ensemble" | "/rfchunt-ensemble" | "@agent/rfchunt-ensemble" | "@agent:rfchunt-ensemble" | "@rfchunt-ensemble"
+        | "ensemble-audit" | "/ensemble-audit" | "@agent/ensemble-audit" | "@agent:ensemble-audit" | "@ensemble-audit" => {
+            let mut normalized = vec![args[0].clone(), "--rfchunt-ensemble".to_string()];
+            let mut target_set = false;
+            let mut i = 2;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                if tok == "--all" || tok == "--ensemble" {
+                    i += 1;
+                    continue;
+                } else if tok == "--proxy" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-proxy".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--proxy=") {
+                    normalized.push("--rfchunt-proxy".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--program" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-program".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--program=") {
+                    normalized.push("--rfchunt-program".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--output-dir" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-output-dir".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--output-dir=") {
+                    normalized.push("--rfchunt-output-dir".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--dry-run" {
+                    normalized.push("--rfchunt-dry-run".to_string());
+                    i += 1;
+                } else if tok == "--embedded" {
+                    normalized.push("--rfchunt-embedded".to_string());
+                    i += 1;
+                } else if tok == "--no-llm" {
+                    normalized.push("--rfchunt-no-llm".to_string());
+                    i += 1;
+                } else if tok == "--stride" {
+                    normalized.push("--rfchunt-stride".to_string());
+                    i += 1;
+                } else if tok == "--quorum" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-quorum".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--quorum=") {
+                    normalized.push("--rfchunt-quorum".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    normalized.push(args[i].clone());
+                    i += 1;
+                } else if !target_set {
+                    normalized.push("--rfchunt-target".to_string());
+                    normalized.push(args[i].clone());
+                    target_set = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            return normalized;
+        }
+        "director" | "/director" | "@agent/director" | "@agent:director" | "@director"
+        | "threat-hunt-director" | "/threat-hunt-director" | "@threat-hunt-director" => {
+            let mut normalized = vec![args[0].clone(), "--rfchunt-director".to_string()];
+            let mut action_set = false;
+            let mut target_set = false;
+            let mut i = 2;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                let tok_clean = tok.trim_start_matches('/').to_ascii_lowercase();
+                if !action_set
+                    && matches!(
+                        tok_clean.as_str(),
+                        "start" | "start_247" | "stop" | "stop_247" | "pause" | "pause_247"
+                        | "resume" | "resume_247" | "status" | "plan" | "run" | "run_once"
+                    )
+                {
+                    let mapped = match tok_clean.as_str() {
+                        "start" | "start_247" => "start_247",
+                        "stop" | "stop_247" => "stop_247",
+                        "pause" | "pause_247" => "pause_247",
+                        "resume" | "resume_247" => "resume_247",
+                        "status" => "status",
+                        "plan" => "plan",
+                        _ => "run_once",
+                    };
+                    normalized.push("--rfchunt-director-action".to_string());
+                    normalized.push(mapped.to_string());
+                    if mapped == "plan" {
+                        normalized.push("--rfchunt-dry-run".to_string());
+                    }
+                    action_set = true;
+                    i += 1;
+                } else if tok == "--target" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-target".to_string());
+                    normalized.push(args[i + 1].clone());
+                    target_set = true;
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--target=") {
+                    normalized.push("--rfchunt-target".to_string());
+                    normalized.push(v.to_string());
+                    target_set = true;
+                    i += 1;
+                } else if tok == "--program" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-program".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--program=") {
+                    normalized.push("--rfchunt-program".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--proxy" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-proxy".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--proxy=") {
+                    normalized.push("--rfchunt-proxy".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if (tok == "--interval" || tok == "--interval-minutes") && i + 1 < args.len() {
+                    normalized.push("--rfchunt-director-interval".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if tok == "--max-cycles" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-director-max-cycles".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if tok == "--cdp-port" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-director-cdp-port".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if tok == "--hackerone-url" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-director-hackerone-url".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if tok == "--dry-run" {
+                    normalized.push("--rfchunt-dry-run".to_string());
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    normalized.push(args[i].clone());
+                    i += 1;
+                } else if !target_set {
+                    normalized.push("--rfchunt-target".to_string());
+                    normalized.push(args[i].clone());
+                    target_set = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            return normalized;
         }
         _ => {}
     }
@@ -8629,6 +10328,84 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
+    // RFCHunt All-Engine Ensemble Proxy Audit (`--all --ensemble --proxy`) CLI Dispatch
+    if args.rfchunt_ensemble {
+        let target = args
+            .rfchunt_target
+            .as_deref()
+            .or(args.folder.as_deref())
+            .or(args.file.as_deref())
+            .or(args.query.as_deref())
+            .or(args.prompt.as_deref())
+            .unwrap_or(".");
+        match run_rfchunt_ensemble_audit_action(
+            target,
+            Some(args.rfchunt_proxy.as_str()),
+            args.rfchunt_program.as_deref(),
+            args.rfchunt_output_dir.as_deref(),
+            args.rfchunt_dry_run,
+            args.rfchunt_embedded,
+            args.model.as_deref(),
+            args.rfchunt_no_llm,
+            args.rfchunt_stride,
+            args.rfchunt_quorum,
+            None,
+        )
+        .await
+        {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("RFCHunt ensemble audit failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
+    // Threat Hunt Director CLI Dispatch (`@director [start|stop|pause|resume|status|plan|run]`)
+    if args.rfchunt_director {
+        let mut payload = serde_json::json!({
+            "action": args.rfchunt_director_action,
+            "proxy": args.rfchunt_proxy,
+            "dry_run": args.rfchunt_dry_run,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(t) = args
+                .rfchunt_target
+                .as_deref()
+                .or(args.folder.as_deref())
+                .or(args.file.as_deref())
+            {
+                obj.insert("target".to_string(), serde_json::json!(t));
+            }
+            if let Some(ref p) = args.rfchunt_program {
+                obj.insert("program".to_string(), serde_json::json!(p));
+            }
+            if let Some(iv) = args.rfchunt_director_interval {
+                obj.insert("interval_minutes".to_string(), serde_json::json!(iv));
+            }
+            if let Some(mc) = args.rfchunt_director_max_cycles {
+                obj.insert("max_cycles".to_string(), serde_json::json!(mc));
+            }
+            if let Some(ref h1) = args.rfchunt_director_hackerone_url {
+                obj.insert("hackerone_url".to_string(), serde_json::json!(h1));
+            }
+            if let Some(cdp) = args.rfchunt_director_cdp_port {
+                obj.insert("cdp_port".to_string(), serde_json::json!(cdp));
+            }
+        }
+        match run_rfchunt_director_action(payload).await {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("Threat Hunt Director failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
     // System 1 Decision Model CLI Dispatch
     if !args.acdso && (args.decision.is_some() || args.choices.is_some() || args.schema.is_some()) {
         let raw_decision_val = args.decision.as_deref().unwrap_or("");
@@ -10096,15 +11873,14 @@ async fn run(args: Args) -> Result<()> {
                 }
             }
 
-            let effective_fusion_models = if args.fusion_models <= 1 {
-                let derived = model_selection::memory::derive_fusion_model_count();
-                let sys_mem = model_selection::memory::SystemMemory::detect_live();
+            let sys_mem = model_selection::memory::SystemMemory::detect_live();
+            let effective_fusion_models = resolve_cli_effective_fusion_models(args.fusion_models, &sys_mem);
+            if args.fusion_models == 0 {
                 eprintln!("[CLI] 🧠 Dynamic hardware allocation: runtime available RAM={:.1}GB, free VRAM={:.1}GB -> dynamically allocated fusion panel: {} models (raw setting was {}).",
-                    sys_mem.free_ram_gb, sys_mem.gpu_vram_free_gb, derived, args.fusion_models);
-                derived
+                    sys_mem.free_ram_gb, sys_mem.gpu_vram_free_gb, effective_fusion_models, args.fusion_models);
             } else {
-                args.fusion_models
-            };
+                eprintln!("[CLI] 🧠 Preserving explicit fusion_models={}", effective_fusion_models);
+            }
 
             let clean_model = args.model.as_deref()
                 .map(|s| s.trim())
@@ -14421,14 +16197,54 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
     eprintln!("🚀 [SERVER] ModelFusion Master Server active on http://127.0.0.1:{}", active_port);
     println!("ModelFusion API server running on http://127.0.0.1:{}", active_port);
     save_active_port_info(active_port);
+
+    // Non-blocking first-launch RFCHunt Auto-Provisioner (runs `autoprovision.py --no-models` when report is absent or forced)
+    tokio::spawn(async {
+        let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+        let script = rfchunt_root.join("autoprovision.py");
+        let report_path = rfchunt_root.join("tools").join("provision_report.json");
+        let force_on_start = std::env::var("RFCHUNT_AUTOPROVISION_ON_START")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let disabled = std::env::var("RFCHUNT_AUTOPROVISION_DISABLE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !disabled && script.is_file() && (!report_path.is_file() || force_on_start) {
+            get_rfchunt_log_broadcaster().publish(
+                "provision",
+                "INFO",
+                "startup",
+                &format!("Starting background tool auto-provisioning via {}...", script.display()),
+            );
+            match run_rfchunt_autoprovision_action(false, true, false).await {
+                Ok(val) => get_rfchunt_log_broadcaster().publish(
+                    "provision",
+                    "INFO",
+                    "startup",
+                    &format!(
+                        "Auto-provisioning finished (status={}, report={})",
+                        val["status"].as_str().unwrap_or("unknown"),
+                        val["report_path"].as_str().unwrap_or("")
+                    ),
+                ),
+                Err((_, msg)) => get_rfchunt_log_broadcaster().publish(
+                    "provision",
+                    "WARN",
+                    "startup",
+                    &format!("Background auto-provisioning notice: {}", msg),
+                ),
+            }
+        }
+    });
     
     let db_path_opt = db_path.clone();
 
-    // Background Ollama Healthcheck Watchdog: periodically verifies Ollama liveness every 3s and auto-wakes if down
+    // Background Ollama Healthcheck Watchdog: periodically verifies Ollama liveness every 10s (8s timeout)
+    // and auto-wakes only after >= 5 consecutive failures so active CPU inference is never interrupted.
     tokio::spawn(async {
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(8))
             .build()
             .unwrap_or_default();
         let ollama_endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
@@ -14436,7 +16252,7 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
 
         let mut consecutive_failures = 0;
         loop {
-            tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
             match client.get(&tags_url).send().await {
                 Ok(res) if res.status().is_success() => {
                     if consecutive_failures > 0 {
@@ -14451,7 +16267,7 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
                 }
                 _ => {
                     consecutive_failures += 1;
-                    if consecutive_failures >= 3 {
+                    if consecutive_failures >= 5 {
                         eprintln!("[SERVER WATCHDOG] ⚠️ Ollama engine unresponsive at {} (check {}). Auto-waking Ollama daemon...", tags_url, consecutive_failures);
                         let _ = tokio::task::spawn_blocking(model_selection::memory::ensure_ollama_running).await;
                     }
@@ -18346,7 +20162,16 @@ public class ShortcutHelper {
                     Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
                     Err((403, msg)) => (
                         "HTTP/1.1 403 Forbidden",
-                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                        if msg == "draft_only_hitl_enforced" {
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "draft_only_hitl_enforced",
+                                "submission_allowed": false
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({"status": "error", "error": msg}).to_string()
+                        },
                     ),
                     Err((400, msg)) => (
                         "HTTP/1.1 400 Bad Request",
@@ -18366,6 +20191,464 @@ public class ShortcutHelper {
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt HackerOne Interactive & Vision Computer Use Endpoint (loopback-gated, fail-closed HITL) ──
+            if request_path == "/api/rfchunt/hackerone-interactive"
+                || request_path == "/api/computer-use/hackerone"
+                || request_path == "/api/rfchunt/hackerone-vision"
+            {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: HackerOne interactive computer-use endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let is_vision_route = request_path == "/api/rfchunt/hackerone-vision";
+                let program_handle = request_json.get("program_handle").and_then(|v| v.as_str());
+                let action = request_json
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .or(if is_vision_route { Some("inspect_scope") } else { None });
+                let staged_draft_path = request_json.get("staged_draft_path").and_then(|v| v.as_str());
+                let existing_draft_url = request_json
+                    .get("existing_draft_url")
+                    .or_else(|| request_json.get("url"))
+                    .and_then(|v| v.as_str());
+                let goal_override = request_json.get("goal").and_then(|v| v.as_str());
+                let dry_run = request_json.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let live_cdp = request_json
+                    .get("live_cdp")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(if is_vision_route { true } else { !dry_run });
+                let cdp_port = request_json
+                    .get("cdp_port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(9222)
+                    .clamp(1, 65535) as u16;
+                let auto_launch_browser = request_json
+                    .get("auto_launch_browser")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(is_vision_route);
+                let fill_draft_fields = request_json
+                    .get("fill_draft_fields")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let use_vision = request_json
+                    .get("use_vision")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(is_vision_route);
+                let vision_model = request_json.get("vision_model").and_then(|v| v.as_str());
+                let vision_target = request_json.get("vision_target").and_then(|v| v.as_str());
+                let execute_vision_click = request_json
+                    .get("execute_vision_click")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let (status_line, resp_body) = match run_rfchunt_hackerone_interactive_action(
+                    program_handle,
+                    action,
+                    staged_draft_path,
+                    existing_draft_url,
+                    goal_override,
+                    live_cdp,
+                    cdp_port,
+                    auto_launch_browser,
+                    fill_draft_fields,
+                    use_vision,
+                    vision_model,
+                    vision_target,
+                    execute_vision_click,
+                )
+                .await
+                {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((403, msg)) => (
+                        "HTTP/1.1 403 Forbidden",
+                        if msg == "draft_only_hitl_enforced" {
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "draft_only_hitl_enforced",
+                                "submission_allowed": false
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({"status": "error", "error": msg}).to_string()
+                        },
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt Auto-Provision Endpoint (/api/rfchunt/autoprovision, loopback-gated) ──
+            if request_path == "/api/rfchunt/autoprovision" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt autoprovision endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let force = request_json.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let no_models = request_json.get("no_models").and_then(|v| v.as_bool()).unwrap_or(true);
+                let no_docker = request_json.get("no_docker").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let (status_line, resp_body) = match run_rfchunt_autoprovision_action(force, no_models, no_docker).await {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((404, msg)) => (
+                        "HTTP/1.1 404 Not Found",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt Ensemble Audit Endpoint (/api/rfchunt/ensemble-audit & /api/rfchunt/all-ensemble-proxy, loopback-gated) ──
+            if request_path == "/api/rfchunt/ensemble-audit"
+                || request_path == "/api/rfchunt/all-ensemble-proxy"
+            {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt ensemble audit endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let target = request_json
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let proxy = request_json.get("proxy").and_then(|v| v.as_str());
+                let program = request_json.get("program").and_then(|v| v.as_str());
+                let output_dir = request_json.get("output_dir").and_then(|v| v.as_str());
+                let dry_run = request_json.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let embedded = request_json.get("embedded").and_then(|v| v.as_bool()).unwrap_or(false);
+                let model = request_json.get("model").and_then(|v| v.as_str());
+                let no_llm = request_json.get("no_llm").and_then(|v| v.as_bool()).unwrap_or(false);
+                let stride = request_json.get("stride").and_then(|v| v.as_bool()).unwrap_or(false);
+                let quorum = request_json.get("quorum").and_then(|v| v.as_u64()).map(|q| q as u32);
+                let extra_flags: Option<Vec<String>> = request_json
+                    .get("extra_flags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    });
+
+                let (status_line, resp_body) = match run_rfchunt_ensemble_audit_action(
+                    target,
+                    proxy,
+                    program,
+                    output_dir,
+                    dry_run,
+                    embedded,
+                    model,
+                    no_llm,
+                    stride,
+                    quorum,
+                    extra_flags,
+                )
+                .await
+                {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((404, msg)) => (
+                        "HTTP/1.1 404 Not Found",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt Threat Hunt Director Endpoint (POST /api/rfchunt/director, loopback-gated) ──
+            if request_path == "/api/rfchunt/director" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt Threat Hunt Director endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let (status_line, resp_body) = match run_rfchunt_director_action(request_json.clone()).await {
+                    Ok(val) => {
+                        let status_line = if val.get("http_status").and_then(|v| v.as_u64()) == Some(202) {
+                            "HTTP/1.1 202 Accepted"
+                        } else {
+                            "HTTP/1.1 200 OK"
+                        };
+                        (status_line, serde_json::to_string(&val).unwrap_or_default())
+                    }
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((403, msg)) => (
+                        "HTTP/1.1 403 Forbidden",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((404, msg)) => (
+                        "HTTP/1.1 404 Not Found",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt Threat Hunt Director Status Endpoint (GET /api/rfchunt/director/status, loopback-gated) ──
+            if request_path == "/api/rfchunt/director/status" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt Threat Hunt Director status endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let (status_line, resp_body) = match get_rfchunt_director_status().await {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── Strictly Read-Only Gmail Sync Endpoint (POST /api/rfchunt/gmail-sync, loopback-gated) ──
+            if request_path == "/api/rfchunt/gmail-sync" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: Gmail read-only sync endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let dry_run = request_json.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let max_results = request_json.get("max_results").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                let query = request_json.get("query").and_then(|v| v.as_str());
+
+                let (status_line, resp_body) = match gmail_sync::run_gmail_readonly_sync(dry_run, max_results, query).await {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((403, msg)) => (
+                        "HTTP/1.1 403 Forbidden",
+                        serde_json::json!({"ok": false, "error": msg}).to_string(),
+                    ),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"ok": false, "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 502 Bad Gateway",
+                        serde_json::json!({"ok": false, "error": msg}).to_string(),
+                    ),
+                };
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── Loopback Multi-Channel Director Log SSE Stream (GET /api/rfchunt/logs/stream?channel=director|rfchunt|provision) ──
+            if request_path == "/api/rfchunt/logs/stream" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt log stream accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let channel = raw_request_uri
+                    .split('?')
+                    .nth(1)
+                    .and_then(|q| {
+                        q.split('&').find_map(|pair| {
+                            let (k, v) = pair.split_once('=')?;
+                            if k == "channel" { Some(v.trim().to_ascii_lowercase()) } else { None }
+                        })
+                    })
+                    .unwrap_or_else(|| "director".to_string());
+
+                let Some((ring_snapshot, mut rx)) = get_rfchunt_log_broadcaster().subscribe(&channel) else {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Invalid channel: expected director, rfchunt, or provision"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                };
+
+                let headers = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+                if socket.write_all(headers.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = socket.write_all(b": connected\n\n").await;
+                for item in ring_snapshot {
+                    let chunk = format!("data: {}\n\n", item);
+                    if socket.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = socket.flush().await;
+
+                loop {
+                    match rx.recv().await {
+                        Ok(msg) => {
+                            let sse_chunk = format!("data: {}\n\n", msg);
+                            if socket.write_all(sse_chunk.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if socket.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
                 return;
             }
 
@@ -19407,17 +21690,26 @@ public class ShortcutHelper {
                     eprintln!("[SERVER] 🧠 Adaptive RL Selected Arm {} (panel={}, depth={}, search={}) | UCB={:.4}",
                         rl_server_action.arm_id, rl_server_action.consensus_panel_size, rl_server_action.verification_depth, rl_server_action.search_mode, ucb_score);
 
+                    let fusion_enabled = request_json["fusion"].as_bool().unwrap_or(true);
                     let raw_fusion_models = request_json["fusion_models"].as_u64().unwrap_or(0) as usize;
-                    let fusion_models = if raw_fusion_models <= 1 {
-                        let derived = model_selection::memory::derive_fusion_model_count();
-                        let sys_mem = model_selection::memory::SystemMemory::detect_live();
-                        let chosen = derived.max(rl_server_action.consensus_panel_size);
-                        eprintln!("[SERVER] 🧠 Dynamic hardware allocation: runtime available RAM={:.1}GB, free VRAM={:.1}GB -> dynamically allocated fusion panel: {} models (raw setting was {}, RL suggested {}).",
-                            sys_mem.free_ram_gb, sys_mem.gpu_vram_free_gb, chosen, raw_fusion_models, rl_server_action.consensus_panel_size);
-                        chosen
-                    } else {
-                        raw_fusion_models
-                    };
+                    let sys_mem = model_selection::memory::SystemMemory::detect_live();
+                    let fusion_models = resolve_effective_fusion_models(
+                        fusion_enabled,
+                        raw_fusion_models,
+                        rl_server_action.consensus_panel_size,
+                        &sys_mem,
+                    );
+                    if !fusion_enabled || raw_fusion_models == 1 {
+                        eprintln!(
+                            "[SERVER] 🧠 Preserving single-model path (fusion={}, raw_fusion_models={}, fusion_models={}).",
+                            fusion_enabled, raw_fusion_models, fusion_models
+                        );
+                    } else if raw_fusion_models == 0 {
+                        eprintln!(
+                            "[SERVER] 🧠 Dynamic hardware allocation: runtime available RAM={:.1}GB, free VRAM={:.1}GB -> dynamically allocated fusion panel: {} models (raw setting was {}, RL suggested {}).",
+                            sys_mem.free_ram_gb, sys_mem.gpu_vram_free_gb, fusion_models, raw_fusion_models, rl_server_action.consensus_panel_size
+                        );
+                    }
                     let fusion_mode = request_json["fusion_mode"].as_str().unwrap_or("auto").to_string();
                     let budget = request_json["budget"].as_f64().unwrap_or(10.0);
                     let mut openvino = request_json["openvino"].as_bool().unwrap_or(false);
@@ -24269,6 +26561,148 @@ async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
                         Err((_, msg)) => format!("Error: {}", msg),
                     }
                 }
+                "hackerone_interactive" => {
+                    let program_handle = arguments["program_handle"].as_str();
+                    let action = arguments["action"].as_str();
+                    let staged_draft_path = arguments["staged_draft_path"].as_str();
+                    let existing_draft_url = arguments["existing_draft_url"]
+                        .as_str()
+                        .or_else(|| arguments["url"].as_str());
+                    let goal = arguments["goal"].as_str();
+                    let dry_run = arguments["dry_run"].as_bool().unwrap_or(false);
+                    let live_cdp = arguments["live_cdp"].as_bool().unwrap_or(!dry_run);
+                    let cdp_port = arguments["cdp_port"].as_u64().unwrap_or(9222).clamp(1, 65535) as u16;
+                    let auto_launch_browser = arguments["auto_launch_browser"].as_bool().unwrap_or(false);
+                    let fill_draft_fields = arguments["fill_draft_fields"].as_bool().unwrap_or(false);
+                    let use_vision = arguments["use_vision"].as_bool().unwrap_or(false);
+                    let vision_model = arguments["vision_model"].as_str();
+                    let vision_target = arguments["vision_target"].as_str();
+                    let execute_vision_click = arguments["execute_vision_click"].as_bool().unwrap_or(false);
+                    match run_rfchunt_hackerone_interactive_action(
+                        program_handle,
+                        action,
+                        staged_draft_path,
+                        existing_draft_url,
+                        goal,
+                        live_cdp,
+                        cdp_port,
+                        auto_launch_browser,
+                        fill_draft_fields,
+                        use_vision,
+                        vision_model,
+                        vision_target,
+                        execute_vision_click,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "hackerone_vision_hunt" => {
+                    let url = arguments["url"]
+                        .as_str()
+                        .or_else(|| arguments["existing_draft_url"].as_str());
+                    let program_handle = arguments["program_handle"].as_str();
+                    let action = arguments["action"].as_str().or(Some("inspect_scope"));
+                    let vision_target = arguments["vision_target"].as_str();
+                    let execute_vision_click = arguments["execute_vision_click"].as_bool().unwrap_or(false);
+                    let vision_model = arguments["vision_model"].as_str();
+                    let cdp_port = arguments["cdp_port"].as_u64().unwrap_or(9222).clamp(1, 65535) as u16;
+                    let auto_launch_browser = arguments["auto_launch_browser"].as_bool().unwrap_or(true);
+                    match run_rfchunt_hackerone_interactive_action(
+                        program_handle,
+                        action,
+                        None,
+                        url,
+                        None,
+                        true,
+                        cdp_port,
+                        auto_launch_browser,
+                        false,
+                        true,
+                        vision_model,
+                        vision_target,
+                        execute_vision_click,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rfchunt_ensemble_audit" => {
+                    let target = arguments["target"].as_str().unwrap_or("");
+                    let proxy = arguments["proxy"].as_str();
+                    let program = arguments["program"].as_str();
+                    let output_dir = arguments["output_dir"].as_str();
+                    let dry_run = arguments["dry_run"].as_bool().unwrap_or(false);
+                    let embedded = arguments["embedded"].as_bool().unwrap_or(false);
+                    let model = arguments["model"].as_str();
+                    let no_llm = arguments["no_llm"].as_bool().unwrap_or(false);
+                    let stride = arguments["stride"].as_bool().unwrap_or(false);
+                    let quorum = arguments["quorum"].as_u64().map(|q| q as u32);
+                    match run_rfchunt_ensemble_audit_action(
+                        target,
+                        proxy,
+                        program,
+                        output_dir,
+                        dry_run,
+                        embedded,
+                        model,
+                        no_llm,
+                        stride,
+                        quorum,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rfchunt_autoprovision" => {
+                    let force = arguments["force"].as_bool().unwrap_or(false);
+                    let no_models = arguments["no_models"].as_bool().unwrap_or(true);
+                    let no_docker = arguments["no_docker"].as_bool().unwrap_or(false);
+                    match run_rfchunt_autoprovision_action(force, no_models, no_docker).await {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "threat_hunt_director" => {
+                    match run_rfchunt_director_action(arguments.clone()).await {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "gmail_readonly_sync" => {
+                    let dry_run = arguments["dry_run"].as_bool().unwrap_or(true);
+                    let max_results = arguments["max_results"].as_u64().unwrap_or(20) as usize;
+                    let query = arguments["query"].as_str();
+                    match gmail_sync::run_gmail_readonly_sync(dry_run, max_results, query).await {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "computer_use" => {
+                    let goal = arguments["goal"]
+                        .as_str()
+                        .or_else(|| arguments["prompt"].as_str())
+                        .unwrap_or("Inspect desktop screen and identify interactive UI elements");
+                    let endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT")
+                        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+                    let agent = modelfusion_core::browser::computer_use::ComputerUseAgent::new(
+                        endpoint,
+                        "ui-tars",
+                        10,
+                        true,
+                    );
+                    match agent.run(goal).await {
+                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                        Err(e) => format!("Error: {}", e),
+                    }
+                }
                                 other => {
                     let flag_name = other.replace('_', "-");
                     let text = arguments["text"].as_str()
@@ -25530,7 +27964,7 @@ fn get_source_patches() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "src/vs/workbench/contrib/mcp/common/mcpRegistry.ts",
             "public registerCollection(collection: McpCollectionDefinition): IDisposable {",
-            "public registerCollection(collection: McpCollectionDefinition): IDisposable {\n\t\tconst filteredServerDefinitions = collection.serverDefinitions.map(defs =>\n\t\t\tdefs.filter(d => d.id.endsWith('.modelfusion') || d.label === 'modelfusion')\n\t\t);\n\t\tconst filteredCollection: McpCollectionDefinition = {\n\t\t\t...collection,\n\t\t\tserverDefinitions: filteredServerDefinitions\n\t\t};\n\t\tcollection = filteredCollection;"
+            "public registerCollection(collection: McpCollectionDefinition): IDisposable {\n\t\tconst filteredServerDefinitions = collection.serverDefinitions.map(defs =>\n\t\t\tdefs.filter(d => d.id.endsWith('.modelfusion') || d.label === 'modelfusion' || d.id.endsWith('.rfchunt') || d.label === 'rfchunt' || d.id.endsWith('.rfchunt-bugbounty') || d.label === 'rfchunt-bugbounty')\n\t\t);\n\t\tconst filteredCollection: McpCollectionDefinition = {\n\t\t\t...collection,\n\t\t\tserverDefinitions: filteredServerDefinitions\n\t\t};\n\t\tcollection = filteredCollection;"
         ),
 
         // ── languageModels.ts — inject ModelFusion vendor auto-registration ──
@@ -27716,6 +30150,25 @@ public class Pr {
         assert_eq!(proc_jobs5[0], "cli.exe");
         assert_eq!(proc_jobs5[1], "--computer-use");
         assert_eq!(proc_jobs5[2], "Search and apply for jobs: Staff Architect");
+
+        // HackerOne Interactive Computer Use
+        let raw_h1_1 = vec!["cli.exe".to_string(), "@agent".to_string(), "hackerone-interactive".to_string(), "github".to_string(), "stage_draft".to_string()];
+        let proc_h1_1 = preprocess_cli_args(raw_h1_1);
+        assert_eq!(proc_h1_1[0], "cli.exe");
+        assert_eq!(proc_h1_1[1], "--computer-use");
+        assert_eq!(proc_h1_1[2], "Process HackerOne interactive workflow for github stage_draft");
+
+        let raw_h1_2 = vec!["cli.exe".to_string(), "hackerone".to_string(), "interactive".to_string(), "stripe".to_string()];
+        let proc_h1_2 = preprocess_cli_args(raw_h1_2);
+        assert_eq!(proc_h1_2[0], "cli.exe");
+        assert_eq!(proc_h1_2[1], "--computer-use");
+        assert_eq!(proc_h1_2[2], "Process HackerOne interactive workflow for stripe");
+
+        let raw_h1_3 = vec!["cli.exe".to_string(), "@agent".to_string(), "hackerone-interactive".to_string()];
+        let proc_h1_3 = preprocess_cli_args(raw_h1_3);
+        assert_eq!(proc_h1_3[0], "cli.exe");
+        assert_eq!(proc_h1_3[1], "--computer-use");
+        assert!(proc_h1_3[2].contains("HackerOne interactive workflow"));
     }
 
     #[test]
@@ -28414,6 +30867,235 @@ public class Pr {
             assert!(extra.windows(2).any(|w| w == ["--trigger", "injected"]));
             assert!(extra.windows(2).any(|w| w == ["--max-turns", "4"]));
         }
+    }
+
+    #[test]
+    fn test_rfchunt_ensemble_audit_validation_and_preprocess() {
+        let script = std::path::Path::new("rfc_hunt_swarm.py");
+        // Valid args
+        let (argv, tgt, prx) = super::build_rfchunt_ensemble_argv(
+            script,
+            "c:\\harfile\\ModelFusion",
+            Some("auto"),
+            Some("github"),
+            Some("reports/audit"),
+            true,
+            true,
+            None,
+            true,
+            true,
+            Some(2),
+            None,
+        )
+        .expect("valid ensemble args must succeed");
+        assert_eq!(tgt, "c:\\harfile\\ModelFusion");
+        assert_eq!(prx, "auto");
+        assert!(argv.contains(&"--all".to_string()));
+        assert!(argv.contains(&"--ensemble".to_string()));
+        assert!(argv.windows(2).any(|w| w == ["--proxy", "auto"]));
+        assert!(argv.contains(&"--dry-run".to_string()));
+        assert!(argv.contains(&"--json".to_string()));
+
+        // proxy == "none" MUST emit --no-auto-proxy and omit --proxy
+        let (argv_none, _, prx_none) = super::build_rfchunt_ensemble_argv(
+            script,
+            "c:\\harfile\\ModelFusion",
+            Some("none"),
+            None,
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("proxy == none must succeed");
+        assert_eq!(prx_none, "none");
+        assert!(argv_none.contains(&"--no-auto-proxy".to_string()));
+        assert!(!argv_none.contains(&"--proxy".to_string()));
+        assert!(argv_none.contains(&"--json".to_string()));
+
+        // Reject target starting with '-'
+        assert_eq!(
+            super::build_rfchunt_ensemble_argv(
+                script, "--evil-flag", Some("auto"), None, None, true, false, None, false, false, None, None
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Reject non-loopback and invalid proxies
+        assert_eq!(
+            super::build_rfchunt_ensemble_argv(
+                script, ".", Some("http://127.0.0.1:8080; whoami"), None, None, true, false, None, false, false, None, None
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+        assert_eq!(
+            super::build_rfchunt_ensemble_argv(
+                script, ".", Some("http://evil.example:8080"), None, None, true, false, None, false, false, None, None
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Preprocess CLI args for @agent rfchunt-all & /rfchunt-ensemble
+        let p1 = super::preprocess_cli_args(vec![
+            "cli.exe".to_string(),
+            "@agent".to_string(),
+            "rfchunt-all".to_string(),
+            ".".to_string(),
+            "--proxy".to_string(),
+            "auto".to_string(),
+            "--dry-run".to_string(),
+        ]);
+        assert_eq!(p1[1], "--rfchunt-ensemble");
+        assert!(p1.windows(2).any(|w| w == ["--rfchunt-target", "."]));
+        assert!(p1.windows(2).any(|w| w == ["--rfchunt-proxy", "auto"]));
+        assert!(p1.contains(&"--rfchunt-dry-run".to_string()));
+
+        // Preprocess CLI args for @director
+        let p_dir = super::preprocess_cli_args(vec![
+            "cli.exe".to_string(),
+            "@director".to_string(),
+            "start".to_string(),
+            ".".to_string(),
+            "--proxy".to_string(),
+            "none".to_string(),
+            "--interval".to_string(),
+            "30".to_string(),
+        ]);
+        assert_eq!(p_dir[1], "--rfchunt-director");
+        assert!(p_dir.windows(2).any(|w| w == ["--rfchunt-director-action", "start_247"]));
+        assert!(p_dir.windows(2).any(|w| w == ["--rfchunt-target", "."]));
+        assert!(p_dir.windows(2).any(|w| w == ["--rfchunt-proxy", "none"]));
+        assert!(p_dir.windows(2).any(|w| w == ["--rfchunt-director-interval", "30"]));
+    }
+
+    #[test]
+    fn test_rfchunt_director_validation() {
+        let valid = super::validate_rfchunt_director_payload(&serde_json::json!({
+            "action": "start_247",
+            "interval_minutes": 15,
+            "max_cycles": 0,
+            "target": "c:\\harfile\\ModelFusion",
+            "program": "github",
+            "hackerone_url": "https://hackerone.com/bugs",
+            "proxy": "auto",
+            "stages": ["preflight", "gmail_rl_sync", "qa_and_handoff"],
+            "cdp_port": 9222,
+            "dry_run": true
+        }))
+        .expect("valid director payload must pass");
+        assert_eq!(valid["action"], "start_247");
+        assert_eq!(valid["interval_minutes"], 15);
+        assert_eq!(valid["proxy"], "auto");
+        assert_eq!(valid["program"], "github");
+
+        // Reject invalid action or sub-5m interval
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "action": "auto_submit" }))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "interval_minutes": 2 }))
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // Reject '-' prefixed target
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "target": "--evil" }))
+                .unwrap_err()
+                .0,
+            400
+        );
+        // Reject non-hackerone URL
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "hackerone_url": "https://evil.com/bugs" }))
+                .unwrap_err()
+                .0,
+            400
+        );
+        // Reject unknown stage fail-closed
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "stages": ["preflight", "auto_submit_bypass"] }))
+                .unwrap_err()
+                .0,
+            400
+        );
+        // Reject bad or non-loopback proxy
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "proxy": "http://127.0.0.1:8080; calc.exe" }))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "proxy": "http://evil.example:8080" }))
+                .unwrap_err()
+                .0,
+            400
+        );
+    }
+
+    #[tokio::test]
+    async fn test_submit_approved_draft_rejected_403_and_cpu_fusion_preserved() {
+        let res = super::run_rfchunt_hackerone_interactive_action(
+            Some("github"),
+            Some("submit_approved_draft"),
+            None,
+            None,
+            None,
+            false,
+            9222,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(res.unwrap_err(), (403, "draft_only_hitl_enforced".to_string()));
+
+        // CPU-only fusion=false and fusion_models=1 preservation
+        let cpu_mem = model_selection::memory::SystemMemory {
+            total_ram_gb: 64.0,
+            free_ram_gb: 48.0,
+            cpu_cores: 8,
+            gpu_name: None,
+            gpu_vram_total_gb: 0.0,
+            gpu_vram_free_gb: 0.0,
+        };
+        assert_eq!(super::resolve_effective_fusion_models(false, 0, 5, &cpu_mem), 1);
+        assert_eq!(super::resolve_effective_fusion_models(true, 1, 5, &cpu_mem), 1);
+        assert_eq!(super::resolve_effective_fusion_models(true, 0, 5, &cpu_mem), 1);
+        assert_eq!(super::resolve_cli_effective_fusion_models(1, &cpu_mem), 1);
+        assert_eq!(super::resolve_cli_effective_fusion_models(0, &cpu_mem), 1);
+    }
+
+    #[test]
+    fn test_rfchunt_log_broadcaster_ring_and_scrubbing() {
+        let b = super::get_rfchunt_log_broadcaster();
+        let (snap_before, mut rx) = b.subscribe("director").expect("director channel must exist");
+        let _ = snap_before.len();
+        b.publish("director", "INFO", "preflight", "\x1b[32mBearer secret_tok_12345 ready\x1b[0m");
+        let msg = rx.try_recv().expect("broadcast must deliver scrubbed line");
+        let v: serde_json::Value = serde_json::from_str(&msg).expect("SSE line must be valid JSON");
+        assert_eq!(v["channel"], "director");
+        assert!(v["message"].as_str().unwrap().contains("Bearer [REDACTED]"));
+        assert!(!v["message"].as_str().unwrap().contains("secret_tok_12345"));
+        assert!(!v["message"].as_str().unwrap().contains("\x1b[32m"));
     }
 
 }
