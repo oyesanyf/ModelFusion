@@ -374,7 +374,14 @@ async fn select_or_create_hackerone_target(
 
     if let Some(mut tab) = existing {
         let _ = cdp.activate_target(&tab.id).await;
-        if tab.url.trim_end_matches('/') != target_url.trim_end_matches('/') {
+        let same_target = if target_url.contains('?') {
+            tab.url.trim_end_matches('/') == target_url.trim_end_matches('/')
+        } else {
+            let tab_base = tab.url.split('?').next().unwrap_or(&tab.url).trim_end_matches('/');
+            let want_base = target_url.trim_end_matches('/');
+            tab_base.eq_ignore_ascii_case(want_base)
+        };
+        if !same_target {
             cdp.navigate(&tab, target_url).await?;
             tab.url = target_url.to_string();
         }
@@ -390,10 +397,13 @@ async fn wait_for_page_ready(cdp: &CdpClient, target: &TargetInfo) {
     let probe_js = r#"(() => {
         const rs = document.readyState || '';
         const len = (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0;
-        return { readyState: rs, bodyLen: len };
+        const hasContent = Boolean(
+            document.querySelector('a[href*="/reports/"], input[type="password"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile, table tbody tr, textarea[name*="vulnerability_information"]')
+        );
+        return { readyState: rs, bodyLen: len, hasContent };
     })()"#;
 
-    for _ in 0..10 {
+    for _ in 0..14 {
         if let Ok(res) = cdp.evaluate(target, probe_js).await {
             let val = res.get("value").unwrap_or(&res);
             let rs = val
@@ -401,7 +411,11 @@ async fn wait_for_page_ready(cdp: &CdpClient, target: &TargetInfo) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let len = val.get("bodyLen").and_then(|v| v.as_u64()).unwrap_or(0);
-            if rs == "complete" && len > 20 {
+            let has_content = val
+                .get("hasContent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if rs == "complete" && (has_content || len > 350) {
                 break;
             }
         }
@@ -470,6 +484,20 @@ pub async fn run_live_hackerone_cdp_workflow(
                 row_summary: rowText
             });
         });
+        if (visibleReports.length < 25) {
+            for (const m of bodyText.matchAll(/#(\d{6,8})\s+([^\n]{8,180})/g)) {
+                if (visibleReports.length >= 25) break;
+                const id = m[1];
+                if (seenReportKeys.has(id)) continue;
+                seenReportKeys.add(id);
+                visibleReports.push({
+                    id,
+                    url: 'https://hackerone.com/reports/' + id,
+                    title: ('#' + id + ' ' + m[2]).trim(),
+                    row_summary: m[2].trim()
+                });
+            }
+        }
 
         // Scope items (/<handle>)
         const scopeItems = [];

@@ -1272,10 +1272,30 @@ async function startHunt247Daemon(options = {}) {
   };
   fs.writeFileSync(paths.pidFile, JSON.stringify(stateObj, null, 2) + '\n', 'utf8');
 
+  // Verify the spawned process stays alive for 2s so immediate crashes surface directly in Chat
+  await new Promise((r) => setTimeout(r, 2000));
+  const aliveAfterStart = Boolean(child && child.pid && isProcessAlive(child.pid));
+  if (!aliveAfterStart) {
+    let errLog = '';
+    try {
+      if (fs.existsSync(paths.logFile)) {
+        errLog = fs.readFileSync(paths.logFile, 'utf8').slice(-1800).trim();
+      }
+    } catch (_) {}
+    const failMd = [
+      '### ❌ HugOS IDE · `@hunt247` Exited Immediately After Launch',
+      '',
+      `- **PID:** \`${child.pid}\` (no longer running after 2s)`,
+      `- **Log File:** \`${paths.logFile}\``,
+      errLog ? `\n\`\`\`text\n${errLog}\n\`\`\`` : '',
+    ].filter(Boolean).join('\n');
+    return Object.assign({ status: 'exited_early', alive: false, log_tail: errLog, markdown: failMd }, stateObj);
+  }
+
   const md = [
     '### 🛰️ HugOS IDE · 24/7 Autonomous Bug Bounty Hunter Started (`@hunt247`)',
     '',
-    `- **PID:** \`${child.pid}\` (detached background daemon, \`shell: false\`)`,
+    `- **PID:** \`${child.pid}\` (verified alive, detached background daemon, \`shell: false\`)`,
     `- **Log File:** \`${paths.logFile}\``,
     `- **Ready Drafts Index:** \`${paths.readyMd}\``,
     `- **Profile Dir:** \`${paths.profileDir}\``,
@@ -1284,10 +1304,10 @@ async function startHunt247Daemon(options = {}) {
     '- Stages drafts only — **never** clicks Submit Report automatically.',
     '- **Never** bypasses Cloudflare Turnstile, CAPTCHA, 2FA, or Login prompts.',
     '',
-    '**Control Commands:** `@hunt247 /status` · `@hunt247 /stop` · `@hunt247 /inbox` · `@hunt247 /schedule`',
+    '**Control Commands:** `@hunt247 /status` · `@hunt247 /stop` · `@hunt247 /inbox` · `@hunt247 /vision <url>` · `@hunt247 /gmail` · `@hunt247 /schedule`',
   ].join('\n');
 
-  return Object.assign({ status: 'started', markdown: md }, stateObj);
+  return Object.assign({ status: 'started', alive: true, markdown: md }, stateObj);
 }
 
 function stopHunt247Daemon(options = {}) {
@@ -1411,6 +1431,109 @@ async function manageHunt247ScheduleAsync(install, options = {}) {
   };
 }
 
+async function runGmailHackerOneSyncAsync(options = {}) {
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+  const maxMessages = Math.max(1, Math.min(100, Number(options.maxMessages || 30)));
+  const dryRun = Boolean(options.dryRun);
+  const cdpPort = Number(options.cdpPort || 9222);
+
+  // Check read-only whether a Gmail tab is open in the local CDP browser
+  let openGmailTabs = [];
+  try {
+    openGmailTabs = await new Promise((resolve) => {
+      const req = http.get(
+        { host: '127.0.0.1', port: cdpPort, path: '/json/list', timeout: 2500 },
+        (res) => {
+          let raw = '';
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => {
+            try {
+              const arr = JSON.parse(raw);
+              const tabs = (Array.isArray(arr) ? arr : [])
+                .filter((t) => t && t.type === 'page' && /mail\.google\.com/i.test(String(t.url || '')))
+                .map((t) => ({ title: String(t.title || ''), url: String(t.url || '') }));
+              resolve(tabs);
+            } catch (_) {
+              resolve([]);
+            }
+          });
+        }
+      );
+      req.on('error', () => resolve([]));
+      req.on('timeout', () => { req.destroy(); resolve([]); });
+    });
+  } catch (_) {}
+
+  const pySnippet = [
+    'import json, sys',
+    'from pathlib import Path',
+    'root = Path(sys.argv[1])',
+    'dry = sys.argv[2] == "1"',
+    'max_m = int(sys.argv[3])',
+    'sys.path.insert(0, str(root))',
+    'from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync',
+    'res = run_pre_hunt_h1_email_rl_sync(reports_dir=root / "reports", dry_run=dry, max_messages=max_m)',
+    'print("__HUGOS_GMAIL_JSON__" + json.dumps(res, default=str))',
+  ].join('\n');
+
+  const res = await spawnAsyncProcess(
+    pythonExe,
+    ['-c', pySnippet, rfchuntRoot, dryRun ? '1' : '0', String(maxMessages)],
+    rfchuntRoot,
+    Object.assign({}, process.env, {
+      PYTHONPATH: rfchuntRoot,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUNBUFFERED: '1',
+    }),
+    Number(options.timeoutMs || 90000)
+  );
+
+  let parsed = null;
+  const stdoutStr = String(res.stdout || '');
+  const markerIdx = stdoutStr.lastIndexOf('__HUGOS_GMAIL_JSON__');
+  if (markerIdx !== -1) {
+    try {
+      parsed = JSON.parse(stdoutStr.slice(markerIdx + '__HUGOS_GMAIL_JSON__'.length).trim());
+    } catch (_) {}
+  }
+
+  const invitesCount = parsed ? Number(parsed.private_invitations_count || 0) : 0;
+  const newInvites = parsed && Array.isArray(parsed.new_private_invitations) ? parsed.new_private_invitations : [];
+  const eventsParsed = parsed ? Number(parsed.events_parsed || 0) : 0;
+  const newEvents = parsed ? Number(parsed.new_events_ingested || 0) : 0;
+  const srcMode = (parsed && parsed.source_mode) || 'auto';
+  const syncStatus = (parsed && parsed.status) || (res.status === 0 ? 'ok' : 'error');
+
+  const lines = [
+    '### 📧 HugOS IDE · Read-Only Gmail & HackerOne Triage RL Sync',
+    '',
+    `- **Status:** \`${syncStatus}\` (source: \`${srcMode}\`, strictly read-only)`,
+    `- **Open Gmail CDP Tab (\`:${cdpPort}\`):** ${openGmailTabs.length > 0 ? `✅ ${openGmailTabs[0].title || 'Gmail'}` : '⚪ Not open on CDP port'}`,
+    `- **Private HackerOne Invitations:** \`${invitesCount}\` (new: \`${newInvites.length}\`)`,
+    `- **Triage Outcomes Parsed / Ingested:** \`${eventsParsed}\` / \`${newEvents}\``,
+  ];
+  if (newInvites.length > 0) {
+    lines.push('', '#### 🆕 Private Invitations Detected');
+    newInvites.slice(0, 10).forEach((inv) => {
+      const label = typeof inv === 'string' ? inv : (inv.program_handle || inv.subject || JSON.stringify(inv));
+      lines.push(`- ${label}`);
+    });
+  }
+  if (res.status !== 0 && res.stderr) {
+    lines.push('', '```text', String(res.stderr).slice(-800).trim(), '```');
+  }
+  lines.push('', '**Read-Only Invariant:** Never sends, archives, modifies, or deletes any email; scrubs secrets/PII before saving RL calibration state.');
+
+  return {
+    status: res.status === 0 ? 'ok' : 'error',
+    exit_code: res.status,
+    sync_result: parsed,
+    open_gmail_tabs: openGmailTabs,
+    markdown: lines.join('\n'),
+  };
+}
+
 module.exports = {
   VALID_ACTIONS,
   HITL_INVARIANTS,
@@ -1439,4 +1562,5 @@ module.exports = {
   stopHunt247Daemon,
   runHunt247OnceAsync,
   manageHunt247ScheduleAsync,
+  runGmailHackerOneSyncAsync,
 };

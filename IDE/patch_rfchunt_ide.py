@@ -129,13 +129,20 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'createChatParticipant("hugos.hackerone"' in content
         and 'createChatParticipant("hugos.hunt247"' in content
         and 'runHackerOneVisionUrlHunt' in content
+        and 'runGmailHackerOneSyncAsync' in content
     ):
         return content, False
 
-    reg_pat = re.compile(
-        r"((?P<vs>[A-Za-z_$][\w$]*)\.lm\.registerMcpServerDefinitionProvider\(\s*['\"]modelfusion['\"]\s*,\s*[^)]+\)\s*;)"
+    old_block_pat = re.compile(
+        r"((?P<vs>[A-Za-z_$][\w$]*)\.lm\.registerMcpServerDefinitionProvider\(\s*['\"]modelfusion['\"]\s*,\s*[^)]+\)\s*;)\s*try\s*\{\s*if\s*\(!globalThis\.__hugosRfcHuntParticipantsRegistered[\s\S]*?catch\s*\(_rfPartErr\)\s*\{\s*\}",
+        re.MULTILINE,
     )
-    m = reg_pat.search(content)
+    m = old_block_pat.search(content)
+    if not m:
+        reg_pat = re.compile(
+            r"((?P<vs>[A-Za-z_$][\w$]*)\.lm\.registerMcpServerDefinitionProvider\(\s*['\"]modelfusion['\"]\s*,\s*[^)]+\)\s*;)"
+        )
+        m = reg_pat.search(content)
     if not m:
         return content, False
 
@@ -159,6 +166,15 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                return {{ metadata: {{ command: cmd, status: \"error\" }} }};\n"
         f"              }}\n"
         f"              try {{\n"
+        f"                if (cmd === \"gmail\" || /^gmail\\b/i.test(prompt)) {{\n"
+        f"                  stream.progress(\"Running strictly read-only Gmail & HackerOne Triage RL sync...\");\n"
+        f"                  const res = await _bridge.runGmailHackerOneSyncAsync({{\n"
+        f"                    dryRun: /--dry-run\\b/i.test(prompt),\n"
+        f"                    cdpPort: 9222,\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: \"gmail\", status: res.status }} }};\n"
+        f"                }}\n"
         f"                if (\n"
         f"                  cmd === \"vision\" ||\n"
         f"                  (/\\bvision\\b/i.test(prompt) && /https:\\/\\/(?:www\\.)?hackerone\\.com\\//i.test(prompt))\n"
@@ -443,6 +459,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "rfchunt-ensemble", "description": "Run RFCHunt --all --ensemble --proxy multi-engine security audit"},
         {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
         {"name": "vision", "description": "Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)"},
+        {"name": "gmail", "description": "Read-only sync of Gmail HackerOne private invites & triage RL outcomes"},
         {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
     ]
 
@@ -453,6 +470,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "once", "description": "Run one full end-to-end autonomous hunt cycle (supports --dry-run)"},
         {"name": "inbox", "description": "Open/attach live CDP (:9222) HackerOne Inbox and list ready drafts"},
         {"name": "vision", "description": "Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)"},
+        {"name": "gmail", "description": "Read-only sync of Gmail HackerOne private invites & triage RL outcomes"},
         {"name": "schedule", "description": "Install Windows Task Scheduler 24/7 background hunt job"},
         {"name": "unschedule", "description": "Remove Windows Task Scheduler 24/7 background hunt job"},
     ]
