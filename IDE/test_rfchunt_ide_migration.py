@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
 IDE/test_rfchunt_ide_migration.py
-Verifies HugOS IDE RFCHunt MCP & HackerOne Interactive Computer Use migration:
+Verifies HugOS IDE RFCHunt MCP & Threat Hunt Director migration:
   1. `IDE/patch_rfchunt_ide.py`: workbench mcpRegistry allowlist (minified + unminified),
-     extension.js McpStdioServerDefinition injection, package.json @rfchunt/@hackerone registration,
-     user mcp.json generation, and node --check syntax validation.
-  2. `IDE/rfchunt_ide_bridge.js`: live JSON-RPC stdio call to `c:\\harfile\\rfchunt\\bugbounty_mcp_server.py`,
-     HackerOne goal parsing, Turnstile/CAPTCHA HITL pause detection, `poc_verified` submit lock,
-     and Markdown rendering for HugOS IDE Chat Panel.
+     extension.js McpStdioServerDefinition + DirectorLogRouter injection, package.json
+     @rfchunt/@hackerone/@hunt247/@director registration (without deprecated /schedule or
+     submit_approved_draft), user mcp.json generation, and node --check syntax validation.
+  2. `IDE/director_orchestrator.js` + `IDE/director_log_router.js`: presence and sync in
+     `IDE/build_msi.ps1` and `IDE/patch_rfchunt_ide.py`, plus 3 sibling OutputChannels
+     (`ModelFusion Director`, `rfchunt`, `rfchunt Provisioning` alongside `ModelFusion Server`).
+  3. `IDE/rfchunt_ide_bridge.js`: live JSON-RPC stdio call to `c:\\harfile\\rfchunt\\bugbounty_mcp_server.py`,
+     HackerOne goal parsing, Turnstile/CAPTCHA HITL pause detection, unconditional Draft-Only HITL
+     (`submission_allowed === false`, rejecting `submit_approved_draft`), and Director orchestration.
 """
 
 from __future__ import annotations
@@ -75,7 +79,10 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
             encoding="utf-8",
         )
         (ext_dir / "dist" / "extension.js").write_text(
-            'function provide(){return [new vs.McpStdioServerDefinition("modelfusion","cliide.exe",["--mcp"])];}\n'
+            'function provide(){\n'
+            '  const serverDef = new vs.McpStdioServerDefinition("modelfusion","cliide.exe",["--mcp"]);\n'
+            '  return [serverDef];\n'
+            '}\n'
             'function reg(){this.disposable = import_vscode41.lm.registerMcpServerDefinitionProvider("modelfusion", provider);}\n',
             encoding="utf-8",
         )
@@ -87,17 +94,30 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert stats["extension_patched"] == 1, stats
         assert stats["bridge_copied"] == 1, stats
         assert (ext_dir / "dist" / "rfchunt_ide_bridge.js").is_file()
+        assert (ext_dir / "dist" / "director_orchestrator.js").is_file()
+        assert (ext_dir / "dist" / "director_log_router.js").is_file()
 
         patched_ext_js = (ext_dir / "dist" / "extension.js").read_text(encoding="utf-8")
         assert 'createChatParticipant("hugos.rfchunt"' in patched_ext_js
         assert 'createChatParticipant("hugos.hackerone"' in patched_ext_js
         assert 'createChatParticipant("hugos.hunt247"' in patched_ext_js
+        assert 'createChatParticipant("hugos.director"' in patched_ext_js
+        assert 'createOutputChannel("HugOS Hunt247")' not in patched_ext_js
+        assert "HugOS Hunt247 Live" not in patched_ext_js
+        assert "director_log_router.js" in patched_ext_js
+        assert "hugos.director.showLogs" in patched_ext_js
+        assert "controlDirectorDaemonAsync" in patched_ext_js
+        assert ".autoprovision.lock" in patched_ext_js
+        assert "--json-stream" in patched_ext_js
+        assert "submit_approved_draft" not in patched_ext_js
+        assert "manageHunt247ScheduleAsync" not in patched_ext_js
         assert "runRfcHuntAutoProvisionAsync" in patched_ext_js
         assert "runRfcHuntAllEnsembleProxyAsync" in patched_ext_js
         assert "startHunt247Daemon" in patched_ext_js
         assert "runHackerOneVisionUrlHunt" in patched_ext_js
+        assert "runThreatHuntDirectorAsync" in patched_ext_js
 
-        # Also verify idempotency when MCP provider was already patched but participants were not
+        # Also verify idempotency when MCP provider was already patched with legacy output channel/commands
         already_mcp_only = (
             'const serverDef = new vscode90.McpStdioServerDefinition("ModelFusion", cliPath, []);\n'
             'const _hugosMcpDefs = [serverDef]; // rfchunt-bugbounty bugbounty_mcp_server.py autoprovision.py\n'
@@ -108,14 +128,34 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert 'createChatParticipant("hugos.rfchunt"' in patched_2
         assert 'createChatParticipant("hugos.hackerone"' in patched_2
         assert 'createChatParticipant("hugos.hunt247"' in patched_2
+        assert 'createChatParticipant("hugos.director"' in patched_2
+        assert "director_log_router.js" in patched_2
+        assert 'createOutputChannel("HugOS Hunt247")' not in patched_2
         patched_3, chg_3 = p.patch_extension_mcp_provider_content(patched_2, Path(r"c:\harfile\rfchunt"))
         assert chg_3 is False and patched_3 == patched_2
+
+        # Verify deprecated /schedule, /unschedule, /247 (on director), and submit_approved_draft are stripped
+        pkg_with_deprecated = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
+        for xp in pkg_with_deprecated["contributes"]["chatParticipants"]:
+            if xp.get("id") == "hugos.hunt247":
+                xp["commands"].extend([
+                    {"name": "schedule", "description": "deprecated"},
+                    {"name": "unschedule", "description": "deprecated"},
+                    {"name": "submit_approved_draft", "description": "deprecated"},
+                ])
+            if xp.get("id") == "hugos.director":
+                xp["commands"].extend([
+                    {"name": "247", "description": "deprecated"},
+                    {"name": "schedule", "description": "deprecated"},
+                ])
+        (ext_dir / "package.json").write_text(json.dumps(pkg_with_deprecated), encoding="utf-8")
+        assert p.patch_copilot_package_json(ext_dir / "package.json") is True
 
         pkg_after = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
         p_names = {x["name"] for x in pkg_after["contributes"]["chatParticipants"]}
         p_ids = {x.get("id") for x in pkg_after["contributes"]["chatParticipants"]}
-        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names
-        assert "hugos.hunt247" in p_ids
+        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names and "director" in p_names
+        assert "hugos.hunt247" in p_ids and "hugos.director" in p_ids
         for pid in ("hugos.hackerone", "hugos.hunt247", "hugos.rfchunt"):
             pcmds = {
                 c["name"]
@@ -124,13 +164,38 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
                 for c in x.get("commands", [])
             }
             assert "vision" in pcmds, f"Missing 'vision' command on {pid}: {pcmds}"
+            assert "direct" in pcmds, f"Missing 'direct' command on {pid}: {pcmds}"
+            assert "submit_approved_draft" not in pcmds, f"Deprecated submit_approved_draft found on {pid}"
+            assert "schedule" not in pcmds and "unschedule" not in pcmds, f"Deprecated /schedule found on {pid}"
+        dir_cmds = {
+            c["name"]
+            for x in pkg_after["contributes"]["chatParticipants"]
+            if x.get("id") == "hugos.director"
+            for c in x.get("commands", [])
+        }
+        expected_dir_cmds = {"run", "start", "pause", "resume", "stop", "plan", "status"}
+        assert dir_cmds == expected_dir_cmds, f"Unexpected commands on hugos.director: {dir_cmds}"
         agent_cmds = {
             c["name"]
             for x in pkg_after["contributes"]["chatParticipants"]
             if x["name"] == "agent"
             for c in x["commands"]
         }
-        assert "hackerone-interactive" in agent_cmds and "rfchunt" in agent_cmds
+        assert "hackerone-interactive" in agent_cmds and "rfchunt" in agent_cmds and "direct" in agent_cmds
+
+        # Verify build_msi.ps1 + patch_rfchunt_ide.py sync director_orchestrator.js & director_log_router.js
+        assert (SCRIPT_DIR / "director_orchestrator.js").is_file()
+        assert (SCRIPT_DIR / "director_log_router.js").is_file()
+        build_msi_src = (SCRIPT_DIR / "build_msi.ps1").read_text(encoding="utf-8")
+        assert "director_orchestrator.js" in build_msi_src
+        assert "director_log_router.js" in build_msi_src
+        assert "patch_rfchunt_ide.py" in build_msi_src
+        patch_ide_src = (SCRIPT_DIR / "patch_rfchunt_ide.py").read_text(encoding="utf-8")
+        assert "director_orchestrator.js" in patch_ide_src
+        assert "director_log_router.js" in patch_ide_src
+        router_src = (SCRIPT_DIR / "director_log_router.js").read_text(encoding="utf-8")
+        for ch_name in ("ModelFusion Director", "rfchunt", "rfchunt Provisioning"):
+            assert ch_name in router_src, f"Missing OutputChannel {ch_name!r} in director_log_router.js"
 
         mcp_cfg = Path(td) / "User" / "mcp.json"
         assert p.ensure_ide_user_mcp_json(mcp_cfg, Path(r"c:\harfile\rfchunt")) is True
@@ -161,19 +226,51 @@ const bridge = require(process.argv[1]);
   if (res.handoff_spec.modelfusion_computer_use.captcha_bypass_allowed !== false) {
     throw new Error('captcha_bypass_allowed must be false');
   }
-  if (!res.markdown.includes('INTERACTION PAUSED') || !res.markdown.includes('Final Submit Locked')) {
-    throw new Error('markdown missing HITL pause / lock markers');
+  if (!res.markdown.includes('INTERACTION PAUSED') || !res.markdown.includes('submission_allowed: false')) {
+    throw new Error('markdown missing HITL pause / Draft-Only lock markers');
   }
 
-  // 2. Verified draft with no captcha -> submission_allowed === true
+  // 2. Draft-Only HITL enforcement: submit_approved_draft must be rejected and verified drafts keep submission_allowed === false
+  let rejectedSubmitInteractive = false;
+  try {
+    await bridge.runHackerOneInteractiveInIde({
+      programHandle: 'stripe',
+      action: 'submit_approved_draft',
+      skipLoopback: true,
+      timeoutMs: 45000,
+      draftOverride: { poc_verified: true, title: 'Verified PoC', severity_rating: 'High' }
+    });
+  } catch (err) {
+    if (/Draft-Only HITL enforced/i.test(err && err.message ? err.message : String(err))) {
+      rejectedSubmitInteractive = true;
+    }
+  }
+  if (!rejectedSubmitInteractive) throw new Error('runHackerOneInteractiveInIde must reject submit_approved_draft');
+
+  let rejectedSubmitVision = false;
+  try {
+    await bridge.runHackerOneVisionUrlHunt({
+      url: 'https://hackerone.com/stripe',
+      action: 'submit_approved_draft',
+      skipLoopback: true
+    });
+  } catch (err) {
+    if (/Draft-Only HITL enforced/i.test(err && err.message ? err.message : String(err))) {
+      rejectedSubmitVision = true;
+    }
+  }
+  if (!rejectedSubmitVision) throw new Error('runHackerOneVisionUrlHunt must reject submit_approved_draft');
+
   const res2 = await bridge.runHackerOneInteractiveInIde({
     programHandle: 'stripe',
-    action: 'submit_approved_draft',
+    action: 'stage_draft',
     skipLoopback: true,
     timeoutMs: 45000,
     draftOverride: { poc_verified: true, title: 'Verified PoC', severity_rating: 'High' }
   });
-  if (res2.submission_allowed !== true) throw new Error('verified draft without captcha should allow HITL submit');
+  if (res2.submission_allowed !== false || res2.auto_submit_forbidden !== true) {
+    throw new Error('Draft-Only HITL requires submission_allowed === false even when poc_verified === true');
+  }
 
   // 3. validateProxyArg & runRfcHuntAllEnsembleProxy (--all --ensemble --proxy)
   if (bridge.validateProxyArg('auto') !== 'auto') throw new Error('validateProxyArg auto failed');
@@ -288,17 +385,63 @@ const bridge = require(process.argv[1]);
   if (!visionMd.includes('Computer Vision Analysis (`moondream:latest`)') || !visionMd.includes('VISUAL HITL CHALLENGE DETECTED') || !visionMd.includes('(320, 96)')) {
     throw new Error('buildHitlHackerOneMarkdown missing vision analysis / coordinates / HITL badge');
   }
+
+  // 6. Threat Hunt Director (runThreatHuntDirectorAsync dry-run + fail-closed validation)
+  if (!Array.isArray(bridge.DIRECTOR_STAGES) || bridge.DIRECTOR_STAGES.length !== 7) {
+    throw new Error('DIRECTOR_STAGES must have 7 stages');
+  }
+  let rejectedBadStage = false;
+  try {
+    await bridge.runThreatHuntDirectorAsync({ target: process.argv[2], dryRun: true, stages: ['preflight', 'unknown_stage'] });
+  } catch (_) {
+    rejectedBadStage = true;
+  }
+  if (!rejectedBadStage) throw new Error('runThreatHuntDirectorAsync must reject unknown stage fail-closed');
+
+  const dirRes = await bridge.runThreatHuntDirectorAsync({
+    target: process.argv[2],
+    dryRun: true,
+    stages: ['preflight', 'gmail_rl_sync', 'hackerone_vision_cdp', 'ensemble_audit', 'qa_and_handoff'],
+  });
+  if (!dirRes || dirRes.status !== 'ok') throw new Error('director dry-run failed: ' + JSON.stringify(dirRes));
+  if (!Array.isArray(dirRes.stages_executed) || dirRes.stages_executed.length !== 5) {
+    throw new Error('director expected 5 executed stages, got: ' + (dirRes.stages_executed && dirRes.stages_executed.length));
+  }
+  if (!dirRes.markdown || !dirRes.markdown.includes('Threat Hunt Director')) {
+    throw new Error('director markdown missing header');
+  }
+  const dirStatus = bridge.getDirectorStatus();
+  if (!dirStatus || !dirStatus.has_report || !dirStatus.markdown.includes('@director')) {
+    throw new Error('getDirectorStatus missing persisted report');
+  }
   console.log('IDE_BRIDGE_OK');
 })().catch(e => { console.error(e); process.exit(1); });
 """
+    repo_root = str(SCRIPT_DIR.parent)
     res = subprocess.run(
-        ["node", "-e", node_code, str(SCRIPT_DIR / "rfchunt_ide_bridge.js")],
+        ["node", "-e", node_code, str(SCRIPT_DIR / "rfchunt_ide_bridge.js"), repo_root],
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=180,
     )
     assert res.returncode == 0 and "IDE_BRIDGE_OK" in res.stdout, f"stdout={res.stdout}\nstderr={res.stderr}"
-    print("  [PASS] IDE/rfchunt_ide_bridge.js live RFCHunt MCP stdio + HITL/CAPTCHA + poc_verified tests")
+
+    # Verify --director-json CLI entrypoint
+    cli_payload = json.dumps({"dryRun": True, "target": repo_root})
+    cli_res = subprocess.run(
+        ["node", str(SCRIPT_DIR / "rfchunt_ide_bridge.js"), "--director-json"],
+        input=cli_payload,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert cli_res.returncode == 0, f"--director-json failed: stdout={cli_res.stdout}\nstderr={cli_res.stderr}"
+    assert "__DIRECTOR_JSON__" in cli_res.stdout, f"Missing __DIRECTOR_JSON__ marker: {cli_res.stdout}"
+    json_line = cli_res.stdout.rsplit("__DIRECTOR_JSON__", 1)[1].strip().splitlines()[0]
+    parsed_cli = json.loads(json_line)
+    assert parsed_cli["status"] == "ok", parsed_cli
+    assert len(parsed_cli["stages_executed"]) == 7, parsed_cli
+    print("  [PASS] IDE/rfchunt_ide_bridge.js live RFCHunt MCP stdio + HITL/CAPTCHA + poc_verified + Director tests")
 
 
 if __name__ == "__main__":

@@ -93,18 +93,18 @@ if "%ALREADY_OPEN%"=="0" (
 
 REM -------------------------------------------------------------------------
 REM Step 2: Non-Blocking Foreground Promotion & Background Daemon Startup
-REM Spawns hidden via run_hidden.vbs after instant launch, with fast health checks
+REM Spawns CLI daemons directly in background with fast health checks
 REM on http://127.0.0.1:5000/health and fallback http://127.0.0.1:5005/health.
 REM -------------------------------------------------------------------------
 set "OLLAMA_ORIGINS=*"
 if not "%CLI_BIN%"=="" (
-    wscript.exe //B //nologo "%SCRIPT_DIR%run_hidden.vbs" "%CLI_BIN%" "--focus-browser"
-    wscript.exe //B //nologo "%SCRIPT_DIR%run_hidden.vbs" "%CLI_BIN%" "--ensure-ollama"
+    start "" /B "%CLI_BIN%" --focus-browser
+    start "" /B "%CLI_BIN%" --ensure-ollama
     curl -s -f --connect-timeout 1 --max-time 1 http://127.0.0.1:5000/health | findstr /i "modelfusion" >nul 2>&1
     if !errorlevel! neq 0 (
         curl -s -f --connect-timeout 1 --max-time 1 http://127.0.0.1:5005/health | findstr /i "modelfusion" >nul 2>&1
         if !errorlevel! neq 0 (
-            wscript.exe //B //nologo "%SCRIPT_DIR%run_hidden.vbs" "%CLI_BIN%" --server --port 5000
+            start "" /B "%CLI_BIN%" --server --port 5000
         )
     )
 )

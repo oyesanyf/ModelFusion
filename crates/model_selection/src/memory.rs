@@ -3,9 +3,20 @@
 //! Dynamically detects system resources (RAM, VRAM) and estimates model
 //! runtime memory to filter out models that cannot run on the current hardware.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use sysinfo::System;
+
+static OLLAMA_ENSURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct EnsureOllamaGuard;
+
+impl Drop for EnsureOllamaGuard {
+    fn drop(&mut self) {
+        OLLAMA_ENSURE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Helper to construct a Command with CREATE_NO_WINDOW on Windows to prevent console flashing.
 #[inline]
@@ -218,11 +229,13 @@ impl SystemMemory {
     /// >= 16GB/6GB -> 4 models;
     /// >= 8GB/3GB -> 3 models;
     /// < 8GB -> 2 models.
+    /// On CPU-only hosts (`free_vram <= 0.0`), caps auto-scaling to 1 model when logical CPU
+    /// count <= 8 (else <= 2) so CPU inference does not choke on concurrent models.
     pub fn derive_fusion_model_count(&self) -> usize {
         let free_ram = self.free_ram_gb;
         let free_vram = self.gpu_vram_free_gb;
 
-        if free_ram >= 64.0 || free_vram >= 24.0 {
+        let raw = if free_ram >= 64.0 || free_vram >= 24.0 {
             7
         } else if free_ram >= 32.0 || free_vram >= 12.0 {
             5
@@ -232,6 +245,16 @@ impl SystemMemory {
             3
         } else {
             2
+        };
+
+        if free_vram <= 0.0 {
+            if self.cpu_cores <= 8 {
+                raw.min(1)
+            } else {
+                raw.min(2)
+            }
+        } else {
+            raw
         }
     }
 
@@ -877,7 +900,7 @@ pub fn model_fits(params_billions: f64, backend: Backend, memory: &SystemMemory)
 pub fn is_ollama_responding(endpoint: &str) -> bool {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_millis(3000))
+        .timeout(std::time::Duration::from_millis(8000))
         .build()
         .unwrap_or_default();
     let url = format!("{}/api/tags", endpoint.trim_end_matches('/'));
@@ -890,6 +913,72 @@ pub fn is_ollama_responding(endpoint: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     false
+}
+
+/// Check if an `ollama.exe` (or `ollama` on Unix) process is already alive in the OS process table.
+/// Used to avoid interrupting active CPU inference when `/api/tags` responds slowly under load.
+pub fn is_ollama_process_alive() -> bool {
+    #[cfg(windows)]
+    {
+        let out = create_hidden_command("tasklist")
+            .args(["/FI", "IMAGENAME eq ollama.exe", "/NH"])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let stdout = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                return stdout.contains("ollama.exe");
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let out = create_hidden_command("pgrep")
+            .args(["-x", "ollama"])
+            .stdin(Stdio::null())
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+    }
+}
+
+fn find_ollama_binary_readonly() -> Option<std::path::PathBuf> {
+    if let Ok(output) = create_hidden_command("where")
+        .arg("ollama")
+        .stdin(Stdio::null())
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let p = std::path::PathBuf::from(line.trim());
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    let mut candidates = vec![
+        std::path::PathBuf::from("tools").join("ollama").join("ollama.exe"),
+        std::path::PathBuf::from("..").join("rfchunt").join("tools").join("ollama").join("ollama.exe"),
+        std::path::PathBuf::from(r"c:\harfile\rfchunt\tools\ollama\ollama.exe"),
+        std::path::PathBuf::from(r"c:\harfile\ModelFusion\tools\ollama\ollama.exe"),
+    ];
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("Ollama")
+                .join("ollama.exe"),
+        );
+    }
+    if let Ok(prog_files) = std::env::var("ProgramFiles") {
+        candidates.push(std::path::PathBuf::from(prog_files).join("Ollama").join("ollama.exe"));
+    }
+    candidates.push(std::path::PathBuf::from(r"C:\Program Files\Ollama\ollama.exe"));
+
+    candidates.into_iter().find(|cand| cand.is_file())
 }
 
 /// Check if Ollama is installed on the system (in PATH or common installation paths).
@@ -945,153 +1034,49 @@ pub fn is_ollama_cors_ready(endpoint: &str) -> bool {
 }
 
 /// Ensure Ollama is running. If it's not, auto-start `ollama serve` and wait for it.
+/// Never runs `taskkill` on an active `ollama.exe` process and never executes `OllamaSetup.exe`.
 pub fn ensure_ollama_running() -> Result<(), String> {
+    if OLLAMA_ENSURE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        eprintln!("🦙 [OLLAMA] ensure_ollama_running already in flight — skipping duplicate spawn.");
+        return Ok(());
+    }
+    let _in_flight_guard = EnsureOllamaGuard;
+
     let endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT")
         .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
 
     // Always guarantee OLLAMA_ORIGINS=* is injected into current process environment
     std::env::set_var("OLLAMA_ORIGINS", "*");
 
-    // First check: is it already running?
+    // First check: is it already responding?
     if is_ollama_responding(&endpoint) {
         return Ok(());
     }
 
-    // If not responding, ensure any hung/dead instances are terminated so port 11434 is immediately freed
-    #[cfg(windows)]
-    {
-        let _ = create_hidden_command("taskkill")
-            .args(["/F", "/IM", "ollama.exe", "/IM", "ollama_llama_server.exe", "/T"])
-            .output();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    // Second check: if ollama.exe is already running (busy on CPU inference!), NEVER kill/restart it.
+    if is_ollama_process_alive() {
+        eprintln!("🦙 [OLLAMA] Ollama process is alive (busy on CPU) — skipping forced kill/restart.");
+        return Ok(());
     }
 
-    // Check if Ollama is installed: PATH first, then common installation paths
-    let mut ollama_path: Option<std::path::PathBuf> = None;
+    // Read-only binary discovery across PATH, portable tools/ollama/, and standard directories
+    // (Zero Windows Registry / PATH mutation: never downloads or executes OllamaSetup.exe).
+    let ollama_path = find_ollama_binary_readonly().ok_or_else(|| {
+        "Ollama executable not found in PATH, portable tools/ollama/ollama.exe, or standard installation directories. Install Ollama manually or place portable ollama.exe in tools/ollama/.".to_string()
+    })?;
 
-    let check_installed = create_hidden_command("where")
-        .arg("ollama")
-        .output();
-
-    if let Ok(output) = check_installed {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                let p = std::path::PathBuf::from(trimmed);
-                if p.is_file() {
-                    ollama_path = Some(p);
-                    break;
-                }
-            }
-        }
-    }
-
-    if ollama_path.is_none() {
-        let mut common_candidates = Vec::new();
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            common_candidates.push(std::path::PathBuf::from(local_app_data).join("Programs").join("Ollama").join("ollama.exe"));
-        }
-        if let Ok(prog_files) = std::env::var("ProgramFiles") {
-            common_candidates.push(std::path::PathBuf::from(prog_files).join("Ollama").join("ollama.exe"));
-        }
-        common_candidates.push(std::path::PathBuf::from(r"C:\Program Files\Ollama\ollama.exe"));
-
-        for cand in common_candidates {
-            if cand.is_file() {
-                ollama_path = Some(cand);
-                break;
-            }
-        }
-    }
-
-    // If not found at all, auto-download and install silently
-    if ollama_path.is_none() {
-        eprintln!("🦙 [OLLAMA] Ollama is not installed. Downloading and installing silently (this may take a minute)...");
-        let temp_dir = std::env::temp_dir();
-        let installer_path = temp_dir.join("OllamaSetup.exe");
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(180))
-            .build()
-            .unwrap_or_default();
-        let mut downloaded_ok = false;
-        if let Ok(mut r) = client.get("https://ollama.com/download/OllamaSetup.exe").send() {
-            if r.status().is_success() {
-                if let Ok(mut f) = std::fs::File::create(&installer_path) {
-                    if std::io::copy(&mut r, &mut f).is_ok() {
-                        downloaded_ok = true;
-                    }
-                }
-            }
-        }
-
-        if downloaded_ok {
-            let status = create_hidden_command(&installer_path)
-                .args(["/SILENT", "/NORESTART"])
-                .status();
-            if let Ok(st) = status {
-                if st.success() {
-                    eprintln!("🦙 [OLLAMA] Installation complete!");
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                }
-            }
-        } else {
-            eprintln!("🦙 [OLLAMA] Failed to download Ollama installer automatically.");
-        }
-
-        // Re-check where ollama or common paths
-        if let Ok(output) = create_hidden_command("where").arg("ollama").output() {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let p = std::path::PathBuf::from(line.trim());
-                    if p.is_file() {
-                        ollama_path = Some(p);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if ollama_path.is_none() {
-            let mut post_candidates = Vec::new();
-            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-                post_candidates.push(std::path::PathBuf::from(local_app_data).join("Programs").join("Ollama").join("ollama.exe"));
-            }
-            if let Ok(prog_files) = std::env::var("ProgramFiles") {
-                post_candidates.push(std::path::PathBuf::from(prog_files).join("Ollama").join("ollama.exe"));
-            }
-            post_candidates.push(std::path::PathBuf::from(r"C:\Program Files\Ollama\ollama.exe"));
-
-            for cand in post_candidates {
-                if cand.is_file() {
-                    ollama_path = Some(cand);
-                    break;
-                }
-            }
-        }
-
-        if ollama_path.is_none() {
-            return Err("Failed to locate Ollama executable after installation. Please download it from https://ollama.com".to_string());
-        }
-    }
-
-    // Once ollama.exe exists (found or installed):
-    if let Some(ref path) = ollama_path {
-        if let Some(ollama_dir) = path.parent() {
-            let current_path = std::env::var("PATH").unwrap_or_default();
-            std::env::set_var("PATH", format!("{};{}", ollama_dir.display(), current_path));
-        }
+    if let Some(ollama_dir) = ollama_path.parent() {
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{};{}", ollama_dir.display(), current_path));
     }
 
     // Not running — start it
     eprintln!("🦙 [OLLAMA] Ollama is not running. Starting 'ollama serve' automatically...");
 
-    let ollama_exec = if let Some(ref path) = ollama_path {
-        path.to_string_lossy().to_string()
-    } else {
-        "ollama".to_string()
-    };
+    let ollama_exec = ollama_path.to_string_lossy().to_string();
 
     // Ensure OLLAMA_ORIGINS=* is active so local browsers/file origins are never rejected with 403 Forbidden
     std::env::set_var("OLLAMA_ORIGINS", "*");
@@ -2171,7 +2156,69 @@ mod tests {
 
     #[test]
     fn test_derive_fusion_model_count_tiers() {
-        let mem_64 = SystemMemory {
+        // GPU VRAM present -> full dynamic scaling tiers
+        let gpu_24 = SystemMemory {
+            total_ram_gb: 128.0,
+            free_ram_gb: 64.0,
+            cpu_cores: 16,
+            gpu_name: Some("RTX 4090".to_string()),
+            gpu_vram_total_gb: 24.0,
+            gpu_vram_free_gb: 24.0,
+        };
+        assert_eq!(gpu_24.derive_fusion_model_count(), 7);
+
+        let gpu_12 = SystemMemory {
+            total_ram_gb: 64.0,
+            free_ram_gb: 32.0,
+            cpu_cores: 16,
+            gpu_name: Some("RTX 3060".to_string()),
+            gpu_vram_total_gb: 12.0,
+            gpu_vram_free_gb: 12.0,
+        };
+        assert_eq!(gpu_12.derive_fusion_model_count(), 5);
+
+        let gpu_6 = SystemMemory {
+            total_ram_gb: 32.0,
+            free_ram_gb: 16.0,
+            cpu_cores: 8,
+            gpu_name: Some("RTX 2060".to_string()),
+            gpu_vram_total_gb: 6.0,
+            gpu_vram_free_gb: 6.0,
+        };
+        assert_eq!(gpu_6.derive_fusion_model_count(), 4);
+
+        let gpu_3 = SystemMemory {
+            total_ram_gb: 16.0,
+            free_ram_gb: 8.0,
+            cpu_cores: 4,
+            gpu_name: Some("GTX 1650".to_string()),
+            gpu_vram_total_gb: 4.0,
+            gpu_vram_free_gb: 3.0,
+        };
+        assert_eq!(gpu_3.derive_fusion_model_count(), 3);
+
+        let gpu_1 = SystemMemory {
+            total_ram_gb: 8.0,
+            free_ram_gb: 4.0,
+            cpu_cores: 2,
+            gpu_name: Some("MX450".to_string()),
+            gpu_vram_total_gb: 2.0,
+            gpu_vram_free_gb: 1.0,
+        };
+        assert_eq!(gpu_1.derive_fusion_model_count(), 2);
+
+        // CPU-only hosts (free_vram == 0.0): capped to 1 when cpu_cores <= 8, else <= 2
+        let cpu_only_8 = SystemMemory {
+            total_ram_gb: 64.0,
+            free_ram_gb: 48.0,
+            cpu_cores: 8,
+            gpu_name: None,
+            gpu_vram_total_gb: 0.0,
+            gpu_vram_free_gb: 0.0,
+        };
+        assert_eq!(cpu_only_8.derive_fusion_model_count(), 1);
+
+        let cpu_only_16 = SystemMemory {
             total_ram_gb: 128.0,
             free_ram_gb: 64.0,
             cpu_cores: 16,
@@ -2179,47 +2226,16 @@ mod tests {
             gpu_vram_total_gb: 0.0,
             gpu_vram_free_gb: 0.0,
         };
-        assert_eq!(mem_64.derive_fusion_model_count(), 7);
+        assert_eq!(cpu_only_16.derive_fusion_model_count(), 2);
+    }
 
-        let mem_32 = SystemMemory {
-            total_ram_gb: 64.0,
-            free_ram_gb: 32.0,
-            cpu_cores: 16,
-            gpu_name: None,
-            gpu_vram_total_gb: 0.0,
-            gpu_vram_free_gb: 0.0,
-        };
-        assert_eq!(mem_32.derive_fusion_model_count(), 5);
-
-        let mem_16 = SystemMemory {
-            total_ram_gb: 32.0,
-            free_ram_gb: 16.0,
-            cpu_cores: 8,
-            gpu_name: None,
-            gpu_vram_total_gb: 0.0,
-            gpu_vram_free_gb: 0.0,
-        };
-        assert_eq!(mem_16.derive_fusion_model_count(), 4);
-
-        let mem_8 = SystemMemory {
-            total_ram_gb: 16.0,
-            free_ram_gb: 8.0,
-            cpu_cores: 4,
-            gpu_name: None,
-            gpu_vram_total_gb: 0.0,
-            gpu_vram_free_gb: 0.0,
-        };
-        assert_eq!(mem_8.derive_fusion_model_count(), 3);
-
-        let mem_4 = SystemMemory {
-            total_ram_gb: 8.0,
-            free_ram_gb: 4.0,
-            cpu_cores: 2,
-            gpu_name: None,
-            gpu_vram_total_gb: 0.0,
-            gpu_vram_free_gb: 0.0,
-        };
-        assert_eq!(mem_4.derive_fusion_model_count(), 2);
+    #[test]
+    fn test_ensure_ollama_single_flight_guard() {
+        // When OLLAMA_ENSURE_IN_FLIGHT is already set, ensure_ollama_running returns Ok(()) immediately
+        assert!(!OLLAMA_ENSURE_IN_FLIGHT.swap(true, Ordering::SeqCst));
+        let res = ensure_ollama_running();
+        OLLAMA_ENSURE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        assert!(res.is_ok());
     }
 
     #[test]

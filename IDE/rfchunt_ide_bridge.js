@@ -5,11 +5,12 @@
  * HugOS IDE Native Bridge for RFCHunt MCP & HackerOne Interactive Computer Use.
  *
  * Security & Environment Invariants:
- * - Strictly `shell: false` when spawning RFCHunt stdio MCP servers (explicit argv array).
- * - Loopback-only HTTP endpoints (`127.0.0.1` / `localhost` / `::1`) for local ModelFusion calls.
+ * - Strictly `shell: false` & `windowsHide: true` when spawning RFCHunt stdio MCP servers or tools.
+ * - Loopback-only HTTP endpoints (`127.0.0.1` / `localhost` / `::1`) for local ModelFusion calls & proxies.
  * - Strict `https://hackerone.com/...` URL allowlist for HackerOne portal targets.
+ * - Unconditional Draft-Only HITL (`submission_allowed: false`, `auto_submit_forbidden: true`, zero `submit_approved_draft`).
  * - Never bypasses Cloudflare Turnstile, CAPTCHA, 2FA, or login prompts (always pauses for HITL).
- * - Enforces `poc_verified === true` gate and 1-2 verified reports/day pacing before final submission.
+ * - Strictly read-only Gmail sync (delegates to `art_sync_gmail_hackerone_rl` / `/api/rfchunt/gmail-sync`).
  * - Zero Windows Registry or system PATH mutations (process-scoped env only).
  */
 
@@ -18,30 +19,58 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const { spawn, spawnSync } = require('child_process');
+const {
+  StreamLineSplitter,
+  formatCompactDirectorChatMarkdown,
+} = require('./director_log_router');
 
 const VALID_ACTIONS = Object.freeze([
   'inspect_scope',
   'check_inbox',
   'stage_draft',
-  'submit_approved_draft',
 ]);
 
 const HITL_INVARIANTS = Object.freeze([
   'Never bypass Cloudflare Turnstile, CAPTCHA, 2FA, or login gates.',
-  'Pace live submissions to 1-2 verified reports/day on new accounts.',
-  'Verify poc_verified === true (verbatim Linux PoC transcript) before final submission.',
-  'Explicit human confirmation required before clicking Create Draft or Submit Report.',
+  'Draft-Only HITL enforced: never auto-submits reports (manual browser Submit only).',
+  'Verify poc_verified === true (verbatim Linux PoC transcript) before staging drafts.',
+  'Explicit human confirmation required inside visible browser pane.',
 ]);
 
 const STOP_WORDS = new Set([
   'process', 'hackerone', 'hacker1', 'interactive', 'workflow', 'for', 'on', 'to', 'the',
   'a', 'an', 'in', 'with', 'program', 'handle', 'action', 'inspect', 'scope', 'check',
-  'inbox', 'stage', 'draft', 'submit', 'approved', 'report', 'reports', 'triage', 'rfchunt',
+  'inbox', 'stage', 'draft', 'report', 'reports', 'triage', 'rfchunt',
   'bugbounty', 'bug', 'bounty', 'computer', 'use', 'and', 'review', 'staged', 'drafts',
   'pause', 'at', 'hitl', 'captcha', 'gates', 'inspect_scope', 'check_inbox', 'stage_draft',
-  'submit_approved_draft', 'hackerone-interactive', 'h1-interactive', 'h1-draft', 'h1-submit',
+  'hackerone-interactive', 'h1-interactive', 'h1-draft',
   'bugbounty-interactive', '@agent', '@hackerone', '@rfchunt', '/hackerone', '/hackerone-interactive',
 ]);
+
+const DIRECTOR_STAGES = Object.freeze([
+  'preflight',
+  'gmail_rl_sync',
+  'hackerone_vision_cdp',
+  'program_rank',
+  'fast_ooda',
+  'ensemble_audit',
+  'qa_and_handoff',
+]);
+
+const AUTOPROVISION_HEARTBEAT_MS = 10000;
+const AUTOPROVISION_STALE_MS = 45000;
+
+let _sharedLogRouter = null;
+function setBridgeLogRouter(router) {
+  _sharedLogRouter = router || null;
+}
+function getBridgeLogRouter() {
+  if (_sharedLogRouter) return _sharedLogRouter;
+  if (typeof globalThis !== 'undefined' && globalThis.__hugosDirectorLogRouter) {
+    return globalThis.__hugosDirectorLogRouter;
+  }
+  return null;
+}
 
 function escapeHtml(s) {
   return String(s || '')
@@ -81,6 +110,91 @@ function resolvePythonExecutable(rfchuntRoot) {
   return 'python';
 }
 
+function isProcessAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function acquireAutoProvisionLock(rfchuntRoot, owner = 'ide') {
+  const root = resolveRfcHuntRoot(rfchuntRoot);
+  const toolsDir = path.join(root, 'tools');
+  const lockPath = path.join(toolsDir, '.autoprovision.lock');
+  fs.mkdirSync(toolsDir, { recursive: true });
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const nowIso = new Date().toISOString();
+    const meta = {
+      pid: process.pid,
+      owner,
+      started_at: nowIso,
+      heartbeat_at: nowIso,
+    };
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, JSON.stringify(meta, null, 2) + '\n', 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      const timer = setInterval(() => {
+        try {
+          if (!fs.existsSync(lockPath)) return;
+          const tmp = `${lockPath}.${process.pid}.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify({
+            pid: process.pid,
+            owner,
+            started_at: meta.started_at,
+            heartbeat_at: new Date().toISOString(),
+          }, null, 2) + '\n', 'utf8');
+          fs.renameSync(tmp, lockPath);
+        } catch (_) {}
+      }, AUTOPROVISION_HEARTBEAT_MS);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      return { acquired: true, lockPath, owner, timer, pid: process.pid };
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      let existing = null;
+      try {
+        existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      } catch (_) {}
+      const hbMs = existing ? Date.parse(existing.heartbeat_at || existing.started_at || '') : NaN;
+      const alive = existing && existing.pid ? isProcessAlive(existing.pid) : false;
+      const fresh = alive && Number.isFinite(hbMs) && (Date.now() - hbMs) <= AUTOPROVISION_STALE_MS;
+      if (fresh) {
+        return { acquired: false, lockPath, holder: existing };
+      }
+      try { fs.unlinkSync(lockPath); } catch (_) {}
+    }
+  }
+  let holder = null;
+  try { holder = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch (_) {}
+  return { acquired: false, lockPath, holder };
+}
+
+function releaseAutoProvisionLock(handle) {
+  if (!handle) return;
+  if (handle.timer) {
+    clearInterval(handle.timer);
+    handle.timer = null;
+  }
+  if (!handle.acquired || !handle.lockPath) return;
+  try {
+    if (fs.existsSync(handle.lockPath)) {
+      let cur = null;
+      try { cur = JSON.parse(fs.readFileSync(handle.lockPath, 'utf8')); } catch (_) {}
+      if (!cur || Number(cur.pid) === Number(handle.pid || process.pid)) {
+        fs.unlinkSync(handle.lockPath);
+      }
+    }
+  } catch (_) {}
+}
+
 function detectCaptchaOrTwoFactor(docOrHtml = null) {
   const html = typeof docOrHtml === 'string'
     ? docOrHtml
@@ -105,13 +219,11 @@ function parseHackerOneInteractiveGoal(goal = '', targetUrl = '', docOrHtml = nu
   const cleanGoal = String(goal || '').trim();
   const lowerGoal = cleanGoal.toLowerCase();
 
-  const action = /(?:submit_approved_draft|submit\s+report|submit\s+draft)/i.test(lowerGoal)
-    ? 'submit_approved_draft'
-    : /(?:check_inbox|\binbox\b|\/bugs\b|\btriage\b)/i.test(lowerGoal)
-      ? 'check_inbox'
-      : /(?:inspect_scope|\bscope\b|\bpolicy\b)/i.test(lowerGoal)
-        ? 'inspect_scope'
-        : 'stage_draft';
+  const action = /(?:check_inbox|\binbox\b|\/bugs\b|\btriage\b)/i.test(lowerGoal)
+    ? 'check_inbox'
+    : /(?:inspect_scope|\bscope\b|\bpolicy\b)/i.test(lowerGoal)
+      ? 'inspect_scope'
+      : 'stage_draft';
 
   let programHandle = '';
   const urlStr = String(targetUrl || '').trim();
@@ -195,27 +307,365 @@ function parseHackerOneInteractiveGoal(goal = '', targetUrl = '', docOrHtml = nu
   };
 }
 
+function classifyMcpLane(toolName, explicitLane = null) {
+  if (explicitLane === 'query' || explicitLane === 'exec') {
+    return explicitLane;
+  }
+  const name = String(toolName || '').trim();
+  if (/(?:fast_ooda|linux_poc|run_all_scan|ensemble_scan|autonomous_24x7_cycle|har_threat_hunt|attack_chain|multiturn_worker|kitesurf)/i.test(name)) {
+    return 'exec';
+  }
+  return 'query';
+}
+
+function getMcpServerScriptArgs(serverKey, rfchuntRoot) {
+  if (serverKey === 'rfchunt-bugbounty') {
+    return [path.join(rfchuntRoot, 'bugbounty_mcp_server.py')];
+  }
+  if (serverKey === 'rfchunt') {
+    return [
+      path.join(rfchuntRoot, 'mcp_server.py'),
+      '--db',
+      path.join(rfchuntRoot, 'terminator.db'),
+    ];
+  }
+  throw new Error(`Unsupported RFCHunt MCP server key: ${serverKey}`);
+}
+
+class McpLaneWorker {
+  constructor(serverKey, lane, config = {}) {
+    this.serverKey = serverKey;
+    this.lane = lane; // 'query' | 'exec'
+    this.rfchuntRoot = resolveRfcHuntRoot(config.rfchuntRoot);
+    this.pythonExe = config.pythonExecutable || resolvePythonExecutable(this.rfchuntRoot);
+    this.child = null;
+    this.initialized = false;
+    this.initializingPromise = null;
+    this.nextId = 10;
+    this.inFlight = new Map();
+    this.queue = [];
+    this.busy = false;
+    this.crashCount = 0;
+    this.backoffUntil = 0;
+    this.disposed = false;
+  }
+
+  _setStreamRefState(active) {
+    const method = active ? 'ref' : 'unref';
+    try {
+      if (this.child && typeof this.child[method] === 'function') this.child[method]();
+      if (this.child && this.child.stdin && typeof this.child.stdin[method] === 'function') this.child.stdin[method]();
+      if (this.child && this.child.stdout && typeof this.child.stdout[method] === 'function') this.child.stdout[method]();
+      if (this.child && this.child.stderr && typeof this.child.stderr[method] === 'function') this.child.stderr[method]();
+    } catch (_) {}
+  }
+
+  _spawnAndInit() {
+    if (this.disposed) {
+      return Promise.reject(new Error('McpLaneWorker has been disposed'));
+    }
+    if (this.child && this.initialized && !this.child.killed && this.child.exitCode === null) {
+      return Promise.resolve();
+    }
+    if (this.initializingPromise) {
+      return this.initializingPromise;
+    }
+
+    const now = Date.now();
+    if (now < this.backoffUntil) {
+      const waitMs = this.backoffUntil - now;
+      this.initializingPromise = new Promise((r) => setTimeout(r, waitMs))
+        .then(() => {
+          this.initializingPromise = null;
+          return this._spawnAndInit();
+        });
+      return this.initializingPromise;
+    }
+
+    this.initializingPromise = new Promise((resolve, reject) => {
+      let scriptArgs;
+      try {
+        scriptArgs = getMcpServerScriptArgs(this.serverKey, this.rfchuntRoot);
+      } catch (e) {
+        this.initializingPromise = null;
+        reject(e);
+        return;
+      }
+      if (!fs.existsSync(scriptArgs[0])) {
+        this.initializingPromise = null;
+        reject(new Error(`RFCHunt MCP server script not found: ${scriptArgs[0]}`));
+        return;
+      }
+
+      const child = spawn(this.pythonExe, scriptArgs, {
+        cwd: this.rfchuntRoot,
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: Object.assign({}, process.env, {
+          PYTHONPATH: this.rfchuntRoot,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUNBUFFERED: '1',
+        }),
+      });
+      this.child = child;
+      this.initialized = false;
+
+      const label = `${this.serverKey}-${this.lane}`;
+      const router = getBridgeLogRouter();
+      const stderrSplitter = new StreamLineSplitter((line) => {
+        if (router) {
+          router.info('rfchunt', label, line);
+        }
+      });
+
+      const stdoutSplitter = new StreamLineSplitter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) return;
+        let msg;
+        try {
+          msg = JSON.parse(trimmed);
+        } catch (_) {
+          return;
+        }
+        if (msg && msg.id != null && this.inFlight.has(msg.id)) {
+          const pending = this.inFlight.get(msg.id);
+          this.inFlight.delete(msg.id);
+          clearTimeout(pending.timer);
+          if (this.inFlight.size === 0) {
+            this._setStreamRefState(false);
+          }
+          if (msg.error) {
+            pending.reject(new Error(`RFCHunt MCP error: ${JSON.stringify(msg.error)}`));
+          } else {
+            pending.resolve(msg);
+          }
+        }
+      });
+
+      if (child.stdout) {
+        child.stdout.on('data', (chunk) => stdoutSplitter.push(chunk));
+      }
+      if (child.stderr) {
+        child.stderr.on('data', (chunk) => stderrSplitter.push(chunk));
+      }
+
+      const handleDeath = (reason) => {
+        stdoutSplitter.flush();
+        stderrSplitter.flush();
+        const wasInit = this.initialized;
+        this.initialized = false;
+        if (this.child === child) {
+          this.child = null;
+        }
+        for (const [id, pending] of this.inFlight.entries()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error(`MCP lane '${label}' closed (${reason})`));
+          this.inFlight.delete(id);
+        }
+        if (!this.disposed) {
+          this.crashCount += 1;
+          const delay = Math.min(10000, 500 * Math.pow(2, Math.min(4, this.crashCount - 1)));
+          this.backoffUntil = Date.now() + delay;
+          if (router) {
+            router.warn('rfchunt', label, `Worker exited (${reason}); respawn backoff ${delay}ms`);
+          }
+        }
+        if (!wasInit) {
+          this.initializingPromise = null;
+          reject(new Error(`MCP lane '${label}' failed during initialize (${reason})`));
+        }
+      };
+
+      child.on('error', (err) => handleDeath(err.message || 'spawn error'));
+      child.on('close', (code) => handleDeath(`exit=${code}`));
+
+      // Send initialize RPC id=1
+      this._sendRpcInternal(child, 1, 'initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: `hugos-ide-${label}`, version: '1.0.0' },
+      }, 20000)
+        .then(() => {
+          this.initialized = true;
+          this.crashCount = 0;
+          this.backoffUntil = 0;
+          this.initializingPromise = null;
+          if (this.inFlight.size === 0) {
+            this._setStreamRefState(false);
+          }
+          resolve();
+        })
+        .catch((err) => {
+          this.initializingPromise = null;
+          try { child.kill(); } catch (_) {}
+          reject(err);
+        });
+    });
+
+    return this.initializingPromise;
+  }
+
+  _sendRpcInternal(child, id, method, params, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      if (!child || child.killed || child.exitCode !== null || !child.stdin || child.stdin.destroyed) {
+        reject(new Error(`MCP worker '${this.serverKey}-${this.lane}' stdin unavailable`));
+        return;
+      }
+      this._setStreamRefState(true);
+      const timer = setTimeout(() => {
+        this.inFlight.delete(id);
+        if (this.inFlight.size === 0) {
+          this._setStreamRefState(false);
+        }
+        reject(new Error(`RFCHunt MCP '${method}' timed out after ${timeoutMs}ms on lane ${this.lane}`));
+      }, timeoutMs);
+
+      this.inFlight.set(id, { resolve, reject, timer });
+      const line = JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        method,
+        params: params || {},
+      }) + '\n';
+
+      try {
+        child.stdin.write(line);
+      } catch (err) {
+        this.inFlight.delete(id);
+        clearTimeout(timer);
+        if (this.inFlight.size === 0) {
+          this._setStreamRefState(false);
+        }
+        reject(err);
+      }
+    });
+  }
+
+  callTool(toolName, toolArgs, timeoutMs = 30000) {
+    return new Promise((resolve, reject) => {
+      this.queue.push({ toolName, toolArgs, timeoutMs, resolve, reject });
+      this._drainQueue();
+    });
+  }
+
+  async _drainQueue() {
+    if (this.busy || this.queue.length === 0) return;
+    this.busy = true;
+    try {
+      while (this.queue.length > 0) {
+        const job = this.queue.shift();
+        try {
+          await this._spawnAndInit();
+          const reqId = this.nextId++;
+          const resp = await this._sendRpcInternal(
+            this.child,
+            reqId,
+            'tools/call',
+            { name: job.toolName, arguments: job.toolArgs || {} },
+            job.timeoutMs
+          );
+          const text = resp.result && Array.isArray(resp.result.content) && resp.result.content[0]
+            ? resp.result.content[0].text
+            : '';
+          try {
+            job.resolve(JSON.parse(text));
+          } catch (_) {
+            job.resolve({ raw_text: text, result: resp.result });
+          }
+        } catch (err) {
+          job.reject(err);
+        }
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  dispose() {
+    this.disposed = true;
+    while (this.queue.length > 0) {
+      const job = this.queue.shift();
+      job.reject(new Error('RfcHuntMcpClient disposed'));
+    }
+    for (const [id, pending] of this.inFlight.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('RfcHuntMcpClient disposed'));
+      this.inFlight.delete(id);
+    }
+    if (this.child) {
+      const ch = this.child;
+      this.child = null;
+      if (process.platform === 'win32' && ch.pid) {
+        try {
+          spawnSync('taskkill', ['/PID', String(ch.pid), '/T', '/F'], {
+            shell: false,
+            windowsHide: true,
+            stdio: 'ignore',
+            timeout: 3000,
+          });
+        } catch (_) {}
+      }
+      try { ch.kill(); } catch (_) {}
+    }
+  }
+}
+
+class RfcHuntMcpClient {
+  constructor(options = {}) {
+    this.options = options;
+    this.lanes = new Map();
+  }
+
+  _getLaneWorker(serverKey, lane, options = {}) {
+    const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot || this.options.rfchuntRoot);
+    const pythonExe = options.pythonExecutable || this.options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+    const key = `${serverKey}::${lane}::${rfchuntRoot}::${pythonExe}`;
+    if (!this.lanes.has(key)) {
+      this.lanes.set(key, new McpLaneWorker(serverKey, lane, { rfchuntRoot, pythonExecutable: pythonExe }));
+    }
+    return this.lanes.get(key);
+  }
+
+  async invokeTool(serverKey, toolName, toolArgs = {}, options = {}) {
+    const lane = classifyMcpLane(toolName, options.lane);
+    const defaultTimeout = lane === 'exec' ? 300000 : 30000;
+    const timeoutMs = Number(options.timeoutMs || defaultTimeout);
+    const worker = this._getLaneWorker(serverKey, lane, options);
+    return worker.callTool(toolName, toolArgs, timeoutMs);
+  }
+
+  dispose() {
+    for (const w of this.lanes.values()) {
+      w.dispose();
+    }
+    this.lanes.clear();
+  }
+}
+
+let _sharedMcpClient = null;
+function getSharedMcpPool(options = {}) {
+  if (!_sharedMcpClient) {
+    _sharedMcpClient = new RfcHuntMcpClient(options);
+  }
+  return _sharedMcpClient;
+}
+function disposeMcpPool() {
+  if (_sharedMcpClient) {
+    _sharedMcpClient.dispose();
+    _sharedMcpClient = null;
+  }
+}
+
 /**
- * Invokes an allowlisted RFCHunt MCP server (`rfchunt` or `rfchunt-bugbounty`) over JSON-RPC 2.0 stdio.
- * Strictly `shell: false`, process-scoped `PYTHONPATH`, zero Registry mutation.
+ * Synchronous one-shot RFCHunt MCP call (for sync legacy callers).
+ * Strictly `shell: false`, `windowsHide: true`, process-scoped `PYTHONPATH`.
  */
 function invokeRfcHuntMcpTool(serverKey, toolName, toolArgs = {}, options = {}) {
   const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
   const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
   const timeoutMs = Number(options.timeoutMs || 20000);
-
-  let scriptArgs;
-  if (serverKey === 'rfchunt-bugbounty') {
-    scriptArgs = [path.join(rfchuntRoot, 'bugbounty_mcp_server.py')];
-  } else if (serverKey === 'rfchunt') {
-    scriptArgs = [
-      path.join(rfchuntRoot, 'mcp_server.py'),
-      '--db',
-      path.join(rfchuntRoot, 'terminator.db'),
-    ];
-  } else {
-    throw new Error(`Unsupported RFCHunt MCP server key: ${serverKey}`);
-  }
+  const scriptArgs = getMcpServerScriptArgs(serverKey, rfchuntRoot);
 
   if (!fs.existsSync(scriptArgs[0])) {
     throw new Error(`RFCHunt MCP server script not found: ${scriptArgs[0]}`);
@@ -247,6 +697,7 @@ function invokeRfcHuntMcpTool(serverKey, toolName, toolArgs = {}, options = {}) 
     input: rpcPayload,
     encoding: 'utf8',
     shell: false,
+    windowsHide: true,
     timeout: timeoutMs,
     env: Object.assign({}, process.env, {
       PYTHONPATH: rfchuntRoot,
@@ -255,16 +706,18 @@ function invokeRfcHuntMcpTool(serverKey, toolName, toolArgs = {}, options = {}) 
     }),
   });
 
-  if (res.error) {
-    throw res.error;
-  }
+  if (res.error) throw res.error;
+
   const responses = String(res.stdout || '')
     .split(/\r?\n/)
-    .map(l => l.trim())
-    .filter(l => l.startsWith('{'))
-    .map(l => JSON.parse(l));
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('{'))
+    .map((l) => {
+      try { return JSON.parse(l); } catch (_) { return null; }
+    })
+    .filter(Boolean);
 
-  const callResp = responses.find(r => r.id === 2);
+  const callResp = responses.find((r) => r.id === 2);
   if (!callResp) {
     throw new Error(`No JSON-RPC response for tool '${toolName}' (exit=${res.status}): ${String(res.stderr || '').slice(0, 400)}`);
   }
@@ -279,6 +732,14 @@ function invokeRfcHuntMcpTool(serverKey, toolName, toolArgs = {}, options = {}) 
   } catch (_) {
     return { raw_text: text, result: callResp.result };
   }
+}
+
+/**
+ * Async RFCHunt MCP call routed through the 2-lane persistent stdio pool (`query` vs `exec`).
+ */
+function invokeRfcHuntMcpToolAsync(serverKey, toolName, toolArgs = {}, options = {}) {
+  const pool = options.mcpClient instanceof RfcHuntMcpClient ? options.mcpClient : getSharedMcpPool(options);
+  return pool.invokeTool(serverKey, toolName, toolArgs, options);
 }
 
 function postLoopbackJson(pathname, payload, port = 5000, timeoutMs = 6000) {
@@ -296,7 +757,7 @@ function postLoopbackJson(pathname, payload, port = 5000, timeoutMs = 6000) {
       timeout: timeoutMs,
     }, (res) => {
       let data = '';
-      res.on('data', chunk => { data += chunk; });
+      res.on('data', (chunk) => { data += chunk; });
       res.on('end', () => {
         try {
           resolve({ statusCode: res.statusCode, data: JSON.parse(data) });
@@ -336,15 +797,16 @@ function validateHackerOneUrl(url) {
 function buildHitlHackerOneMarkdown(ctx, handoffSpec = null, computerUseRes = null, liveCdpResult = null) {
   const draft = ctx.draft || {};
   const pocBadge = draft.poc_verified
-    ? '✅ `poc_verified: true` (Linux PoC Attached)'
-    : '⚠️ `poc_verified: false` (**Final Submit Locked** — run `bb_run_linux_poc` first)';
+    ? '✅ `poc_verified: true` (Linux PoC Attached · Draft-Only HITL)'
+    : '⚠️ `poc_verified: false` (**Draft Staging Only** — run `bb_run_linux_poc` first)';
   const lines = [
-    `### 🛡️ HugOS IDE · HackerOne Interactive Computer Use (HITL Safety Gate)`,
+    '### 🛡️ HugOS IDE · HackerOne Interactive Computer Use (Draft-Only HITL)',
     '',
     `- **Program:** \`${ctx.programHandle}\``,
     `- **Action:** \`${ctx.action}\``,
     `- **Target URL:** ${ctx.targetUrl}`,
     `- **PoC Gate:** ${pocBadge}`,
+    '- **Auto-Submit:** `false` (`submission_allowed: false`, manual browser submission only)',
   ];
   if (ctx.stagedDraftPath) {
     lines.push(`- **Staged Draft JSON:** \`${ctx.stagedDraftPath}\``);
@@ -444,11 +906,14 @@ function buildHitlHackerOneMarkdown(ctx, handoffSpec = null, computerUseRes = nu
   if (computerUseRes && computerUseRes.final_message) {
     lines.push('', `> **Computer Use Engine:** ${computerUseRes.final_message}`);
   }
-  lines.push('', '**HITL Invariants:** Never bypass Cloudflare Turnstile / CAPTCHA / 2FA · Pace submissions to 1-2 verified reports/day · Require explicit human confirmation before Submit.');
+  lines.push('', '**HITL Invariants:** Never bypass Cloudflare Turnstile / CAPTCHA / 2FA · Draft-Only mode (`submission_allowed: false`) · Human clicks Submit Report manually in visible browser.');
   return lines.join('\n');
 }
 
 async function runHackerOneInteractiveInIde(options = {}) {
+  if (options.action === 'submit_approved_draft') {
+    throw new Error('Draft-Only HITL enforced: action "submit_approved_draft" is permanently disabled');
+  }
   const goal = options.goal || '';
   const ctx = parseHackerOneInteractiveGoal(
     goal,
@@ -457,13 +922,18 @@ async function runHackerOneInteractiveInIde(options = {}) {
     options.draftOverride || null
   );
   if (options.programHandle) ctx.programHandle = String(options.programHandle).trim();
-  if (options.action && VALID_ACTIONS.includes(options.action)) ctx.action = options.action;
+  if (options.action) {
+    if (!VALID_ACTIONS.includes(options.action)) {
+      throw new Error(`Invalid HackerOne interactive action '${options.action}'. Allowed: ${VALID_ACTIONS.join(', ')}`);
+    }
+    ctx.action = options.action;
+  }
   if (options.stagedDraftPath) ctx.stagedDraftPath = String(options.stagedDraftPath).trim();
 
   let handoffSpec = null;
   let mcpError = null;
   try {
-    handoffSpec = invokeRfcHuntMcpTool(
+    handoffSpec = await invokeRfcHuntMcpToolAsync(
       'rfchunt-bugbounty',
       'bb_browser_handoff_spec',
       {
@@ -473,7 +943,7 @@ async function runHackerOneInteractiveInIde(options = {}) {
         staged_draft_path: ctx.stagedDraftPath || undefined,
         existing_draft_url: ctx.targetUrl,
       },
-      options
+      Object.assign({}, options, { lane: 'query' })
     );
   } catch (err) {
     mcpError = err.message || String(err);
@@ -535,7 +1005,6 @@ async function runHackerOneInteractiveInIde(options = {}) {
     }
   }
 
-  const cdpPaused = Boolean(liveCdpResult && liveCdpResult.hitl_paused);
   const markdown = buildHitlHackerOneMarkdown(ctx, handoffSpec, computerUseResponse, liveCdpResult);
   return {
     status: 'ok',
@@ -545,7 +1014,8 @@ async function runHackerOneInteractiveInIde(options = {}) {
     live_cdp_result: liveCdpResult,
     computer_use_result: computerUseResponse,
     markdown,
-    submission_allowed: Boolean(ctx.draft && ctx.draft.poc_verified) && !ctx.captchaDetected && !ctx.loginDetected && !cdpPaused,
+    submission_allowed: false,
+    auto_submit_forbidden: true,
   };
 }
 
@@ -554,6 +1024,9 @@ async function runHackerOneInteractiveInIde(options = {}) {
  * on any allowlisted `https://hackerone.com/...` URL via loopback `:5000`.
  */
 async function runHackerOneVisionUrlHunt(options = {}) {
+  if (options.action === 'submit_approved_draft') {
+    throw new Error('Draft-Only HITL enforced: action "submit_approved_draft" is permanently disabled');
+  }
   const goal = String(options.goal || options.prompt || '').trim();
   const explicitUrl = String(options.url || options.existingDraftUrl || options.targetUrl || '').trim();
   const anyUrlInGoal = goal.match(/https?:\/\/[^\s"']+/i);
@@ -564,7 +1037,10 @@ async function runHackerOneVisionUrlHunt(options = {}) {
     options.draftOverride || null
   );
   if (options.programHandle) ctx.programHandle = String(options.programHandle).trim();
-  if (options.action && VALID_ACTIONS.includes(options.action)) {
+  if (options.action) {
+    if (!VALID_ACTIONS.includes(options.action)) {
+      throw new Error(`Invalid HackerOne vision action '${options.action}'. Allowed: ${VALID_ACTIONS.join(', ')}`);
+    }
     ctx.action = options.action;
   } else if (!goal && !options.action) {
     ctx.action = 'inspect_scope';
@@ -620,7 +1096,6 @@ async function runHackerOneVisionUrlHunt(options = {}) {
     }
   }
 
-  const cdpPaused = Boolean(liveCdpResult && liveCdpResult.hitl_paused);
   let markdown = buildHitlHackerOneMarkdown(ctx, null, computerUseResponse, liveCdpResult);
   if (loopbackError) {
     markdown += `\n\n> ⚠️ **ModelFusion Loopback Notice:** ${loopbackError}`;
@@ -636,6 +1111,7 @@ async function runHackerOneVisionUrlHunt(options = {}) {
     error: loopbackError,
     markdown,
     submission_allowed: false,
+    auto_submit_forbidden: true,
   };
 }
 
@@ -653,58 +1129,85 @@ function getRfcHuntProvisionReport(explicitRoot) {
   }
 }
 
-/**
- * Runs `python autoprovision.py` inside the RFCHunt repository (`shell: false`, process-scoped env)
- * to auto-provision all RFCHunt security tools and isolated Cisco MCP/Skill scanners for HugOS IDE.
- */
 function runRfcHuntAutoProvision(options = {}) {
   const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
   const scriptPath = path.join(rfchuntRoot, 'autoprovision.py');
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`RFCHunt autoprovision.py not found at ${scriptPath}`);
   }
-  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
-  const argv = [scriptPath];
-  if (options.force) argv.push('--force');
-  if (options.noModels) argv.push('--no-models');
-  if (options.noDocker) argv.push('--no-docker');
+  const lockHandle = acquireAutoProvisionLock(rfchuntRoot, 'bridge_sync');
+  if (!lockHandle.acquired) {
+    const report = getRfcHuntProvisionReport(rfchuntRoot);
+    return {
+      status: 'already_running',
+      exit_code: 0,
+      rfchunt_root: rfchuntRoot,
+      script: scriptPath,
+      report_path: report.report_path,
+      summary: report.summary,
+      holder: lockHandle.holder,
+      stdout: '',
+      stderr: '',
+      markdown: `ℹ️ \`autoprovision.py\` is already running (PID \`${lockHandle.holder ? lockHandle.holder.pid : '?'}\`). Streaming live logs to \`rfchunt Provisioning\`.`,
+    };
+  }
+  try {
+    const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+    const argv = [scriptPath, '--json-stream', '--parent-pid', String(process.pid)];
+    if (options.force) argv.push('--force');
+    if (options.noModels) argv.push('--no-models');
+    if (options.noDocker) argv.push('--no-docker');
 
-  const timeoutMs = Number(options.timeoutMs || 600000);
-  const res = spawnSync(pythonExe, argv, {
-    cwd: rfchuntRoot,
-    encoding: 'utf8',
-    shell: false,
-    timeout: timeoutMs,
-    env: Object.assign({}, process.env, {
-      PYTHONPATH: rfchuntRoot,
-      PYTHONIOENCODING: 'utf-8',
-      PYTHONUNBUFFERED: '1',
-    }),
-  });
-  if (res.error) throw res.error;
+    const timeoutMs = Number(options.timeoutMs || 600000);
+    const res = spawnSync(pythonExe, argv, {
+      cwd: rfchuntRoot,
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+      timeout: timeoutMs,
+      env: Object.assign({}, process.env, {
+        PYTHONPATH: rfchuntRoot,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUNBUFFERED: '1',
+      }),
+    });
+    if (res.error) throw res.error;
 
-  const report = getRfcHuntProvisionReport(rfchuntRoot);
-  const sum = report.summary || {};
-  const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
-  const markdown = [
-    '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
-    '',
-    `- **Exit Code:** \`${res.status}\``,
-    `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
-    `- **Report:** \`${report.report_path}\``,
-  ].join('\n');
+    const router = getBridgeLogRouter();
+    if (router) {
+      for (const line of String(res.stdout || '').split(/\r?\n/)) {
+        if (line.trim()) router.info('provision', 'autoprovision', line);
+      }
+      for (const line of String(res.stderr || '').split(/\r?\n/)) {
+        if (line.trim()) router.warn('provision', 'autoprovision', line);
+      }
+    }
 
-  return {
-    status: res.status === 0 ? 'ok' : 'error',
-    exit_code: res.status,
-    rfchunt_root: rfchuntRoot,
-    script: scriptPath,
-    report_path: report.report_path,
-    summary: report.summary,
-    stdout: String(res.stdout || ''),
-    stderr: String(res.stderr || ''),
-    markdown,
-  };
+    const report = getRfcHuntProvisionReport(rfchuntRoot);
+    const sum = report.summary || {};
+    const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
+    const markdown = [
+      '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
+      '',
+      `- **Exit Code:** \`${res.status}\``,
+      `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
+      `- **Report:** \`${report.report_path}\``,
+    ].join('\n');
+
+    return {
+      status: res.status === 0 ? 'ok' : 'error',
+      exit_code: res.status,
+      rfchunt_root: rfchuntRoot,
+      script: scriptPath,
+      report_path: report.report_path,
+      summary: report.summary,
+      stdout: String(res.stdout || ''),
+      stderr: String(res.stderr || ''),
+      markdown,
+    };
+  } finally {
+    releaseAutoProvisionLock(lockHandle);
+  }
 }
 
 function validateProxyArg(proxy) {
@@ -715,10 +1218,24 @@ function validateProxyArg(proxy) {
   if (p.length > 512 || /[\s\x00-\x1f\x7f]/.test(p)) {
     throw new Error(`Invalid proxy argument '${p}': must not contain whitespace or control characters`);
   }
-  if (p === 'auto' || p === 'none' || /^(?:https?|socks5):\/\/\S+$/i.test(p)) {
+  if (p === 'auto' || p === 'none') {
     return p;
   }
-  throw new Error(`Invalid proxy argument '${p}': expected 'auto', 'none', or http:// / https:// / socks5:// URL`);
+  if (/^(?:https?|socks5):\/\/\S+$/i.test(p)) {
+    let parsed;
+    try {
+      parsed = new URL(p);
+    } catch (_) {
+      throw new Error(`Invalid proxy URL '${p}'`);
+    }
+    const host = String(parsed.hostname || '').toLowerCase();
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    if (!isLoopback) {
+      throw new Error(`Rejected non-loopback proxy '${p}': only loopback proxies (127.0.0.1, localhost, [::1]) allowed`);
+    }
+    return p;
+  }
+  throw new Error(`Invalid proxy argument '${p}': expected 'auto', 'none', or loopback http:// / https:// / socks5:// URL`);
 }
 
 function buildRfcHuntEnsembleMarkdown(result) {
@@ -745,8 +1262,8 @@ function buildRfcHuntEnsembleMarkdown(result) {
 }
 
 /**
- * Executes `rfc_hunt_swarm.py --all --ensemble --proxy <proxy> <target>` (`shell: false`,
- * process-scoped env, strict anti-injection validation).
+ * Builds validated argv for `rfc_hunt_swarm.py --all --ensemble ... --json`.
+ * Emits `--no-auto-proxy` instead of `--proxy none` when `proxy === 'none'`.
  */
 function buildRfcHuntEnsembleArgs(options = {}) {
   const target = String(options.target || '').trim();
@@ -765,7 +1282,14 @@ function buildRfcHuntEnsembleArgs(options = {}) {
   }
   const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
 
-  const argv = [scriptPath, '--all', '--ensemble', '--proxy', proxy, target];
+  const argv = [scriptPath, '--all', '--ensemble'];
+  if (proxy === 'none') {
+    argv.push('--no-auto-proxy');
+  } else {
+    argv.push('--proxy', proxy);
+  }
+  argv.push(target);
+
   let program = '';
   if (options.program && String(options.program).trim()) {
     program = String(options.program).trim();
@@ -784,12 +1308,17 @@ function buildRfcHuntEnsembleArgs(options = {}) {
   }
   if (options.dryRun) argv.push('--dry-run');
   if (options.embedded) argv.push('--embedded');
-  if (options.model && String(options.model).trim()) {
-    const model = String(options.model).trim();
-    if (model.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(model)) {
-      throw new Error(`Invalid model '${model}'`);
+
+  const cpuCount = (os.cpus() || []).length || 4;
+  let effectiveModel = options.model && String(options.model).trim() ? String(options.model).trim() : '';
+  if (!effectiveModel && options.cpuAware && cpuCount <= 8 && !options.noLlm) {
+    effectiveModel = 'huihui_ai/foundation-sec-abliterated:8b';
+  }
+  if (effectiveModel) {
+    if (effectiveModel.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(effectiveModel)) {
+      throw new Error(`Invalid model '${effectiveModel}'`);
     }
-    argv.push('--model', model);
+    argv.push('--model', effectiveModel);
   }
   if (options.noLlm) argv.push('--no-llm');
   if (options.stride) argv.push('--stride');
@@ -801,10 +1330,26 @@ function buildRfcHuntEnsembleArgs(options = {}) {
     argv.push('--quorum', String(q));
   }
 
+  const swarmWorkers = options.swarmWorkers !== undefined && options.swarmWorkers !== null
+    ? Number(options.swarmWorkers)
+    : (options.cpuAware && cpuCount <= 8 ? 1 : null);
+  if (swarmWorkers !== null && Number.isInteger(swarmWorkers) && swarmWorkers >= 1) {
+    argv.push('--swarm-workers', String(swarmWorkers));
+  }
+
+  const maxRepos = options.maxRepos !== undefined && options.maxRepos !== null
+    ? Number(options.maxRepos)
+    : (options.cpuAware && cpuCount <= 8 ? 2 : null);
+  if (maxRepos !== null && Number.isInteger(maxRepos) && maxRepos >= 1) {
+    argv.push('--max-repos', String(maxRepos));
+  }
+
+  argv.push('--json');
+
   return { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir };
 }
 
-function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000) {
+function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000, logChannel = null, logLabel = null) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, argv, {
       cwd,
@@ -813,12 +1358,16 @@ function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000) {
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
     });
+    const router = logChannel ? getBridgeLogRouter() : null;
+    const detachLogs = router ? router.attachChildProcess(logChannel, child, logLabel || 'process') : null;
+
     let stdout = '';
     let stderr = '';
     let settled = false;
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
+        if (detachLogs) detachLogs();
         try { child.kill(); } catch (_) {}
         reject(new Error(`Process timed out after ${timeoutMs}ms`));
       }
@@ -840,6 +1389,7 @@ function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000) {
     }
     child.on('error', (err) => {
       clearTimeout(timer);
+      if (detachLogs) detachLogs();
       if (!settled) {
         settled = true;
         reject(err);
@@ -847,6 +1397,7 @@ function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000) {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (detachLogs) detachLogs();
       if (!settled) {
         settled = true;
         resolve({ status: code === null ? -1 : code, stdout, stderr });
@@ -861,47 +1412,70 @@ async function runRfcHuntAutoProvisionAsync(options = {}) {
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`RFCHunt autoprovision.py not found at ${scriptPath}`);
   }
-  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
-  const argv = [scriptPath];
-  if (options.force) argv.push('--force');
-  if (options.noModels !== false) argv.push('--no-models');
-  if (options.noDocker) argv.push('--no-docker');
+  const lockHandle = acquireAutoProvisionLock(rfchuntRoot, 'ide_async');
+  if (!lockHandle.acquired) {
+    const report = getRfcHuntProvisionReport(rfchuntRoot);
+    return {
+      status: 'already_running',
+      exit_code: 0,
+      rfchunt_root: rfchuntRoot,
+      script: scriptPath,
+      report_path: report.report_path,
+      summary: report.summary,
+      holder: lockHandle.holder,
+      stdout: '',
+      stderr: '',
+      markdown: `ℹ️ \`autoprovision.py\` is already running (PID \`${lockHandle.holder ? lockHandle.holder.pid : '?'}\`). View progress in the \`rfchunt Provisioning\` OutputChannel.`,
+    };
+  }
 
-  const timeoutMs = Number(options.timeoutMs || 600000);
-  const res = await spawnAsyncProcess(
-    pythonExe,
-    argv,
-    rfchuntRoot,
-    Object.assign({}, process.env, {
-      PYTHONPATH: rfchuntRoot,
-      PYTHONIOENCODING: 'utf-8',
-      PYTHONUNBUFFERED: '1',
-    }),
-    timeoutMs
-  );
+  try {
+    const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+    const argv = [scriptPath, '--json-stream', '--parent-pid', String(process.pid)];
+    if (options.force) argv.push('--force');
+    if (options.noModels !== false) argv.push('--no-models');
+    if (options.noDocker) argv.push('--no-docker');
 
-  const report = getRfcHuntProvisionReport(rfchuntRoot);
-  const sum = report.summary || {};
-  const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
-  const markdown = [
-    '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
-    '',
-    `- **Exit Code:** \`${res.status}\``,
-    `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
-    `- **Report:** \`${report.report_path}\``,
-  ].join('\n');
+    const timeoutMs = Number(options.timeoutMs || 600000);
+    const res = await spawnAsyncProcess(
+      pythonExe,
+      argv,
+      rfchuntRoot,
+      Object.assign({}, process.env, {
+        PYTHONPATH: rfchuntRoot,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUNBUFFERED: '1',
+      }),
+      timeoutMs,
+      'provision',
+      'autoprovision'
+    );
 
-  return {
-    status: res.status === 0 ? 'ok' : 'error',
-    exit_code: res.status,
-    rfchunt_root: rfchuntRoot,
-    script: scriptPath,
-    report_path: report.report_path,
-    summary: report.summary,
-    stdout: String(res.stdout || ''),
-    stderr: String(res.stderr || ''),
-    markdown,
-  };
+    const report = getRfcHuntProvisionReport(rfchuntRoot);
+    const sum = report.summary || {};
+    const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
+    const markdown = [
+      '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
+      '',
+      `- **Exit Code:** \`${res.status}\``,
+      `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
+      `- **Report:** \`${report.report_path}\``,
+    ].join('\n');
+
+    return {
+      status: res.status === 0 ? 'ok' : 'error',
+      exit_code: res.status,
+      rfchunt_root: rfchuntRoot,
+      script: scriptPath,
+      report_path: report.report_path,
+      summary: report.summary,
+      stdout: String(res.stdout || ''),
+      stderr: String(res.stderr || ''),
+      markdown,
+    };
+  } finally {
+    releaseAutoProvisionLock(lockHandle);
+  }
 }
 
 function runRfcHuntAllEnsembleProxy(options = {}) {
@@ -954,7 +1528,9 @@ async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
       PYTHONIOENCODING: 'utf-8',
       PYTHONUNBUFFERED: '1',
     }),
-    timeoutMs
+    timeoutMs,
+    'rfchunt',
+    'ensemble_audit'
   );
 
   const stdoutStr = String(res.stdout || '');
@@ -986,21 +1562,10 @@ function getHunt247StatePaths(explicitRoot) {
     rfchuntRoot,
     logDir,
     pidFile: path.join(logDir, 'hunt247.json'),
-    logFile: path.join(logDir, 'hunt247.log'),
+    logFile: path.join(logDir, 'director.log'),
     profileDir: path.join(ideBase, 'browser-profiles', 'hackerone-cdp'),
     readyMd: path.join(rfchuntRoot, 'out', 'autonomous_hunt', 'READY_TO_CLICK_SUBMIT.md'),
   };
-}
-
-function isProcessAlive(pid) {
-  const num = Number(pid);
-  if (!Number.isInteger(num) || num <= 0) return false;
-  try {
-    process.kill(num, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && err.code === 'EPERM');
-  }
 }
 
 function buildHunt247Argv(options = {}) {
@@ -1021,13 +1586,13 @@ function buildHunt247Argv(options = {}) {
     throw new Error(`Invalid intervalMinutes '${options.intervalMinutes}'`);
   }
 
-  const cpuCount = (require('os').cpus() || []).length || 4;
+  const cpuCount = (os.cpus() || []).length || 4;
   const swarmWorkers = options.swarmWorkers != null
     ? Math.max(1, Math.min(8, Number(options.swarmWorkers)))
-    : (cpuCount <= 4 ? 1 : cpuCount <= 8 ? 2 : 4);
+    : (cpuCount <= 8 ? 1 : cpuCount <= 16 ? 2 : 4);
   const maxRepos = options.maxRepos != null
     ? Math.max(1, Math.min(12, Number(options.maxRepos)))
-    : (cpuCount <= 4 ? 2 : 4);
+    : (cpuCount <= 8 ? 2 : 4);
 
   const argv = [
     huntScript,
@@ -1071,18 +1636,12 @@ function buildHunt247Argv(options = {}) {
     argv.push('--target', tgt);
   }
   const effectiveModel = (options.model && String(options.model).trim())
-    || (cpuCount <= 4 ? 'huihui_ai/foundation-sec-abliterated:8b' : '');
+    || (cpuCount <= 8 ? 'huihui_ai/foundation-sec-abliterated:8b' : '');
   if (effectiveModel) {
     if (effectiveModel.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(effectiveModel)) {
       throw new Error(`Invalid model '${effectiveModel}'`);
     }
     argv.push('--model', effectiveModel);
-  }
-  if (options.installSchedule) {
-    argv.push('--install-schedule', '--run-now');
-  }
-  if (options.uninstallSchedule) {
-    argv.push('--uninstall-schedule');
   }
 
   return { rfchuntRoot, huntScript, pythonExe, argv, paths };
@@ -1124,14 +1683,6 @@ function getHunt247Status(options = {}) {
   const pid = state && state.pid ? Number(state.pid) : null;
   const alive = pid ? isProcessAlive(pid) : false;
 
-  let logTail = '';
-  if (fs.existsSync(paths.logFile)) {
-    try {
-      const allLines = fs.readFileSync(paths.logFile, 'utf8').split(/\r?\n/);
-      logTail = allLines.slice(-25).join('\n').trim();
-    } catch (_) {}
-  }
-
   const provision = getRfcHuntProvisionReport(paths.rfchuntRoot);
   const pSum = (provision && provision.summary) || {};
   const toolsReady = pSum.installed_count != null ? `${pSum.installed_count}/${pSum.total}` : 'not yet provisioned';
@@ -1149,19 +1700,13 @@ function getHunt247Status(options = {}) {
     '### 🛰️ HugOS IDE · 24/7 Autonomous Bug Bounty Hunter (`@hunt247`) Status',
     '',
     `- **Daemon State:** ${alive ? `🟢 RUNNING (PID \`${pid}\`)` : '⚪ STOPPED'}`,
-    `- **PID State File:** \`${paths.pidFile}\``,
-    `- **Log File:** \`${paths.logFile}\``,
     `- **RFCHunt Tools Ready:** \`${toolsReady}\``,
     `- **HackerOne API Credentials (.env.local):** username=${h1Env.username_configured ? '✅ configured' : '⚠️ missing'}, token=${h1Env.token_configured ? '✅ configured' : '⚠️ missing'}`,
     `- **Ready-to-Submit Index:** \`${paths.readyMd}\` (${readyExists ? '✅ present' : 'pending first finding'})`,
+    '- **Live Output Channel:** `rfchunt` / `ModelFusion Director` (`View -> Output`)',
+    '',
+    '**Draft-Only HITL Law:** Never auto-submits reports (`submission_allowed: false`) · Never bypasses CAPTCHA/Turnstile/2FA/Login · Commands: `/start`, `/status`, `/stop`, `/once`, `/inbox`, `/direct`.',
   ];
-  if (readyPreview) {
-    lines.push('', '#### 📋 READY_TO_CLICK_SUBMIT.md Preview', '```markdown', readyPreview, '```');
-  }
-  if (logTail) {
-    lines.push('', '#### 📜 Recent Log Tail (Last 25 Lines)', '```text', logTail, '```');
-  }
-  lines.push('', '**Draft-Only HITL Law:** Never auto-submits reports · Never bypasses CAPTCHA/Turnstile/2FA/Login · Commands: `/start`, `/status`, `/stop`, `/once`, `/inbox`, `/schedule`, `/unschedule`.');
 
   return {
     status: alive ? 'running' : 'stopped',
@@ -1169,11 +1714,12 @@ function getHunt247Status(options = {}) {
     pid,
     state,
     paths,
-    log_tail: logTail,
     provision_summary: provision.summary,
     h1_api_configured: h1Env,
     ready_md_exists: readyExists,
     ready_md_preview: readyPreview,
+    submission_allowed: false,
+    auto_submit_forbidden: true,
     markdown: lines.join('\n'),
   };
 }
@@ -1181,25 +1727,36 @@ function getHunt247Status(options = {}) {
 async function startHunt247Daemon(options = {}) {
   const { rfchuntRoot, pythonExe, argv, paths } = buildHunt247Argv(options);
 
-  // Ensure autoprovision.py --no-models starts non-blocking if provision_report.json is absent
+  // Deduplicated startup autoprovisioning via atomic tools/.autoprovision.lock piped to OutputChannel
   const prov = getRfcHuntProvisionReport(rfchuntRoot);
   const apScript = path.join(rfchuntRoot, 'autoprovision.py');
   if (!prov.exists && fs.existsSync(apScript)) {
-    try {
-      const apChild = spawn(pythonExe, [apScript, '--no-models'], {
-        cwd: rfchuntRoot,
-        detached: true,
-        windowsHide: true,
-        shell: false,
-        stdio: 'ignore',
-        env: Object.assign({}, process.env, {
-          PYTHONPATH: rfchuntRoot,
-          PYTHONIOENCODING: 'utf-8',
-          PYTHONUNBUFFERED: '1',
-        }),
-      });
-      if (apChild && typeof apChild.unref === 'function') apChild.unref();
-    } catch (_) {}
+    const lockHandle = acquireAutoProvisionLock(rfchuntRoot, 'hunt247_start');
+    if (lockHandle.acquired) {
+      try {
+        const apChild = spawn(pythonExe, [apScript, '--no-models', '--json-stream', '--parent-pid', String(process.pid)], {
+          cwd: rfchuntRoot,
+          detached: false,
+          windowsHide: true,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: Object.assign({}, process.env, {
+            PYTHONPATH: rfchuntRoot,
+            PYTHONIOENCODING: 'utf-8',
+            PYTHONUNBUFFERED: '1',
+          }),
+        });
+        const router = getBridgeLogRouter();
+        if (router) {
+          router.attachChildProcess('provision', apChild, 'autoprovision');
+        }
+        apChild.once('close', () => releaseAutoProvisionLock(lockHandle));
+        apChild.once('error', () => releaseAutoProvisionLock(lockHandle));
+        if (apChild && typeof apChild.unref === 'function') apChild.unref();
+      } catch (_) {
+        releaseAutoProvisionLock(lockHandle);
+      }
+    }
   }
 
   if (!options.dryRun && fs.existsSync(paths.pidFile)) {
@@ -1229,51 +1786,51 @@ async function startHunt247Daemon(options = {}) {
         PYTHONIOENCODING: 'utf-8',
         PYTHONUNBUFFERED: '1',
       }),
-      Number(options.timeoutMs || 120000)
+      Number(options.timeoutMs || 120000),
+      'rfchunt',
+      'hunt247-dry'
     );
-    const outTail = String(res.stdout || '').slice(-2500);
-    const errTail = String(res.stderr || '').slice(-1000);
+    const outTail = String(res.stdout || '').slice(-1500);
     const md = [
       '### 🛰️ HugOS IDE · `@hunt247` Dry-Run Preview (`hunt.py --once --dry-run`)',
       '',
       `- **Exit Code:** \`${res.status}\``,
-      `- **Argv:** \`${dryCfg.argv.join(' ')}\``,
       `- **Ready Drafts Index:** \`${paths.readyMd}\``,
-      outTail ? `\n\`\`\`text\n${outTail.trim()}\n\`\`\`` : '',
-      errTail ? `\n\`\`\`text\n${errTail.trim()}\n\`\`\`` : '',
-    ].filter(Boolean).join('\n');
+      '- **Live Output:** `rfchunt` OutputChannel (`View -> Output`)',
+    ].join('\n');
     return {
       status: res.status === 0 ? 'ok' : 'error',
       dry_run: true,
       exit_code: res.status,
       argv: dryCfg.argv,
       stdout_tail: outTail,
-      stderr_tail: errTail,
+      stderr_tail: String(res.stderr || '').slice(-800),
+      submission_allowed: false,
+      auto_submit_forbidden: true,
       markdown: md,
     };
   }
 
   fs.mkdirSync(paths.logDir, { recursive: true });
   fs.mkdirSync(paths.profileDir, { recursive: true });
-  const logFd = fs.openSync(paths.logFile, 'a');
-  let child;
-  try {
-    child = spawn(pythonExe, argv, {
-      cwd: rfchuntRoot,
-      detached: true,
-      windowsHide: true,
-      shell: false,
-      stdio: ['ignore', logFd, logFd],
-      env: Object.assign({}, process.env, {
-        PYTHONPATH: rfchuntRoot,
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUNBUFFERED: '1',
-      }),
-    });
-    if (child && typeof child.unref === 'function') child.unref();
-  } finally {
-    try { fs.closeSync(logFd); } catch (_) {}
+
+  const child = spawn(pythonExe, argv, {
+    cwd: rfchuntRoot,
+    detached: false,
+    windowsHide: true,
+    shell: false,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: Object.assign({}, process.env, {
+      PYTHONPATH: rfchuntRoot,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUNBUFFERED: '1',
+    }),
+  });
+  const router = getBridgeLogRouter();
+  if (router) {
+    router.attachChildProcess('rfchunt', child, 'hunt247');
   }
+  if (child && typeof child.unref === 'function') child.unref();
 
   const stateObj = {
     pid: child.pid,
@@ -1285,42 +1842,29 @@ async function startHunt247Daemon(options = {}) {
   };
   fs.writeFileSync(paths.pidFile, JSON.stringify(stateObj, null, 2) + '\n', 'utf8');
 
-  // Verify the spawned process stays alive for 2s so immediate crashes surface directly in Chat
-  await new Promise((r) => setTimeout(r, 2000));
+  await new Promise((r) => setTimeout(r, 1500));
   const aliveAfterStart = Boolean(child && child.pid && isProcessAlive(child.pid));
   if (!aliveAfterStart) {
-    let errLog = '';
-    try {
-      if (fs.existsSync(paths.logFile)) {
-        errLog = fs.readFileSync(paths.logFile, 'utf8').slice(-1800).trim();
-      }
-    } catch (_) {}
-    const failMd = [
-      '### ❌ HugOS IDE · `@hunt247` Exited Immediately After Launch',
-      '',
-      `- **PID:** \`${child.pid}\` (no longer running after 2s)`,
-      `- **Log File:** \`${paths.logFile}\``,
-      errLog ? `\n\`\`\`text\n${errLog}\n\`\`\`` : '',
-    ].filter(Boolean).join('\n');
-    return Object.assign({ status: 'exited_early', alive: false, log_tail: errLog, markdown: failMd }, stateObj);
+    return Object.assign({
+      status: 'exited_early',
+      alive: false,
+      submission_allowed: false,
+      auto_submit_forbidden: true,
+      markdown: `### ❌ HugOS IDE · \`@hunt247\` Exited Immediately After Launch\n\n- **PID:** \`${child.pid}\`\n- **Inspect Output:** \`rfchunt\` OutputChannel`,
+    }, stateObj);
   }
 
   const md = [
-    '### 🛰️ HugOS IDE · 24/7 Autonomous Bug Bounty Hunter Started (`@hunt247`)',
+    '### 🛰️ HugOS IDE · 24/7 Autonomous Hunter Started (`@hunt247`)',
     '',
-    `- **PID:** \`${child.pid}\` (verified alive, detached background daemon, \`shell: false\`)`,
-    `- **Log File:** \`${paths.logFile}\``,
+    `- **PID:** \`${child.pid}\` (\`shell: false\`, piped to \`rfchunt\` OutputChannel)`,
     `- **Ready Drafts Index:** \`${paths.readyMd}\``,
-    `- **Profile Dir:** \`${paths.profileDir}\``,
+    '- **Strict Draft-Only HITL:** Never auto-submits reports · Never bypasses CAPTCHA/Turnstile/2FA/Login.',
     '',
-    '**Strict Draft-Only HITL Invariants:**',
-    '- Stages drafts only — **never** clicks Submit Report automatically.',
-    '- **Never** bypasses Cloudflare Turnstile, CAPTCHA, 2FA, or Login prompts.',
-    '',
-    '**Control Commands:** `@hunt247 /status` · `@hunt247 /stop` · `@hunt247 /inbox` · `@hunt247 /vision <url>` · `@hunt247 /gmail` · `@hunt247 /schedule`',
+    '**Tip:** Use `@director /start` for the unified 7-stage 24/7 Director orchestrator.',
   ].join('\n');
 
-  return Object.assign({ status: 'started', alive: true, markdown: md }, stateObj);
+  return Object.assign({ status: 'started', alive: true, submission_allowed: false, auto_submit_forbidden: true, markdown: md }, stateObj);
 }
 
 function stopHunt247Daemon(options = {}) {
@@ -1382,74 +1926,36 @@ async function runHunt247OnceAsync(options = {}) {
       PYTHONIOENCODING: 'utf-8',
       PYTHONUNBUFFERED: '1',
     }),
-    Number(options.timeoutMs || 600000)
+    Number(options.timeoutMs || 600000),
+    'rfchunt',
+    'hunt247-once'
   );
-  const stdoutTail = String(res.stdout || '').slice(-3500);
-  const stderrTail = String(res.stderr || '').slice(-1500);
   const md = [
     '### 🛰️ HugOS IDE · `@hunt247` Single-Cycle Run (`hunt.py --once`)',
     '',
     `- **Exit Code:** \`${res.status}\``,
     `- **Ready Drafts Index:** \`${paths.readyMd}\``,
-    stdoutTail ? `\n\`\`\`text\n${stdoutTail.trim()}\n\`\`\`` : '',
-    stderrTail ? `\n\`\`\`text\n${stderrTail.trim()}\n\`\`\`` : '',
-  ].filter(Boolean).join('\n');
+    '- **Live Logs:** `rfchunt` OutputChannel (`View -> Output`)',
+  ].join('\n');
   return {
     status: res.status === 0 ? 'ok' : 'error',
     exit_code: res.status,
     argv,
     ready_md: paths.readyMd,
-    stdout_tail: stdoutTail,
-    stderr_tail: stderrTail,
-    markdown: md,
-  };
-}
-
-async function manageHunt247ScheduleAsync(install, options = {}) {
-  const { rfchuntRoot, pythonExe, argv } = buildHunt247Argv(
-    Object.assign({}, options, {
-      installSchedule: Boolean(install),
-      uninstallSchedule: !install,
-    })
-  );
-  const res = await spawnAsyncProcess(
-    pythonExe,
-    argv,
-    rfchuntRoot,
-    Object.assign({}, process.env, {
-      PYTHONPATH: rfchuntRoot,
-      PYTHONIOENCODING: 'utf-8',
-      PYTHONUNBUFFERED: '1',
-    }),
-    Number(options.timeoutMs || 60000)
-  );
-  const stdoutTail = String(res.stdout || '').slice(-2000);
-  const stderrTail = String(res.stderr || '').slice(-1000);
-  const verb = install ? 'Installed' : 'Uninstalled';
-  const md = [
-    `### 🗓️ HugOS IDE · \`@hunt247\` Task Scheduler ${verb}`,
-    '',
-    `- **Exit Code:** \`${res.status}\``,
-    stdoutTail ? `\n\`\`\`text\n${stdoutTail.trim()}\n\`\`\`` : '',
-    stderrTail ? `\n\`\`\`text\n${stderrTail.trim()}\n\`\`\`` : '',
-  ].filter(Boolean).join('\n');
-  return {
-    status: res.status === 0 ? 'ok' : 'error',
-    action: install ? 'install' : 'uninstall',
-    exit_code: res.status,
-    argv,
-    stdout_tail: stdoutTail,
-    stderr_tail: stderrTail,
+    stdout_tail: String(res.stdout || '').slice(-3500),
+    stderr_tail: String(res.stderr || '').slice(-1500),
+    submission_allowed: false,
+    auto_submit_forbidden: true,
     markdown: md,
   };
 }
 
 async function runGmailHackerOneSyncAsync(options = {}) {
   const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
-  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
   const maxMessages = Math.max(1, Math.min(100, Number(options.maxMessages || 30)));
   const dryRun = Boolean(options.dryRun);
   const cdpPort = Number(options.cdpPort || 9222);
+  const port = Number(options.port || 5000);
 
   // Check read-only whether a Gmail tab is open in the local CDP browser
   let openGmailTabs = [];
@@ -1478,37 +1984,31 @@ async function runGmailHackerOneSyncAsync(options = {}) {
     });
   } catch (_) {}
 
-  const pySnippet = [
-    'import json, sys',
-    'from pathlib import Path',
-    'root = Path(sys.argv[1])',
-    'dry = sys.argv[2] == "1"',
-    'max_m = int(sys.argv[3])',
-    'sys.path.insert(0, str(root))',
-    'from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync',
-    'res = run_pre_hunt_h1_email_rl_sync(reports_dir=root / "reports", dry_run=dry, max_messages=max_m)',
-    'print("__HUGOS_GMAIL_JSON__" + json.dumps(res, default=str))',
-  ].join('\n');
-
-  const res = await spawnAsyncProcess(
-    pythonExe,
-    ['-c', pySnippet, rfchuntRoot, dryRun ? '1' : '0', String(maxMessages)],
-    rfchuntRoot,
-    Object.assign({}, process.env, {
-      PYTHONPATH: rfchuntRoot,
-      PYTHONIOENCODING: 'utf-8',
-      PYTHONUNBUFFERED: '1',
-    }),
-    Number(options.timeoutMs || 90000)
-  );
-
   let parsed = null;
-  const stdoutStr = String(res.stdout || '');
-  const markerIdx = stdoutStr.lastIndexOf('__HUGOS_GMAIL_JSON__');
-  if (markerIdx !== -1) {
+  let syncError = null;
+  try {
+    parsed = await invokeRfcHuntMcpToolAsync(
+      'rfchunt',
+      'art_sync_gmail_hackerone_rl',
+      { max_messages: maxMessages, dry_run: dryRun },
+      Object.assign({}, options, { rfchuntRoot, lane: 'query', timeoutMs: Number(options.timeoutMs || 60000) })
+    );
+  } catch (mcpErr) {
     try {
-      parsed = JSON.parse(stdoutStr.slice(markerIdx + '__HUGOS_GMAIL_JSON__'.length).trim());
-    } catch (_) {}
+      const lbResp = await postLoopbackJson(
+        '/api/rfchunt/gmail-sync',
+        { max_messages: maxMessages, dry_run: dryRun },
+        port,
+        Number(options.timeoutMs || 30000)
+      );
+      if (lbResp.statusCode === 200 && lbResp.data) {
+        parsed = lbResp.data;
+      } else {
+        syncError = (lbResp.data && lbResp.data.error) || mcpErr.message || String(mcpErr);
+      }
+    } catch (lbErr) {
+      syncError = `${mcpErr.message || mcpErr}; loopback: ${lbErr.message || lbErr}`;
+    }
   }
 
   const invitesCount = parsed ? Number(parsed.private_invitations_count || 0) : 0;
@@ -1516,12 +2016,12 @@ async function runGmailHackerOneSyncAsync(options = {}) {
   const eventsParsed = parsed ? Number(parsed.events_parsed || 0) : 0;
   const newEvents = parsed ? Number(parsed.new_events_ingested || 0) : 0;
   const srcMode = (parsed && parsed.source_mode) || 'auto';
-  const syncStatus = (parsed && parsed.status) || (res.status === 0 ? 'ok' : 'error');
+  const syncStatus = syncError ? 'error' : ((parsed && parsed.status) || 'ok');
 
   const lines = [
     '### 📧 HugOS IDE · Read-Only Gmail & HackerOne Triage RL Sync',
     '',
-    `- **Status:** \`${syncStatus}\` (source: \`${srcMode}\`, strictly read-only)`,
+    `- **Status:** \`${syncStatus}\` (source: \`${srcMode}\`, strictly read-only, dry_run=\`${dryRun}\`)`,
     `- **Open Gmail CDP Tab (\`:${cdpPort}\`):** ${openGmailTabs.length > 0 ? `✅ ${openGmailTabs[0].title || 'Gmail'}` : '⚪ Not open on CDP port'}`,
     `- **Private HackerOne Invitations:** \`${invitesCount}\` (new: \`${newInvites.length}\`)`,
     `- **Triage Outcomes Parsed / Ingested:** \`${eventsParsed}\` / \`${newEvents}\``,
@@ -1533,29 +2033,172 @@ async function runGmailHackerOneSyncAsync(options = {}) {
       lines.push(`- ${label}`);
     });
   }
-  if (res.status !== 0 && res.stderr) {
-    lines.push('', '```text', String(res.stderr).slice(-800).trim(), '```');
+  if (syncError) {
+    lines.push('', `> ⚠️ **Sync Error:** ${syncError}`);
   }
-  lines.push('', '**Read-Only Invariant:** Never sends, archives, modifies, or deletes any email; scrubs secrets/PII before saving RL calibration state.');
+  lines.push('', '**Read-Only Invariant:** Strictly `gmail.readonly` (`GET`-only / IMAP `EXAMINE` + `BODY.PEEK[]`); never sends, archives, modifies, or deletes any email.');
 
   return {
-    status: res.status === 0 ? 'ok' : 'error',
-    exit_code: res.status,
+    status: syncError ? 'error' : 'ok',
+    exit_code: syncError ? 1 : 0,
     sync_result: parsed,
     open_gmail_tabs: openGmailTabs,
+    error: syncError,
     markdown: lines.join('\n'),
+  };
+}
+
+function getDirectorReportPath(explicitRoot) {
+  return path.join(getHunt247StatePaths(explicitRoot).logDir, 'director_latest.json');
+}
+
+function appendDirectorLog(line, explicitRoot) {
+  const router = getBridgeLogRouter();
+  if (router) {
+    router.info('director', 'orchestrator', line);
+    return;
+  }
+  try {
+    const paths = getHunt247StatePaths(explicitRoot);
+    fs.mkdirSync(paths.logDir, { recursive: true });
+    const clean = String(line || '').replace(/\r?\n+/g, ' ').trim();
+    const entry = `[${new Date().toISOString()}] [INFO] [director/orchestrator] ${clean}\n`;
+    fs.appendFileSync(paths.logFile, entry, 'utf8');
+  } catch (_) {}
+}
+
+function parseDirectorStages(rawStages) {
+  if (rawStages === undefined || rawStages === null) {
+    return Array.from(DIRECTOR_STAGES);
+  }
+  let items;
+  if (Array.isArray(rawStages)) {
+    if (rawStages.length === 0) {
+      throw new Error('stages array cannot be empty');
+    }
+    items = rawStages.map((s) => String(s || '').trim());
+  } else if (typeof rawStages === 'string') {
+    const trimmed = rawStages.trim();
+    if (!trimmed) {
+      return Array.from(DIRECTOR_STAGES);
+    }
+    items = trimmed.split(',').map((s) => s.trim());
+  } else {
+    throw new Error('stages must be an array of stage names or comma-separated string');
+  }
+  const seen = new Set();
+  const out = [];
+  for (const s of items) {
+    if (!s || !DIRECTOR_STAGES.includes(s)) {
+      throw new Error(`Invalid director stage '${s}'. Allowed stages: ${DIRECTOR_STAGES.join(', ')}`);
+    }
+    if (!seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  if (out.length === 0) {
+    throw new Error('stages must contain at least one valid director stage');
+  }
+  return out;
+}
+
+function buildDirectorMarkdown(report) {
+  return formatCompactDirectorChatMarkdown(report);
+}
+
+let _ideDirectorDaemon = null;
+function getOrCreateDirectorDaemon(options = {}) {
+  const { DirectorDaemon } = require('./director_orchestrator');
+  if (!_ideDirectorDaemon || _ideDirectorDaemon._disposed) {
+    _ideDirectorDaemon = new DirectorDaemon(Object.assign({
+      owner: 'ide',
+      logRouter: getBridgeLogRouter(),
+    }, options));
+  }
+  return _ideDirectorDaemon;
+}
+
+async function runThreatHuntDirectorAsync(options = {}) {
+  const { DirectorDaemon } = require('./director_orchestrator');
+  const daemon = new DirectorDaemon(Object.assign({
+    owner: options.owner || 'ide',
+    logRouter: options.logRouter || getBridgeLogRouter(),
+  }, options));
+  try {
+    const res = await daemon.runOnce(options);
+    return res;
+  } finally {
+    await daemon.dispose();
+  }
+}
+
+async function controlDirectorDaemonAsync(action, options = {}) {
+  const daemon = getOrCreateDirectorDaemon(options);
+  return daemon.handleControlAction(action, options);
+}
+
+function getDirectorStatus(options = {}) {
+  const paths = getHunt247StatePaths(options.rfchuntRoot);
+  const statePath = path.join(paths.logDir, 'director_state.json');
+  const reportPath = getDirectorReportPath(options.rfchuntRoot);
+  let stateObj = null;
+  if (fs.existsSync(statePath)) {
+    try {
+      stateObj = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    } catch (_) {}
+  }
+  let report = null;
+  if (fs.existsSync(reportPath)) {
+    try {
+      report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    } catch (_) {}
+  }
+
+  const combined = Object.assign(
+    {
+      loop_state: report ? (report.loop_state || report.status || 'idle') : 'idle',
+      submission_allowed: false,
+      auto_submit_forbidden: true,
+    },
+    stateObj || {},
+    report && (!stateObj || !stateObj.last_report) ? { last_report: report } : {}
+  );
+  combined.submission_allowed = false;
+  combined.auto_submit_forbidden = true;
+
+  const markdown = formatCompactDirectorChatMarkdown(combined);
+  return {
+    status: combined.loop_state || (report ? report.status : 'idle'),
+    has_report: Boolean(report || (stateObj && stateObj.last_report)),
+    report_path: reportPath,
+    state_path: statePath,
+    state: combined,
+    report: report || (stateObj && stateObj.last_report) || null,
+    submission_allowed: false,
+    auto_submit_forbidden: true,
+    markdown,
   };
 }
 
 module.exports = {
   VALID_ACTIONS,
   HITL_INVARIANTS,
+  DIRECTOR_STAGES,
+  RfcHuntMcpClient,
+  getSharedMcpPool,
+  disposeMcpPool,
+  setBridgeLogRouter,
+  getBridgeLogRouter,
+  acquireAutoProvisionLock,
+  releaseAutoProvisionLock,
   escapeHtml,
   resolveRfcHuntRoot,
   resolvePythonExecutable,
   detectCaptchaOrTwoFactor,
   parseHackerOneInteractiveGoal,
   invokeRfcHuntMcpTool,
+  invokeRfcHuntMcpToolAsync,
   buildHitlHackerOneMarkdown,
   validateHackerOneUrl,
   runHackerOneInteractiveInIde,
@@ -1565,15 +2208,53 @@ module.exports = {
   runRfcHuntAutoProvisionAsync,
   validateProxyArg,
   buildRfcHuntEnsembleMarkdown,
+  buildRfcHuntEnsembleArgs,
   runRfcHuntAllEnsembleProxy,
   runRfcHuntAllEnsembleProxyAsync,
   getHunt247StatePaths,
   isProcessAlive,
   buildHunt247Argv,
+  checkHackerOneEnvLocalConfigured,
   startHunt247Daemon,
   getHunt247Status,
   stopHunt247Daemon,
   runHunt247OnceAsync,
-  manageHunt247ScheduleAsync,
   runGmailHackerOneSyncAsync,
+  getDirectorReportPath,
+  appendDirectorLog,
+  parseDirectorStages,
+  buildDirectorMarkdown,
+  runThreatHuntDirectorAsync,
+  controlDirectorDaemonAsync,
+  getDirectorStatus,
 };
+
+if (require.main === module) {
+  (async () => {
+    const argv = process.argv.slice(2);
+    if (argv.includes('--director-json')) {
+      let stdinText = '';
+      if (!process.stdin.isTTY) {
+        process.stdin.setEncoding('utf8');
+        for await (const chunk of process.stdin) {
+          stdinText += chunk;
+        }
+      }
+      const trimmed = stdinText.trim();
+      const opts = trimmed ? JSON.parse(trimmed) : {};
+      const res = await runThreatHuntDirectorAsync(opts);
+      process.stdout.write('\n__DIRECTOR_JSON__' + JSON.stringify(res) + '\n');
+      disposeMcpPool();
+      process.exit(res && res.status === 'error' ? 1 : 0);
+    } else if (argv.includes('--director-status')) {
+      const st = getDirectorStatus();
+      process.stdout.write('\n__DIRECTOR_JSON__' + JSON.stringify(st) + '\n');
+      process.exit(0);
+    }
+  })().catch((err) => {
+    const errPayload = { status: 'error', error: err && err.message ? err.message : String(err) };
+    process.stdout.write('\n__DIRECTOR_JSON__' + JSON.stringify(errPayload) + '\n');
+    disposeMcpPool();
+    process.exit(1);
+  });
+}

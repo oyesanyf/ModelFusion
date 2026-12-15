@@ -833,8 +833,8 @@ foreach ($vDir in $versionedDirs) {
         Copy-Item -Path $srcPkg -Destination (Join-Path $vCopilotDir "package.json") -Force
     }
     
-    # 4. Copilot dist/{extension.js,test-extension.js,sanity-test-extension.js,rfchunt_ide_bridge.js}
-    foreach ($bundleName in @('extension.js', 'test-extension.js', 'sanity-test-extension.js', 'rfchunt_ide_bridge.js')) {
+    # 4. Copilot dist/{extension.js,test-extension.js,sanity-test-extension.js,rfchunt_ide_bridge.js,director_orchestrator.js,director_log_router.js}
+    foreach ($bundleName in @('extension.js', 'test-extension.js', 'sanity-test-extension.js', 'rfchunt_ide_bridge.js', 'director_orchestrator.js', 'director_log_router.js')) {
         $srcExt = Join-Path $vsCodePackDir "resources\app\extensions\copilot\dist\$bundleName"
         if (Test-Path $srcExt) {
             $dstExt = Join-Path $vCopilotDistDir $bundleName

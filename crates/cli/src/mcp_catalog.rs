@@ -1644,12 +1644,12 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "icon": "🛡️",
             "category": "security",
             "label": "HackerOne Interactive Computer Use",
-            "description": "Process HackerOne interactive workflows (inspect_scope, check_inbox, stage_draft, submit_approved_draft) via live CDP + ModelFusion Computer Use + RFCHunt draft validation with strict CAPTCHA/Turnstile and HITL approval gates",
+            "description": "Process HackerOne interactive workflows (inspect_scope, check_inbox, stage_draft) via live CDP + ModelFusion Computer Use + RFCHunt draft validation with strict CAPTCHA/Turnstile and Draft-Only HITL approval gates",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "program_handle": {"type": "string", "description": "HackerOne program handle (e.g. 'github', 'stripe')"},
-                    "action": {"type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"], "default": "stage_draft", "description": "Interactive HackerOne workflow action"},
+                    "action": {"type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft"], "default": "stage_draft", "description": "Interactive HackerOne workflow action (Draft-Only HITL enforced)"},
                     "staged_draft_path": {"type": "string", "description": "Optional path to RFCHunt staged HackerOne draft JSON payload"},
                     "existing_draft_url": {"type": "string", "description": "Optional existing https://hackerone.com/... URL to ground"},
                     "goal": {"type": "string", "description": "Optional natural language computer-use goal override"},
@@ -1676,7 +1676,7 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
                 "properties": {
                     "url": {"type": "string", "description": "Target https://hackerone.com/... URL to inspect with live CDP and local computer vision"},
                     "program_handle": {"type": "string", "description": "Optional HackerOne program handle (e.g. 'github', 'stripe')"},
-                    "action": {"type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"], "default": "inspect_scope", "description": "HackerOne workflow action context"},
+                    "action": {"type": "string", "enum": ["inspect_scope", "check_inbox", "stage_draft"], "default": "inspect_scope", "description": "HackerOne workflow action context (Draft-Only HITL enforced)"},
                     "vision_target": {"type": "string", "description": "Optional safe UI element description to visually locate (e.g. 'Policy tab', 'Open reports filter')"},
                     "execute_vision_click": {"type": "boolean", "default": false, "description": "Click visually grounded element if safe (blocks submit/captcha/turnstile/login/2fa/delete)"},
                     "vision_model": {"type": "string", "description": "Optional Ollama vision model tag override (defaults to moondream:latest or best installed VLM)"},
@@ -1722,6 +1722,52 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
                     "force": {"type": "boolean", "default": false, "description": "Force re-provisioning of already installed tools"},
                     "no_models": {"type": "boolean", "default": true, "description": "Skip Ollama model downloads during tool provisioning"},
                     "no_docker": {"type": "boolean", "default": false, "description": "Skip Docker health/autofix checks"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "threat_hunt_director",
+            "cmd": "@director /run ",
+            "icon": "🎯",
+            "category": "security",
+            "label": "HugOS Threat Hunt Director",
+            "description": "Sequenced Threat Hunt Director orchestrator: automatically directs preflight -> read-only Gmail RL sync -> live CDP + moondream computer vision HackerOne check -> program ranking -> fast-ooda -> --all --ensemble --proxy -> QA & HITL handoff in order, streaming live logs to HugOS Hunt247 Output Panel. Draft-Only HITL: never auto-submits or bypasses CAPTCHA.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["run_once", "start_247", "pause_247", "resume_247", "stop_247", "status", "plan"], "default": "run_once", "description": "Director lifecycle control action"},
+                    "target": {"type": "string", "description": "Target local repository path or authorized scope (must not start with '-')"},
+                    "program": {"type": "string", "default": "generic", "description": "HackerOne program handle or profile (ASCII alphanumeric, '_' or '-')"},
+                    "hackerone_url": {"type": "string", "default": "https://hackerone.com/bugs", "description": "Strict allowlisted https://hackerone.com/... URL for live CDP & vision inspection"},
+                    "proxy": {"type": "string", "default": "auto", "description": "Proxy mode/URL: 'auto', 'none', or loopback http:// / https:// / socks5:// URL"},
+                    "stages": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional subset of stages in order: preflight, gmail_rl_sync, hackerone_vision_cdp, program_rank, fast_ooda, ensemble_audit, qa_and_handoff"
+                    },
+                    "interval_minutes": {"type": "integer", "default": 60, "minimum": 5, "description": "Cycle interval in minutes for 24/7 Director loop (minimum 5)"},
+                    "max_cycles": {"type": "integer", "default": 0, "description": "Maximum cycles to run in 24/7 mode (0 = continuous)"},
+                    "max_concurrent_audits": {"type": "integer", "default": 1, "minimum": 1, "description": "Maximum concurrent audits (default 1 sequential)"},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview and validate all Director stages without executing live probes or launching browser"},
+                    "use_vision": {"type": "boolean", "default": true, "description": "Use local Ollama moondream computer vision during HackerOne CDP check"},
+                    "auto_launch_browser": {"type": "boolean", "default": false, "description": "Automatically launch visible Chromium/Edge/HugOS Browser with CDP if not listening"},
+                    "cdp_port": {"type": "integer", "default": 9222, "description": "Loopback Chromium remote debugging port (default 9222)"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "gmail_readonly_sync",
+            "cmd": "@agent gmail-sync ",
+            "icon": "📧",
+            "category": "security",
+            "label": "Gmail Read-Only Sync (HackerOne / GitHub)",
+            "description": "Strictly read-only Gmail REST v1 client (GET-only, https://www.googleapis.com/auth/gmail.readonly verified) filtering @hackerone.com and @github.com senders into scrubbed DirectorInboxDelta items",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {"type": "boolean", "default": true, "description": "Verify OAuth gmail.readonly scope and preview without fetching or persisting state"},
+                    "max_results": {"type": "integer", "default": 20, "description": "Maximum recent Gmail messages to inspect (1..100)"},
+                    "query": {"type": "string", "description": "Optional extra Gmail search query appended to sender allowlist"}
                 }
             }
         }),

@@ -8,8 +8,13 @@ def patch_file(file_path):
     with open(file_path, "r", encoding="utf-8") as f:
         content = f.read()
 
-    if content.count('windowsHide: true') >= 12:
-        print(f"[OK] Already contains all windowsHide: true patches in {file_path}", flush=True)
+    has_unsafe_shell = bool(
+        re.search(r'child_process2\.spawnSync\("python",\s*\["-c",\s*"import openevolve"\],\s*\{\s*timeout:\s*2e3,\s*shell:\s*(?:true|process\.platform)', content)
+        or re.search(r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*cwd:\s*openEvolveDir,\s*env:\s*\{[^}]*\},\s*shell:\s*true', content)
+        or re.search(r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*env:\s*env36,\s*cwd:\s*avoDir,\s*shell:\s*true', content)
+    )
+    if content.count('windowsHide: true') >= 12 and not has_unsafe_shell:
+        print(f"[OK] Already contains all windowsHide: true & shell: false patches in {file_path}", flush=True)
         return True
 
     original = content
@@ -40,24 +45,24 @@ def patch_file(file_path):
         content
     )
 
-    # 4. Match 4: openevolve spawnSync
+    # 4. Match 4: openevolve spawnSync (enforce shell: false + windowsHide: true)
     content = re.sub(
-        r'child_process2\.spawnSync\("python",\s*\["-c",\s*"import openevolve"\],\s*\{\s*timeout:\s*2e3,\s*shell:\s*process\.platform\s*===\s*"win32",\s*stdio:\s*"ignore"\s*\}\)',
-        'child_process2.spawnSync("python", ["-c", "import openevolve"], { timeout: 2e3, shell: process.platform === "win32", stdio: "ignore", windowsHide: true })',
+        r'child_process2\.spawnSync\("python",\s*\["-c",\s*"import openevolve"\],\s*\{\s*timeout:\s*2e3,\s*shell:\s*(?:process\.platform\s*===\s*"win32"|true),\s*stdio:\s*"ignore"(?:,\s*windowsHide:\s*true)?\s*\}\)',
+        'child_process2.spawnSync("python", ["-c", "import openevolve"], { timeout: 2e3, shell: false, stdio: "ignore", windowsHide: true })',
         content
     )
 
-    # 5. Match 5: openEvolveDir spawn
+    # 5. Match 5: openEvolveDir spawn (enforce shell: false + windowsHide: true)
     content = re.sub(
-        r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*cwd:\s*openEvolveDir,\s*env:\s*\{\s*\.\.\.process\.env,\s*PYTHONIOENCODING:\s*"utf-8",\s*PYTHONUTF8:\s*"1"\s*\},\s*shell:\s*true\s*\}\)',
-        'child_process2.spawn(cmd, args2, { cwd: openEvolveDir, env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" }, shell: true, windowsHide: true })',
+        r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*cwd:\s*openEvolveDir,\s*env:\s*\{\s*\.\.\.process\.env,\s*PYTHONIOENCODING:\s*"utf-8",\s*PYTHONUTF8:\s*"1"\s*\},\s*shell:\s*true(?:,\s*windowsHide:\s*true)?\s*\}\)',
+        'child_process2.spawn(cmd, args2, { cwd: openEvolveDir, env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" }, shell: false, windowsHide: true })',
         content
     )
 
-    # 6. Match 6: avoDir spawn
+    # 6. Match 6: avoDir spawn (enforce shell: false + windowsHide: true)
     content = re.sub(
-        r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*env:\s*env36,\s*cwd:\s*avoDir,\s*shell:\s*true\s*\}\)',
-        'child_process2.spawn(cmd, args2, { env: env36, cwd: avoDir, shell: true, windowsHide: true })',
+        r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*env:\s*env36,\s*cwd:\s*avoDir,\s*shell:\s*true(?:,\s*windowsHide:\s*true)?\s*\}\)',
+        'child_process2.spawn(cmd, args2, { env: env36, cwd: avoDir, shell: false, windowsHide: true })',
         content
     )
 

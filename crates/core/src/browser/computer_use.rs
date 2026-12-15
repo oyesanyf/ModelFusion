@@ -1205,12 +1205,19 @@ impl ComputerUseAgent {
     }
 
     /// Parses structured HackerOne interactive context (program handle, action, target URL, staged draft path)
-    /// from a computer-use goal string, strictly enforcing `https://hackerone.com/...` targets.
+    /// from a computer-use goal string, strictly enforcing `https://hackerone.com/...` targets
+    /// and Draft-Only HITL (never returns `submit_approved_draft`).
     pub fn parse_hackerone_goal(goal: &str) -> (String, String, String, Option<String>) {
         let lower = goal.to_ascii_lowercase();
-        let action = if lower.contains("submit_approved_draft") || lower.contains("submit report") || lower.contains("submit draft") {
-            "submit_approved_draft"
-        } else if lower.contains("stage_draft") || lower.contains("stage draft") || lower.contains("create draft") || lower.contains("reports/new") || lower.contains(".json") {
+        let action = if lower.contains("stage_draft")
+            || lower.contains("stage draft")
+            || lower.contains("create draft")
+            || lower.contains("reports/new")
+            || lower.contains(".json")
+            || lower.contains("submit_approved_draft")
+            || lower.contains("submit report")
+            || lower.contains("submit draft")
+        {
             "stage_draft"
         } else if lower.contains("check_inbox") || lower.contains("inbox") || lower.contains("/bugs") || lower.contains("triage") {
             "check_inbox"
@@ -1335,6 +1342,52 @@ impl ComputerUseAgent {
         keywords.iter().any(|k| lower.contains(k))
     }
 
+    /// Detects whether an Ollama vision model (e.g. `moondream:latest`, `qwen2.5-vl`) is available
+    /// via `HUGOS_VISION_MODEL` or `GET {endpoint}/api/tags`, returning the resolved tag if found.
+    pub async fn detect_ollama_vision_model(endpoint: &str) -> Option<String> {
+        if let Ok(env_model) = std::env::var("HUGOS_VISION_MODEL") {
+            let trimmed = env_model.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let tags_url = format!("{}/api/tags", endpoint.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(1500))
+            .build()
+            .ok()?;
+        let resp = client.get(&tags_url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json = resp.json::<serde_json::Value>().await.ok()?;
+        let tags: Vec<String> = json
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("name")
+                            .or_else(|| item.get("model"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if crate::browser::vision_grounding::select_best_vision_model_from_tags(&tags).is_some() {
+            let resolved =
+                crate::browser::vision_grounding::VisionGroundingEngine::resolve_installed_vision_model(
+                    endpoint,
+                )
+                .await;
+            Some(resolved)
+        } else {
+            None
+        }
+    }
+
     /// Executes the closed-loop autonomous computer use goal.
     pub async fn run(&self, goal: &str) -> Result<ComputerUseResult, String> {
         let start_time = Instant::now();
@@ -1362,6 +1415,15 @@ impl ComputerUseAgent {
                     .as_deref()
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let ollama_endpoint = if self.endpoint.trim().is_empty() {
+                    std::env::var("LOCAL_OLLAMA_ENDPOINT")
+                        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string())
+                } else {
+                    self.endpoint.clone()
+                };
+                let detected_vision_model =
+                    Self::detect_ollama_vision_model(&ollama_endpoint).await;
+                let use_vision = detected_vision_model.is_some();
                 crate::browser::hackerone_cdp::run_live_hackerone_cdp_workflow(
                     crate::browser::hackerone_cdp::HackerOneCdpOptions {
                         target_url: target_url.clone(),
@@ -1372,6 +1434,8 @@ impl ComputerUseAgent {
                         fill_draft_fields: false,
                         staged_draft_json: staged_json,
                         screenshot_path: None,
+                        use_vision,
+                        vision_model: detected_vision_model,
                         ..Default::default()
                     },
                 )
@@ -1882,5 +1946,19 @@ mod tests {
         assert!(res.steps[2].execution_details.contains("RFCHUNT_DRAFT_VALIDATION"));
         assert!(res.steps[3].execution_details.contains("HITL_SUBMISSION_GATE"));
         assert!(res.final_message.contains("github"));
+    }
+
+    #[test]
+    fn test_parse_hackerone_goal_enforces_draft_only_hitl() {
+        for phrase in [
+            "hackerone github submit_approved_draft",
+            "hackerone github submit report",
+            "hackerone github submit draft",
+        ] {
+            let (handle, action, _url, _draft) = ComputerUseAgent::parse_hackerone_goal(phrase);
+            assert_eq!(handle, "github");
+            assert_eq!(action, "stage_draft", "Draft-Only HITL must map '{}' to stage_draft", phrase);
+            assert_ne!(action, "submit_approved_draft");
+        }
     }
 }
