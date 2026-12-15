@@ -675,9 +675,21 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   const needsActionCount = obj.needs_action_reports_count != null
     ? obj.needs_action_reports_count
     : (summary.needs_action_reports_count != null ? summary.needs_action_reports_count : 0);
+  const needsActionReports = Array.isArray(obj.needs_action_reports)
+    ? obj.needs_action_reports
+    : (Array.isArray(summary.needs_action_reports) ? summary.needs_action_reports : []);
   const gatewayVpnRequired = Boolean(
     obj.gateway_vpn_required === true || summary.gateway_vpn_required === true
   );
+  const verificationZipCount = obj.verification_zip_count != null
+    ? obj.verification_zip_count
+    : (summary.verification_zip_count != null ? summary.verification_zip_count : 0);
+  const verificationZipPaths = Array.isArray(obj.verification_zip_paths)
+    ? obj.verification_zip_paths
+    : (Array.isArray(summary.verification_zip_paths) ? summary.verification_zip_paths : []);
+  const uploadedAttachmentsCount = obj.uploaded_attachments_count != null
+    ? obj.uploaded_attachments_count
+    : (summary.uploaded_attachments_count != null ? summary.uploaded_attachments_count : 0);
 
   const lines = [
     '### 🎯 Threat Hunt Director (`@director`)',
@@ -687,6 +699,11 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
 
   if (target) {
     lines.push(`- **Target:** \`${sanitizeTableCell(target, 96)}\``);
+  }
+  if (['preflight_provision', 'cycle_active', 'cooldown_wait'].includes(loopState)) {
+    lines.push(
+      `- **24/7 Autonomous Loop:** Active${obj.interval_minutes ? ` (every \`${obj.interval_minutes}m\`)` : ''}${obj.lock_owner_pid ? ` · PID \`${obj.lock_owner_pid}\`` : ''} · Paid BBP Auto-Rotation · All 7 Stages + PoC \`.zip\` + API Drafts`
+    );
   }
   if (obj.hitl_pause_reason) {
     lines.push(`- **⏸️ HITL Pause:** ${sanitizeTableCell(obj.hitl_pause_reason, 120)} (resolve in browser, then run \`@director /resume\`)`);
@@ -700,9 +717,32 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   lines.push(
     `- **Gmail Invites Queued:** \`${queueCount}\` · **Unread Notifications:** \`${unreadNotifCount}\` · **Needs More Info:** \`${needsActionCount}\``,
     `- **Synthesized & QA-Passed Drafts:** \`${qaPassedCount}\` (staged: \`${stagedCount}\`) · **Filtered Noise:** \`${filteredNoiseCount}\``,
-    `- **Drafts Ready:** \`${draftsReady}\` · **Portal API Intents:** \`${existingPortalIntents}\` · **API Drafts Posted (Unsubmitted):** \`${apiDraftsPosted}\``,
+    `- **Drafts Ready:** \`${draftsReady}\` · **Portal API Intents:** \`${existingPortalIntents}\` · **API Drafts Posted (Unsubmitted):** \`${apiDraftsPosted}\` · **PoC Archives (.zip):** \`${verificationZipCount}\` · **API Attachments Uploaded:** \`${uploadedAttachmentsCount}\``,
     `- **Tools Executed:** \`${toolsExecuted}\`${installedToolsCount ? ` (**Installed:** \`${sanitizeTableCell(installedToolsCount, 24)}\`)` : ''}${toolNamePreview} · **Violation Breaker:** \`${vbLabel}\` · **Auto-Submit:** \`false (HITL Locked)\``
   );
+  if (needsActionReports.length > 0) {
+    const idPreview = needsActionReports
+      .slice(0, 3)
+      .map((r) => {
+        const rawId = r && typeof r === 'object' ? (r.id || r.report_id || '') : r;
+        const cleanId = sanitizeTableCell(String(rawId || '').replace(/^#/, ''), 24);
+        return cleanId && cleanId !== '-' ? `\`#${cleanId}\`` : null;
+      })
+      .filter(Boolean)
+      .join(', ');
+    if (idPreview) {
+      lines.push(
+        `- **Needs More Info Reports:** ${idPreview}${needsActionReports.length > 3 ? ` (+${needsActionReports.length - 3} more)` : ''} — run \`@hackerone /package-poc\` to build a redacted \`.zip\``
+      );
+    }
+  }
+  if (verificationZipPaths.length > 0) {
+    const zipPreview = verificationZipPaths
+      .slice(0, 2)
+      .map((p) => `\`${sanitizeTableCell(path.basename(String(p)) || String(p), 64)}\``)
+      .join(', ');
+    lines.push(`- **Verification Archives (.zip):** ${zipPreview}${verificationZipPaths.length > 2 ? `, +${verificationZipPaths.length - 2} more` : ''}`);
+  }
   if (draftUrls.length > 0) {
     lines.push(`- **Unsubmitted Draft URLs:** ${draftUrls.slice(0, 3).map((u) => sanitizeTableCell(u, 80)).join(', ')}`);
   }

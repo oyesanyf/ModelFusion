@@ -337,16 +337,52 @@ const KNOWN_REPO_PROGRAM_ALIASES = Object.freeze({
   shopify: 'shopify',
   gitlab: 'gitlab',
   coinbase: 'coinbase',
+  aws: 'aws_vdp',
+  awslabs: 'aws_vdp',
+  amazonlinux: 'aws_vdp',
+  ibm: 'ibm',
+  vercel: 'vercel',
+  temu: 'temu',
 });
+
+const KNOWN_VDP_HANDLES = new Set([
+  'ibm',
+  'aws_vdp',
+  'deptofdefense',
+  'rails',
+  'ruby',
+  'henkel_vdp',
+  'servicenow-disclosure',
+  'anthropic-cyber-jailbreak',
+]);
 
 function inferProgramFromRepoDir(repoDirName, rankedPrograms = []) {
   const base = String(repoDirName || '').trim();
   if (!base) return null;
+  const programs = Array.isArray(rankedPrograms) ? rankedPrograms : [];
+  const normalizedRepoSlug = base.replace('__', '/').toLowerCase();
+  for (const p of programs) {
+    if (!p || typeof p !== 'object') continue;
+    const inScopeRepos = Array.isArray(p.in_scope_repos) ? p.in_scope_repos : [];
+    const matchedRepo = inScopeRepos.some((r) => {
+      const slug = String(r || '')
+        .trim()
+        .replace(/^https?:\/\/github\.com\//i, '')
+        .replace(/\.git$/i, '')
+        .replace(/\/+$/, '')
+        .toLowerCase();
+      return slug === normalizedRepoSlug;
+    });
+    if (matchedRepo) {
+      const h = String(p.handle || p.program_handle || p.name || '').trim().toLowerCase();
+      if (h) return h;
+    }
+  }
   const rawPrefix = base.includes('__') ? base.split('__')[0] : base;
   const lowPrefix = rawPrefix.toLowerCase();
   const singular = lowPrefix.endsWith('s') && lowPrefix.length > 3 ? lowPrefix.slice(0, -1) : lowPrefix;
   const rankedHandles = new Set(
-    (Array.isArray(rankedPrograms) ? rankedPrograms : [])
+    programs
       .map((p) => String((p && (p.handle || p.program_handle || p.name)) || '').trim().toLowerCase())
       .filter(Boolean)
   );
@@ -355,6 +391,28 @@ function inferProgramFromRepoDir(repoDirName, rankedPrograms = []) {
   if (KNOWN_REPO_PROGRAM_ALIASES[lowPrefix]) return KNOWN_REPO_PROGRAM_ALIASES[lowPrefix];
   if (/^[A-Za-z0-9_-]{1,64}$/.test(rawPrefix)) return lowPrefix;
   return null;
+}
+
+function classifyProgramBountyTier(handle, rankedPrograms = []) {
+  const h = String(handle || '').trim().toLowerCase();
+  if (!h) return 'unknown';
+  const programs = Array.isArray(rankedPrograms) ? rankedPrograms : [];
+  const entry = programs.find(
+    (p) => p && String(p.handle || p.program_handle || p.name || '').trim().toLowerCase() === h
+  );
+  if (entry) {
+    if (
+      (entry.offers_bounties === true && entry.is_vdp !== true) ||
+      (Number(entry.bounty_max_usd || 0) > 0 && entry.is_vdp !== true)
+    ) {
+      return 'bbp';
+    }
+    if (entry.offers_bounties === false || entry.is_vdp === true) {
+      return 'vdp';
+    }
+  }
+  if (KNOWN_VDP_HANDLES.has(h)) return 'vdp';
+  return 'unknown';
 }
 
 function inspectTargetCapabilities(targetDir) {
@@ -923,8 +981,11 @@ class DirectorDaemon {
       hackeroneUrl: options.hackeroneUrl || 'https://hackerone.com/bugs',
       proxy: options.proxy || 'auto',
       stages: options.stages || null,
-      useVision: options.useVision !== false,
-      autoLaunchBrowser: Boolean(options.autoLaunchBrowser),
+      useVision: (options.useVision !== undefined ? options.useVision : options.use_vision) !== false,
+      autoLaunchBrowser: Boolean(options.autoLaunchBrowser !== undefined ? options.autoLaunchBrowser : options.auto_launch_browser),
+      includeVdp: Boolean(options.includeVdp !== undefined ? options.includeVdp : options.include_vdp),
+      createVerificationZip: (options.createVerificationZip !== undefined ? options.createVerificationZip : options.create_verification_zip) !== false,
+      runSandboxVerification: (options.runSandboxVerification !== undefined ? options.runSandboxVerification : options.run_sandbox_verification) !== false,
       rfchuntRoot: options.rfchuntRoot || null,
       onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
     };
@@ -969,6 +1030,8 @@ class DirectorDaemon {
     const base = {
       loop_state: 'idle',
       cycle_number: 0,
+      interval_minutes: this.intervalMinutes,
+      max_cycles: this.maxCycles,
       current_stage: null,
       active_program: this.defaultConfig.program || 'generic',
       active_target: this.defaultConfig.target || '',
@@ -995,6 +1058,9 @@ class DirectorDaemon {
       api_drafts_posted: 0,
       existing_portal_intents_count: 0,
       draft_urls: [],
+      verification_zip_count: 0,
+      verification_zip_paths: [],
+      uploaded_attachments_count: 0,
       installed_tools_count: '',
       tools_executed: 0,
       tools_executed_names: [],
@@ -1510,10 +1576,16 @@ class DirectorDaemon {
   }
 
   _applyRunParams(params = {}) {
-    if (params.workspaceRoot) this.defaultConfig.workspaceRoot = String(params.workspaceRoot).trim();
+    if (params.workspaceRoot || params.workspace_root) {
+      this.defaultConfig.workspaceRoot = String(params.workspaceRoot || params.workspace_root).trim();
+    }
     if (params.target) this.defaultConfig.target = String(params.target).trim();
-    if (params.explicitTarget !== undefined) {
-      this.defaultConfig.explicitTarget = Boolean(params.explicitTarget);
+    if (params.explicitTarget !== undefined || params.explicit_target !== undefined) {
+      const rawExplicit = params.explicitTarget !== undefined ? params.explicitTarget : params.explicit_target;
+      this.defaultConfig.explicitTarget = Boolean(rawExplicit);
+      if (rawExplicit === false && !params.program) {
+        this.defaultConfig.program = 'generic';
+      }
     } else if (params.target && String(params.target).trim() !== String(this.defaultConfig.workspaceRoot || '')) {
       this.defaultConfig.explicitTarget = true;
     }
@@ -1527,9 +1599,29 @@ class DirectorDaemon {
       this.cdpPort = Number(params.cdpPort !== undefined ? params.cdpPort : params.cdp_port);
     }
     if (params.port !== undefined) this.serverPort = Number(params.port);
-    if (params.rfchuntRoot) this.defaultConfig.rfchuntRoot = params.rfchuntRoot;
+    if (params.rfchuntRoot || params.rfchunt_root) {
+      this.defaultConfig.rfchuntRoot = params.rfchuntRoot || params.rfchunt_root;
+    }
+    const rawIncludeVdp = params.includeVdp !== undefined ? params.includeVdp : params.include_vdp;
+    if (rawIncludeVdp !== undefined) this.defaultConfig.includeVdp = Boolean(rawIncludeVdp);
+    const rawCreateZip = params.createVerificationZip !== undefined
+      ? params.createVerificationZip
+      : params.create_verification_zip;
+    if (rawCreateZip !== undefined) this.defaultConfig.createVerificationZip = Boolean(rawCreateZip);
+    const rawRunSandbox = params.runSandboxVerification !== undefined
+      ? params.runSandboxVerification
+      : params.run_sandbox_verification;
+    if (rawRunSandbox !== undefined) this.defaultConfig.runSandboxVerification = Boolean(rawRunSandbox);
+    const rawUseVision = params.useVision !== undefined ? params.useVision : params.use_vision;
+    if (rawUseVision !== undefined) this.defaultConfig.useVision = Boolean(rawUseVision);
+    const rawAutoLaunch = params.autoLaunchBrowser !== undefined
+      ? params.autoLaunchBrowser
+      : params.auto_launch_browser;
+    if (rawAutoLaunch !== undefined) this.defaultConfig.autoLaunchBrowser = Boolean(rawAutoLaunch);
     if (typeof params.onProgress === 'function') this.defaultConfig.onProgress = params.onProgress;
     if (typeof params.onHitlPause === 'function') this.options.onHitlPause = params.onHitlPause;
+    this.state.interval_minutes = this.intervalMinutes;
+    this.state.max_cycles = this.maxCycles;
     this.state.active_program = this.defaultConfig.program || this.state.active_program;
     if (this.defaultConfig.target) {
       this.state.active_target = this.defaultConfig.target;
@@ -1537,13 +1629,14 @@ class DirectorDaemon {
   }
 
   async _run247Loop() {
+    let sessionCycles = 0;
     try {
       while (!this._disposed) {
         if (['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
           break;
         }
-        if (this.maxCycles > 0 && this.state.cycle_number >= this.maxCycles) {
-          this.logRouter.info('director', 'loop', `Reached max_cycles=${this.maxCycles}; stopping cleanly.`);
+        if (this.maxCycles > 0 && sessionCycles >= this.maxCycles) {
+          this.logRouter.info('director', 'loop', `Reached max_cycles=${this.maxCycles} (sessionCycles=${sessionCycles}); stopping cleanly.`);
           this._transitionState('stopped', { current_stage: null, next_tick_at: null });
           break;
         }
@@ -1553,11 +1646,20 @@ class DirectorDaemon {
         let report;
         try {
           report = await cyclePromise;
+        } catch (loopErr) {
+          const errMsg = loopErr && loopErr.message ? loopErr.message : String(loopErr);
+          this.logRouter.error('director', 'loop', `Unhandled cycle error (recovering via backoff): ${errMsg}`);
+          report = {
+            status: 'error',
+            rate_limited_or_transient_error: true,
+            error: errMsg,
+          };
         } finally {
           if (this._activeCyclePromise === cyclePromise) {
             this._activeCyclePromise = null;
           }
         }
+        sessionCycles++;
 
         if (['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
           break;
@@ -1576,7 +1678,8 @@ class DirectorDaemon {
           waitMs = this.intervalMinutes * 60 * 1000;
         }
 
-        if (this.maxCycles > 0 && this.state.cycle_number >= this.maxCycles) {
+        if (this.maxCycles > 0 && sessionCycles >= this.maxCycles) {
+          this.logRouter.info('director', 'loop', `Reached max_cycles=${this.maxCycles} (sessionCycles=${sessionCycles}); stopping cleanly.`);
           this._transitionState('stopped', { current_stage: null, next_tick_at: null });
           break;
         }
@@ -1598,6 +1701,9 @@ class DirectorDaemon {
   }
 
   _sleepInterruptible(ms) {
+    if (typeof this.options.sleepHook === 'function') {
+      return Promise.resolve(this.options.sleepHook(ms));
+    }
     return new Promise((resolve) => {
       this._cooldownResolve = resolve;
       const t = setTimeout(() => {
@@ -1610,6 +1716,68 @@ class DirectorDaemon {
       }
       this._cooldownTimer = t;
     });
+  }
+
+  async _ensureModelFusionServerRunning(port = this.serverPort, rfchuntRoot = null) {
+    if (typeof this.options.wakeServerHook === 'function') {
+      const hookRes = await this.options.wakeServerHook(port, rfchuntRoot);
+      if (hookRes && typeof hookRes === 'object') return hookRes;
+      const recheck = await getLoopbackJson('/health', port, 1500);
+      return {
+        attempted: true,
+        recovered: Boolean(recheck.ok),
+        health: recheck,
+        via: 'wakeServerHook',
+      };
+    }
+
+    const localApp = (process.env.LOCALAPPDATA && process.env.LOCALAPPDATA.trim()) || '';
+    const candidates = [];
+    if (localApp) {
+      candidates.push(path.join(localApp, 'HugOS IDE', 'bin', 'cliide.exe'));
+      candidates.push(path.join(localApp, 'HugOS IDE', 'bin', 'cli.exe'));
+    }
+    candidates.push(path.join(__dirname, '..', '..', '..', '..', 'bin', 'cliide.exe'));
+    candidates.push(path.join(__dirname, '..', 'bin', 'cliide.exe'));
+    candidates.push('c:\\harfile\\ModelFusion\\IDE\\bin\\cliide.exe');
+    candidates.push('c:\\harfile\\ModelFusion\\target\\release\\cli.exe');
+
+    const cliBin = candidates.find((p) => {
+      try {
+        return Boolean(p) && fs.existsSync(p) && fs.statSync(p).isFile();
+      } catch (_) {
+        return false;
+      }
+    });
+    if (!cliBin) {
+      return { attempted: false, recovered: false, reason: 'cli_binary_not_found' };
+    }
+
+    try {
+      const child = spawn(cliBin, ['--server', '--port', String(port)], {
+        detached: true,
+        windowsHide: true,
+        shell: false,
+        stdio: 'ignore',
+      });
+      child.unref();
+    } catch (spawnErr) {
+      return {
+        attempted: true,
+        recovered: false,
+        binary: cliBin,
+        error: spawnErr && spawnErr.message ? spawnErr.message : String(spawnErr),
+      };
+    }
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const probe = await getLoopbackJson('/health', port, 1500);
+      if (probe.ok) {
+        return { attempted: true, recovered: true, binary: cliBin, health: probe };
+      }
+    }
+    return { attempted: true, recovered: false, binary: cliBin };
   }
 
   _spawnLoggedProcess(channelKey, exe, argv, cwd, label, abortSignal, timeoutMs = 600000, extraEnv = null) {
@@ -1789,6 +1957,9 @@ class DirectorDaemon {
       api_drafts_posted: 0,
       existing_portal_intents_count: 0,
       draft_urls: [],
+      verification_zip_count: 0,
+      verification_zip_paths: [],
+      uploaded_attachments_count: 0,
       ready_md_exists: false,
       ready_md_preview: '',
     };
@@ -1836,7 +2007,7 @@ class DirectorDaemon {
 
       try {
         if (stage === 'preflight') {
-          const [mfHealth, ollamaTags, autoStatusRes] = await Promise.all([
+          let [mfHealth, ollamaTags, autoStatusRes] = await Promise.all([
             getLoopbackJson('/health', this.serverPort, 3000),
             getLoopbackJson('/api/tags', 11434, 3000),
             bridge.invokeRfcHuntMcpToolAsync(
@@ -1846,6 +2017,31 @@ class DirectorDaemon {
               { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
             ).catch((e) => ({ error: e.message || String(e) })),
           ]);
+          let serverAutoWoke = false;
+          let serverWakeResult = null;
+          if (!dryRun && !mfHealth.ok) {
+            this.logRouter.warn(
+              'director',
+              'preflight',
+              `[preflight] ModelFusion server on port ${this.serverPort} is offline — auto-waking cliide.exe...`
+            );
+            serverWakeResult = await this._ensureModelFusionServerRunning(this.serverPort, rfchuntRoot);
+            mfHealth = await getLoopbackJson('/health', this.serverPort, 1500);
+            serverAutoWoke = Boolean(mfHealth.ok);
+            if (serverAutoWoke) {
+              this.logRouter.info(
+                'director',
+                'preflight',
+                `[preflight] ModelFusion server on port ${this.serverPort} recovered online (auto_woke)`
+              );
+            } else {
+              this.logRouter.warn(
+                'director',
+                'preflight',
+                `[preflight] ModelFusion server on port ${this.serverPort} remained offline after auto-wake attempt`
+              );
+            }
+          }
           let provToolRes = null;
           try {
             provToolRes = await bridge.invokeRfcHuntMcpToolAsync(
@@ -1938,6 +2134,8 @@ class DirectorDaemon {
             critical_violations: criticalViolations,
             autoprovision_status: autoProvNote,
             modelfusion_health: mfHealth,
+            server_auto_woke: serverAutoWoke,
+            server_wake_result: serverWakeResult,
             ollama_online: ollamaTags.ok,
             vision_models: visionModels,
             h1_env: h1Env,
@@ -1960,7 +2158,7 @@ class DirectorDaemon {
               try { this.options.onHitlPause(pauseReason, stageRec.details); } catch (_) {}
             }
           } else {
-            stageRec.key_output = `tools=${toolsReady}, vb=${anyViolationBreaker ? 'TRIPPED' : 'CLEAN'}, ap=${autoProvNote}, h1_api=${h1Env.username_configured && h1Env.token_configured ? 'ok' : 'missing'}, server:${this.serverPort}=${mfHealth.ok ? 'online' : 'offline'}, ollama=${ollamaTags.ok ? ollamaModels.length : 'offline'} (vision=${visionModels.length})`;
+            stageRec.key_output = `tools=${toolsReady}, vb=${anyViolationBreaker ? 'TRIPPED' : 'CLEAN'}, ap=${autoProvNote}, h1_api=${h1Env.username_configured && h1Env.token_configured ? 'ok' : 'missing'}, server:${this.serverPort}=${mfHealth.ok ? (serverAutoWoke ? 'online(auto_woke)' : 'online') : 'offline'}, ollama=${ollamaTags.ok ? ollamaModels.length : 'offline'} (vision=${visionModels.length})`;
           }
         } else if (stage === 'gmail_rl_sync') {
           let sr = null;
@@ -2042,6 +2240,7 @@ class DirectorDaemon {
           let h1ApiNotifications = null;
           let h1ApiNeedsAction = null;
           const h1ApiWarnings = [];
+
           if (!dryRun) {
             const safeH1ApiCall = async (apiArgs) => {
               try {
@@ -2211,11 +2410,14 @@ class DirectorDaemon {
             stageRec.key_output = `invites=${invites}, parsed=${events}, ingested=${ingested}, queue=${(this.state.pending_targets_queue || []).length}${!dryRun ? `, unread_notif=${summary.unread_notifications_count}, needs_info=${summary.needs_action_reports_count}` : ''}${liveSignalScore != null ? `, signal=${liveSignalScore}` : ''}`;
           }
         } else if (stage === 'hackerone_vision_cdp') {
+          const useVision = cycleOptions.useVision !== undefined
+            ? Boolean(cycleOptions.useVision)
+            : (this.defaultConfig.useVision !== false);
           if (dryRun) {
             stageRec.status = 'dry_run';
             stageRec.key_output = `Planned CDP :${this.cdpPort} + moondream check on ${hackeroneUrl}`;
             summary.vision_summary = stageRec.key_output;
-            stageRec.details = { planned_url: hackeroneUrl, cdp_port: this.cdpPort, use_vision: true };
+            stageRec.details = { planned_url: hackeroneUrl, cdp_port: this.cdpPort, use_vision: useVision };
           } else {
             const resp = await postLoopbackJson(
               '/api/rfchunt/hackerone-vision',
@@ -2227,7 +2429,7 @@ class DirectorDaemon {
                 live_cdp: true,
                 auto_launch_browser: Boolean(cycleOptions.autoLaunchBrowser || this.defaultConfig.autoLaunchBrowser),
                 cdp_port: this.cdpPort,
-                use_vision: true,
+                use_vision: useVision,
                 goal: `Inspect ${hackeroneUrl} with HackerOne computer vision and live CDP`,
               },
               this.serverPort,
@@ -2374,8 +2576,10 @@ class DirectorDaemon {
               { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
             ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
 
-            // Smart real-target auto-selection with rotation across recently_audited_targets when explicitTarget === false
+            // Smart real-target auto-selection with Paid Cash BBP preference & rotation across recently_audited_targets when explicitTarget === false
+            const includeVdp = Boolean(cycleOptions.includeVdp || this.defaultConfig.includeVdp);
             let targetSource = explicitTarget ? 'explicit' : 'workspace_fallback';
+            let chosenCand = null;
             if (!explicitTarget) {
               const repTargets = Array.isArray(replenishRes && replenishRes.replenished_targets)
                 ? replenishRes.replenished_targets
@@ -2402,22 +2606,45 @@ class DirectorDaemon {
                 addPoolItem(path.join(reposCacheDir, dirName), 'repos_cache', '');
               }
 
+              for (const c of candidatePool) {
+                c.inferredProgram = c.programHint || inferProgramFromRepoDir(c.basename, ranked) || '';
+                c.bountyTier = classifyProgramBountyTier(c.inferredProgram, ranked);
+              }
+
+              let preferredPool = candidatePool;
+              const explicitProgramMatches = activeProgram !== 'generic'
+                ? candidatePool.filter((c) => c.inferredProgram && c.inferredProgram.toLowerCase() === activeProgram.toLowerCase())
+                : [];
+              const explicitVdpRequested =
+                activeProgram !== 'generic' && classifyProgramBountyTier(activeProgram, ranked) === 'vdp';
+              if (explicitProgramMatches.length > 0) {
+                preferredPool = explicitProgramMatches;
+              } else if (candidatePool.length > 0 && !includeVdp && !explicitVdpRequested) {
+                const bbpOnly = candidatePool.filter((c) => c.bountyTier === 'bbp');
+                if (bbpOnly.length > 0) {
+                  preferredPool = bbpOnly;
+                } else {
+                  const nonVdp = candidatePool.filter((c) => c.bountyTier !== 'vdp');
+                  preferredPool = nonVdp.length > 0 ? nonVdp : candidatePool;
+                }
+              }
+
               const recentList = Array.isArray(this.state.recently_audited_targets)
                 ? this.state.recently_audited_targets.map((x) => String(x || '').trim()).filter(Boolean)
                 : [];
               const recentLowSet = new Set(recentList.map((x) => x.toLowerCase()));
 
-              let chosenCand = candidatePool.find((c) => !recentLowSet.has(c.basename.toLowerCase())) || null;
-              if (!chosenCand && candidatePool.length > 0) {
+              chosenCand = preferredPool.find((c) => !recentLowSet.has(c.basename.toLowerCase())) || null;
+              if (!chosenCand && preferredPool.length > 0) {
                 const lastLow = recentList.length > 0 ? recentList[recentList.length - 1].toLowerCase() : '';
                 const recencyRank = (bnLow) => {
                   const idx = recentList.findIndex((r) => r.toLowerCase() === bnLow);
                   return idx === -1 ? -1 : idx;
                 };
-                const sortedByOldest = candidatePool
+                const sortedByOldest = preferredPool
                   .slice()
                   .sort((a, b) => recencyRank(a.basename.toLowerCase()) - recencyRank(b.basename.toLowerCase()));
-                chosenCand = (candidatePool.length > 1 && sortedByOldest[0].basename.toLowerCase() === lastLow)
+                chosenCand = (preferredPool.length > 1 && sortedByOldest[0].basename.toLowerCase() === lastLow)
                   ? sortedByOldest[1]
                   : sortedByOldest[0];
               }
@@ -2425,7 +2652,7 @@ class DirectorDaemon {
               if (chosenCand) {
                 activeTarget = chosenCand.targetPath;
                 targetSource = chosenCand.source;
-                const inferredProg = chosenCand.programHint || inferProgramFromRepoDir(chosenCand.basename, ranked);
+                const inferredProg = chosenCand.inferredProgram || chosenCand.programHint || inferProgramFromRepoDir(chosenCand.basename, ranked);
                 if (inferredProg && /^[A-Za-z0-9_-]{1,64}$/.test(String(inferredProg))) {
                   const infLow = String(inferredProg).toLowerCase();
                   const rankedMatch = ranked.some((p) => String((p && (p.handle || p.program_handle || p.name)) || '').toLowerCase() === infLow);
@@ -2533,8 +2760,11 @@ class DirectorDaemon {
               this.state.hacktivity_samples = hackSamples;
             }
 
+            const selectedBountyTier = chosenCand
+              ? chosenCand.bountyTier
+              : (explicitTarget ? 'explicit' : classifyProgramBountyTier(activeProgram, ranked));
             const topHandles = ranked.slice(0, 3).map((p) => p.handle || p.program_handle || p.name || '?').join(', ');
-            stageRec.key_output = `ranked=${ranked.length}${topHandles ? ` (top: ${topHandles})` : ''}, target=${path.basename(activeTarget)} (${targetSource}), program=${activeProgram}${summary.gateway_vpn_required ? ', gateway_vpn=true' : ''}${summary.scope_exclusions_count ? `, exclusions=${summary.scope_exclusions_count}` : ''}`;
+            stageRec.key_output = `ranked=${ranked.length}${topHandles ? ` (top: ${topHandles})` : ''}, target=${path.basename(activeTarget)} (${targetSource}), program=${activeProgram}, tier=${selectedBountyTier}${summary.gateway_vpn_required ? ', gateway_vpn=true' : ''}${summary.scope_exclusions_count ? `, exclusions=${summary.scope_exclusions_count}` : ''}`;
             stageRec.details = {
               sync_public_directory: syncRes,
               rank_programs: rankRes,
@@ -2556,6 +2786,8 @@ class DirectorDaemon {
               selected_target: activeTarget,
               target_source: targetSource,
               selected_program: activeProgram,
+              bounty_tier: selectedBountyTier,
+              paid_bbp_preferred: !includeVdp,
             };
           }
         } else if (stage === 'fast_ooda') {
@@ -2792,6 +3024,15 @@ class DirectorDaemon {
           const mergedAll = mergeToolFindingsNonNegating(allToolRuns);
           const candidates = mergedAll.merged_findings;
 
+          const createVerificationZip = cycleOptions.createVerificationZip !== undefined
+            ? Boolean(cycleOptions.createVerificationZip)
+            : (this.defaultConfig.createVerificationZip !== false);
+          const runSandboxVerification = !dryRun && (
+            cycleOptions.runSandboxVerification !== undefined
+              ? Boolean(cycleOptions.runSandboxVerification)
+              : (this.defaultConfig.runSandboxVerification !== false)
+          );
+
           if (!dryRun) {
             try {
               // 7a. PoC Verification (bb_run_linux_poc) for unverified candidates with poc_cmd + supported language
@@ -2837,9 +3078,16 @@ class DirectorDaemon {
                   repo_path: activeTarget,
                   out_dir: h1OutDir,
                   max_drafts: 3,
+                  create_verification_zip: createVerificationZip,
+                  run_sandbox_verification: runSandboxVerification,
                   dry_run: false,
                 },
-                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000 }
+                {
+                  rfchuntRoot,
+                  pythonExecutable: pythonExe,
+                  lane: runSandboxVerification ? 'exec' : 'query',
+                  timeoutMs: runSandboxVerification ? 120000 : 60000,
+                }
               ).catch((e) => ({ error: e.message || String(e) }));
 
               const synthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
@@ -2966,6 +3214,7 @@ class DirectorDaemon {
                       poc_verified: true,
                       poc_transcript: String(vc.poc_transcript || ''),
                       require_verified_poc: true,
+                      create_verification_zip: createVerificationZip,
                       out_path: outDraftPath,
                     },
                     { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
@@ -3039,7 +3288,7 @@ class DirectorDaemon {
                         action: 'stage_draft',
                         staged_draft_path: stagedDraftPath || undefined,
                         fill_draft_fields: true,
-                        use_vision: true,
+                        use_vision: cycleOptions.useVision !== undefined ? Boolean(cycleOptions.useVision) : (this.defaultConfig.useVision !== false),
                         live_cdp: true,
                         cdp_port: this.cdpPort,
                       },
@@ -3095,6 +3344,8 @@ class DirectorDaemon {
                 repo_path: activeTarget,
                 out_dir: path.join(rfchuntRoot, 'reports', 'hackerone'),
                 max_drafts: 3,
+                create_verification_zip: createVerificationZip,
+                run_sandbox_verification: runSandboxVerification,
                 dry_run: true,
               },
               { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000 }
@@ -3127,6 +3378,24 @@ class DirectorDaemon {
               readyDraftsCount = headingMatches ? headingMatches.length : (rawReady.trim() ? 1 : 0);
             } catch (_) {}
           }
+          const finalSynthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
+            ? synthResult.staged_drafts
+            : ((synthResult && Array.isArray(synthResult.drafts)) ? synthResult.drafts : []);
+          const rawZipPaths = []
+            .concat(synthResult && Array.isArray(synthResult.verification_zip_paths) ? synthResult.verification_zip_paths : [])
+            .concat(finalSynthDrafts.map((d) => d && (d.attachment_zip_path || d.verification_zip_path)))
+            .concat(stagedDraftResults.map((r) => r && (r.attachment_zip_path || r.verification_zip_path)));
+          const verificationZipPaths = Array.from(new Set(
+            rawZipPaths.map((p) => String(p || '').trim()).filter(Boolean)
+          ));
+          const postResultsForAttach = (postReadyResult && Array.isArray(postReadyResult.results)) ? postReadyResult.results : [];
+          const uploadedAttachmentsCount = (postReadyResult && postReadyResult.uploaded_attachments_count != null)
+            ? (Number(postReadyResult.uploaded_attachments_count) || 0)
+            : postResultsForAttach.reduce(
+              (acc, r) => acc + (r && Array.isArray(r.uploaded_attachments) ? r.uploaded_attachments.length : 0),
+              0
+            );
+
           this.state.drafts_ready_count = readyDraftsCount;
           this.state.qa_passed_count = qaPassedCount;
           this.state.staged_count = stagedCount;
@@ -3134,6 +3403,9 @@ class DirectorDaemon {
           this.state.api_drafts_posted = apiDraftsPosted;
           this.state.existing_portal_intents_count = existingPortalIntentsCount;
           this.state.draft_urls = draftUrls;
+          this.state.verification_zip_count = verificationZipPaths.length;
+          this.state.verification_zip_paths = verificationZipPaths;
+          this.state.uploaded_attachments_count = uploadedAttachmentsCount;
           summary.ready_md_exists = readyExists;
           summary.ready_drafts_count = readyDraftsCount;
           summary.qa_passed_count = qaPassedCount;
@@ -3142,16 +3414,22 @@ class DirectorDaemon {
           summary.api_drafts_posted = apiDraftsPosted;
           summary.existing_portal_intents_count = existingPortalIntentsCount;
           summary.draft_urls = draftUrls;
+          summary.verification_zip_count = verificationZipPaths.length;
+          summary.verification_zip_paths = verificationZipPaths;
+          summary.uploaded_attachments_count = uploadedAttachmentsCount;
           summary.ready_md_preview = readyPreview;
 
           stageRec.status = hitlTriggered ? 'paused_hitl' : (handoffErr ? 'partial' : (dryRun ? 'dry_run' : 'ok'));
-          stageRec.key_output = `synthesized_qa_passed=${qaPassedCount}, staged=${stagedCount}, noise_filtered=${filteredNoiseCount}, api_drafts_posted=${apiDraftsPosted}, portal_intents=${existingPortalIntentsCount}, ready_drafts=${readyDraftsCount}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
+          stageRec.key_output = `synthesized_qa_passed=${qaPassedCount}, staged=${stagedCount}, noise_filtered=${filteredNoiseCount}, api_drafts_posted=${apiDraftsPosted}, portal_intents=${existingPortalIntentsCount}, poc_zips=${verificationZipPaths.length}, api_attachments=${uploadedAttachmentsCount}, ready_drafts=${readyDraftsCount}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
           stageRec.details = {
             poc_verifications: pocVerifications,
             synthesize_and_stage: synthResult,
             qa_passed_count: qaPassedCount,
             staged_count: stagedCount,
             filtered_noise_count: filteredNoiseCount,
+            verification_zip_count: verificationZipPaths.length,
+            verification_zip_paths: verificationZipPaths,
+            uploaded_attachments_count: uploadedAttachmentsCount,
             qa_result: qaResult,
             check_drafts: checkDraftsResult,
             staged_draft_results: stagedDraftResults,
@@ -3318,13 +3596,20 @@ if (require.main === module) {
       logDir: typeof args['log-dir'] === 'string' ? args['log-dir'] : undefined,
       rfchuntRoot: typeof args['rfchunt-root'] === 'string' ? args['rfchunt-root'] : undefined,
       intervalMinutes: args['interval-minutes'] ? Number(args['interval-minutes']) : undefined,
-      maxCycles: args['max-cycles'] ? Number(args['max-cycles']) : 0,
+      maxCycles: args['max-cycles'] !== undefined ? Number(args['max-cycles']) : 0,
       target: typeof args.target === 'string' ? args.target : undefined,
       explicitTarget: typeof args.target === 'string' && args.target.trim().length > 0,
       program: typeof args.program === 'string' ? args.program : undefined,
       proxy: typeof args.proxy === 'string' ? args.proxy : 'auto',
       cdpPort: args['cdp-port'] ? Number(args['cdp-port']) : 9222,
       port: args.port ? Number(args.port) : 5000,
+      includeVdp: Boolean(args['include-vdp']),
+      createVerificationZip: !args['no-poc-zip'],
+      runSandboxVerification: !args['no-sandbox'],
+      useVision: !args['no-vision'],
+      autoLaunchBrowser: Boolean(args['auto-launch'] || args['auto-launch-browser']),
+      stages: typeof args.stages === 'string' ? args.stages : undefined,
+      hackeroneUrl: typeof args['hackerone-url'] === 'string' ? args['hackerone-url'] : undefined,
     };
 
     const daemon = new DirectorDaemon(opts);
@@ -3401,5 +3686,7 @@ module.exports = {
   inspectTargetCapabilities,
   selectToolsForProgramAndSurface,
   mergeToolFindingsNonNegating,
+  inferProgramFromRepoDir,
+  classifyProgramBountyTier,
   DirectorDaemon,
 };

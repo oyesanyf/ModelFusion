@@ -2260,6 +2260,180 @@ async function runHackerOneApiActionAsync(options = {}) {
   };
 }
 
+async function runPackagePocArchiveAsync(options = {}) {
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+  const rawPrompt = String(options.prompt || options.goal || '').trim();
+  const cleanPrompt = rawPrompt.replace(/^\/?(?:package-poc|poc)\b/i, '').trim();
+
+  const repoM = cleanPrompt.match(/--repo(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+  const fileM = cleanPrompt.match(/--file(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+  const lineM = cleanPrompt.match(/--line(?:=|\s+)(\d+)/i);
+  const intentM = cleanPrompt.match(/--attach-intent(?:=|\s+)(\d+)/i);
+  const draftFlagM = cleanPrompt.match(/--(?:staged-draft|draft)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+
+  const runSandbox = Boolean(
+    options.runSandboxVerification ||
+    options.run_sandbox_verification ||
+    /--sandbox\b/i.test(cleanPrompt)
+  );
+  const dryRun = Boolean(
+    options.dryRun ||
+    options.dry_run ||
+    /--dry-run\b/i.test(cleanPrompt)
+  );
+
+  const repoPath = String(
+    options.repoPath || options.repo_path || (repoM ? (repoM[1] || repoM[2] || repoM[3]) : '') || ''
+  ).trim();
+  const filePath = String(
+    options.filePath || options.file_path || (fileM ? (fileM[1] || fileM[2] || fileM[3]) : '') || ''
+  ).trim();
+  const rawLine = options.lineNumber != null
+    ? options.lineNumber
+    : (options.line_number != null ? options.line_number : (lineM ? Number(lineM[1]) : undefined));
+  const lineNumber = Number.isFinite(Number(rawLine)) && Number(rawLine) > 0 ? Number(rawLine) : undefined;
+  const attachToIntentId = String(
+    options.attachToIntentId || options.attach_to_intent_id || (intentM ? intentM[1] : '') || ''
+  ).trim();
+
+  let stagedDraftPath = String(
+    options.stagedDraftPath ||
+    options.staged_draft_path ||
+    (draftFlagM ? (draftFlagM[1] || draftFlagM[2] || draftFlagM[3]) : '') ||
+    ''
+  ).trim();
+
+  if (!stagedDraftPath && cleanPrompt) {
+    const stripped = cleanPrompt
+      .replace(/--repo(?:=|\s+)(?:"[^"]+"|'[^']+'|[^\s]+)/gi, '')
+      .replace(/--file(?:=|\s+)(?:"[^"]+"|'[^']+'|[^\s]+)/gi, '')
+      .replace(/--line(?:=|\s+)\d+/gi, '')
+      .replace(/--attach-intent(?:=|\s+)\d+/gi, '')
+      .replace(/--(?:staged-draft|draft)(?:=|\s+)(?:"[^"]+"|'[^']+'|[^\s]+)/gi, '')
+      .replace(/--(?:sandbox|dry-run)\b/gi, '')
+      .trim();
+    const posMatch = stripped.match(/(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
+    const candidateTok = posMatch ? (posMatch[1] || posMatch[2] || posMatch[3] || '').trim() : '';
+    if (candidateTok && !candidateTok.startsWith('-')) {
+      stagedDraftPath = candidateTok;
+    }
+  }
+
+  if (stagedDraftPath && !path.isAbsolute(stagedDraftPath)) {
+    const relCandidate = path.resolve(rfchuntRoot, stagedDraftPath);
+    if (fs.existsSync(relCandidate)) {
+      stagedDraftPath = relCandidate;
+    }
+  }
+
+  if (!stagedDraftPath) {
+    const h1Dir = path.join(rfchuntRoot, 'reports', 'hackerone');
+    if (fs.existsSync(h1Dir)) {
+      try {
+        const jsonDrafts = fs.readdirSync(h1Dir, { withFileTypes: true })
+          .filter((ent) => ent.isFile() && ent.name.toLowerCase().endsWith('.json'))
+          .map((ent) => {
+            const fullPath = path.join(h1Dir, ent.name);
+            let mtimeMs = 0;
+            try {
+              mtimeMs = fs.statSync(fullPath).mtimeMs || 0;
+            } catch (_) {}
+            return { fullPath, mtimeMs };
+          })
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        if (jsonDrafts.length > 0) {
+          stagedDraftPath = jsonDrafts[0].fullPath;
+        }
+      } catch (_) {}
+    }
+  }
+
+  const toolArgs = {};
+  if (stagedDraftPath) toolArgs.staged_draft_path = stagedDraftPath;
+  if (repoPath) toolArgs.repo_path = repoPath;
+  if (filePath) toolArgs.file_path = filePath;
+  if (lineNumber != null) toolArgs.line_number = lineNumber;
+  if (runSandbox) toolArgs.run_sandbox_verification = true;
+  if (attachToIntentId) toolArgs.attach_to_intent_id = attachToIntentId;
+  if (dryRun) toolArgs.dry_run = true;
+
+  const invokeMcp = typeof options.invokeMcpOverride === 'function'
+    ? options.invokeMcpOverride
+    : invokeRfcHuntMcpToolAsync;
+
+  const data = await invokeMcp(
+    'rfchunt-bugbounty',
+    'bb_package_poc_archive',
+    toolArgs,
+    {
+      rfchuntRoot,
+      pythonExecutable: pythonExe,
+      lane: runSandbox ? 'exec' : 'query',
+      timeoutMs: runSandbox ? 120000 : 45000,
+    }
+  );
+
+  const resObj = data && typeof data === 'object' ? data : {};
+  const zipPath = String(
+    resObj.zip_path || resObj.attachment_zip_path || resObj.archive_path || resObj.path || ''
+  ).trim();
+  const rawBytes = resObj.size_bytes ?? resObj.zip_size_bytes ?? resObj.bytes;
+  const sizeKb = resObj.size_kb != null
+    ? Number(resObj.size_kb).toFixed(1)
+    : (rawBytes != null ? (Number(rawBytes) / 1024).toFixed(1) : null);
+  const sha256 = String(resObj.sha256 || resObj.zip_sha256 || '').trim();
+  const includedFiles = (Array.isArray(resObj.included_files) && resObj.included_files.length > 0)
+    ? resObj.included_files
+    : ((Array.isArray(resObj.entries) && resObj.entries.length > 0)
+      ? resObj.entries
+      : ['README.md', 'report.md', 'source_evidence.txt', 'verification_transcript.txt', 'remediation.md', 'metadata.json']);
+  const verificationObj = resObj.verification && typeof resObj.verification === 'object' ? resObj.verification : {};
+  const verBackend = String(resObj.verification_backend || resObj.sandbox_backend || verificationObj.backend || (runSandbox ? 'sandbox' : 'offline'));
+  const verStatus = String(resObj.verification_status || verificationObj.status || (dryRun ? 'dry_run' : 'packaged'));
+  const attachStatus = String(
+    resObj.intent_attachment_status ||
+    resObj.attachment_status ||
+    (resObj.attached_to_intent_id ? `attached (#${resObj.attached_to_intent_id})` : '') ||
+    (attachToIntentId ? `requested (#${attachToIntentId})` : '')
+  ).trim();
+  const statusVal = resObj.error ? 'error' : String(resObj.status || 'ok');
+
+  const lines = [
+    '### 📦 Redacted Offline PoC Verification Archive (`@hackerone /package-poc`)',
+    '',
+    `- **Status:** \`${statusVal}\`${dryRun ? ' (`dry_run`)' : ''}`,
+  ];
+  if (stagedDraftPath) {
+    lines.push(`- **Source Staged Draft:** \`${stagedDraftPath}\``);
+  }
+  if (resObj.error) {
+    lines.push(`> ⚠️ **Packaging Error:** ${String(resObj.error).replace(/\r?\n+/g, ' ').trim()}`);
+  } else {
+    lines.push(
+      `- **Archive (.zip):** \`${zipPath || '(dry-run preview)'}\`${sizeKb != null ? ` · **Size:** \`${sizeKb} KB\`` : ''}${sha256 ? ` · **SHA-256:** \`${sha256}\`` : ''}`,
+      `- **Included Files:** ${includedFiles.map((f) => `\`${f}\``).join(', ')}`,
+      `- **Verification:** \`${verStatus}\` (backend: \`${verBackend}\`)`
+    );
+    if (attachStatus) {
+      lines.push(`- **Report Intent Attachment:** \`${attachStatus}\``);
+    }
+  }
+  lines.push(
+    '',
+    '> Upload this redacted `.zip` directly to HackerOne (e.g., for open-source `Needs More Info` reports) under **Draft-Only HITL** (`submission_allowed: false`, `auto_submit_forbidden: true`).'
+  );
+
+  return {
+    status: statusVal,
+    data: resObj,
+    zip_path: zipPath,
+    submission_allowed: false,
+    auto_submit_forbidden: true,
+    markdown: lines.join('\n'),
+  };
+}
+
 function getDirectorReportPath(explicitRoot) {
   return path.join(getHunt247StatePaths(explicitRoot).logDir, 'director_latest.json');
 }
@@ -2417,6 +2591,7 @@ module.exports = {
   runHackerOneInteractiveInIde,
   runHackerOneVisionUrlHunt,
   runHackerOneApiActionAsync,
+  runPackagePocArchiveAsync,
   getRfcHuntProvisionReport,
   runRfcHuntAutoProvision,
   runRfcHuntAutoProvisionAsync,
