@@ -4913,6 +4913,30 @@ struct Args {
     #[arg(long, help = "Loopback CDP port for --rfchunt-director")]
     rfchunt_director_cdp_port: Option<u16>,
 
+    /// Comma-separated stages for --rfchunt-director
+    #[arg(long, help = "Comma-separated stages for --rfchunt-director")]
+    rfchunt_director_stages: Option<String>,
+
+    /// Include VDP programs alongside Paid Cash BBPs in --rfchunt-director
+    #[arg(long, help = "Include VDP programs alongside Paid Cash BBPs in --rfchunt-director")]
+    rfchunt_director_include_vdp: bool,
+
+    /// Disable verification .zip archive creation in --rfchunt-director Stage 7
+    #[arg(long, help = "Disable verification .zip archive creation in --rfchunt-director Stage 7")]
+    rfchunt_director_no_poc_zip: bool,
+
+    /// Disable sandbox PoC verification in --rfchunt-director Stage 7
+    #[arg(long, help = "Disable sandbox PoC verification in --rfchunt-director Stage 7")]
+    rfchunt_director_no_sandbox: bool,
+
+    /// Disable computer vision checks in --rfchunt-director
+    #[arg(long, help = "Disable computer vision checks in --rfchunt-director")]
+    rfchunt_director_no_vision: bool,
+
+    /// Auto-launch HugOS Browser with CDP in --rfchunt-director
+    #[arg(long, help = "Auto-launch HugOS Browser with CDP in --rfchunt-director")]
+    rfchunt_director_auto_launch: bool,
+
     #[arg(long, default_value = "hybrid", help = "Decision model mode: hybrid, local, cloud, or fast")]
     decision_mode: String,
 
@@ -6509,6 +6533,34 @@ pub fn validate_rfchunt_director_payload(
         }
     }
 
+    for (snake_key, camel_key) in [
+        ("include_vdp", "includeVdp"),
+        ("create_verification_zip", "createVerificationZip"),
+        ("run_sandbox_verification", "runSandboxVerification"),
+        ("auto_launch_browser", "autoLaunchBrowser"),
+        ("use_vision", "useVision"),
+    ] {
+        if let Some(val) = payload.get(snake_key).or_else(|| payload.get(camel_key)) {
+            if val.is_null() {
+                continue;
+            }
+            if let Some(b) = val.as_bool() {
+                out.insert(snake_key.to_string(), serde_json::Value::Bool(b));
+            } else if let Some(s) = val.as_str() {
+                let low = s.trim().to_ascii_lowercase();
+                if low == "true" || low == "1" {
+                    out.insert(snake_key.to_string(), serde_json::Value::Bool(true));
+                } else if low == "false" || low == "0" {
+                    out.insert(snake_key.to_string(), serde_json::Value::Bool(false));
+                } else {
+                    return Err((400, format!("Invalid {}: expected boolean", snake_key)));
+                }
+            } else {
+                return Err((400, format!("Invalid {}: expected boolean", snake_key)));
+            }
+        }
+    }
+
     Ok(serde_json::Value::Object(out))
 }
 
@@ -6774,6 +6826,13 @@ pub async fn get_rfchunt_director_status() -> std::result::Result<serde_json::Va
 pub async fn run_rfchunt_director_action(
     payload: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, (u16, String)> {
+    run_rfchunt_director_action_ex(payload, false).await
+}
+
+pub async fn run_rfchunt_director_action_ex(
+    payload: serde_json::Value,
+    detached_cli: bool,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let normalized = validate_rfchunt_director_payload(&payload)?;
@@ -6782,6 +6841,44 @@ pub async fn run_rfchunt_director_action(
         .and_then(|v| v.as_str())
         .unwrap_or("run_once")
         .to_string();
+
+    if detached_cli
+        && matches!(
+            action.as_str(),
+            "start_247" | "pause_247" | "resume_247" | "stop_247" | "status"
+        )
+    {
+        if let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+        {
+            if let Ok(resp) = client
+                .post("http://127.0.0.1:5000/api/rfchunt/director")
+                .json(&normalized)
+                .send()
+                .await
+            {
+                let status = resp.status();
+                if let Ok(mut json_val) = resp.json::<serde_json::Value>().await {
+                    if status.is_success() {
+                        if let Some(obj) = json_val.as_object_mut() {
+                            obj.entry("via_master_server")
+                                .or_insert(serde_json::Value::Bool(true));
+                        }
+                        return Ok(json_val);
+                    } else {
+                        let err_msg = json_val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Master Server director request failed")
+                            .to_string();
+                        return Err((status.as_u16(), err_msg));
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(lock) = read_live_director_lock() {
         if matches!(
@@ -6846,6 +6943,85 @@ pub async fn run_rfchunt_director_action(
         if let Some(cdp) = normalized.get("cdp_port").and_then(|v| v.as_u64()) {
             extra_args.push("--cdp-port".to_string());
             extra_args.push(cdp.to_string());
+        }
+        if normalized.get("include_vdp").and_then(|v| v.as_bool()) == Some(true) {
+            extra_args.push("--include-vdp".to_string());
+        }
+        if normalized.get("create_verification_zip").and_then(|v| v.as_bool()) == Some(false) {
+            extra_args.push("--no-poc-zip".to_string());
+        }
+        if normalized.get("run_sandbox_verification").and_then(|v| v.as_bool()) == Some(false) {
+            extra_args.push("--no-sandbox".to_string());
+        }
+        if normalized.get("use_vision").and_then(|v| v.as_bool()) == Some(false) {
+            extra_args.push("--no-vision".to_string());
+        }
+        if normalized.get("auto_launch_browser").and_then(|v| v.as_bool()) == Some(true) {
+            extra_args.push("--auto-launch".to_string());
+        }
+        if let Some(stages_val) = normalized.get("stages") {
+            if let Some(arr) = stages_val.as_array() {
+                let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                if !joined.is_empty() {
+                    extra_args.push("--stages".to_string());
+                    extra_args.push(joined.join(","));
+                }
+            } else if let Some(s) = stages_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                extra_args.push("--stages".to_string());
+                extra_args.push(s.to_string());
+            }
+        }
+        if let Some(h1_url) = normalized.get("hackerone_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            extra_args.push("--hackerone-url".to_string());
+            extra_args.push(h1_url.to_string());
+        }
+
+        if detached_cli {
+            for arg in &extra_args {
+                if arg.chars().any(|c| c.is_control()) {
+                    return Err((400, "Invalid director daemon args: control character not allowed".to_string()));
+                }
+            }
+            let mut cmd = tokio::process::Command::new(&node_exe);
+            cmd.arg(&orchestrator_js)
+                .arg("--daemon")
+                .args(&extra_args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(false);
+            #[cfg(windows)]
+            {
+                // CREATE_NO_WINDOW (0x08000000) | DETACHED_PROCESS (0x00000008)
+                cmd.creation_flags(0x08000000 | 0x00000008);
+            }
+            let mut child = cmd.spawn().map_err(|e| {
+                (
+                    500,
+                    format!("Failed to spawn detached DirectorDaemon ({}): {}", orchestrator_js.display(), e),
+                )
+            })?;
+            let child_pid = child.id().unwrap_or(0);
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                return Err((
+                    500,
+                    format!(
+                        "Detached DirectorDaemon exited immediately after launch (status: {})",
+                        exit_status
+                    ),
+                ));
+            }
+            return Ok(serde_json::json!({
+                "status": "accepted",
+                "http_status": 202,
+                "action": "start_247",
+                "loop_state": "starting",
+                "daemon_pid": child_pid,
+                "detached_standalone": true,
+                "script": orchestrator_js.to_string_lossy(),
+                "log_stream": "/api/rfchunt/logs/stream?channel=director"
+            }));
         }
 
         let mut cmd = modelfusion_core::rfchunt_bridge::build_director_daemon_command(
@@ -8613,6 +8789,29 @@ where
                     normalized.push("--rfchunt-director-hackerone-url".to_string());
                     normalized.push(args[i + 1].clone());
                     i += 2;
+                } else if tok == "--stages" && i + 1 < args.len() {
+                    normalized.push("--rfchunt-director-stages".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--stages=") {
+                    normalized.push("--rfchunt-director-stages".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--include-vdp" {
+                    normalized.push("--rfchunt-director-include-vdp".to_string());
+                    i += 1;
+                } else if tok == "--no-poc-zip" {
+                    normalized.push("--rfchunt-director-no-poc-zip".to_string());
+                    i += 1;
+                } else if tok == "--no-sandbox" {
+                    normalized.push("--rfchunt-director-no-sandbox".to_string());
+                    i += 1;
+                } else if tok == "--no-vision" {
+                    normalized.push("--rfchunt-director-no-vision".to_string());
+                    i += 1;
+                } else if tok == "--auto-launch" || tok == "--auto-launch-browser" {
+                    normalized.push("--rfchunt-director-auto-launch".to_string());
+                    i += 1;
                 } else if tok == "--dry-run" {
                     normalized.push("--rfchunt-dry-run".to_string());
                     i += 1;
@@ -10394,8 +10593,26 @@ async fn run(args: Args) -> Result<()> {
             if let Some(cdp) = args.rfchunt_director_cdp_port {
                 obj.insert("cdp_port".to_string(), serde_json::json!(cdp));
             }
+            if let Some(ref st) = args.rfchunt_director_stages {
+                obj.insert("stages".to_string(), serde_json::json!(st));
+            }
+            if args.rfchunt_director_include_vdp {
+                obj.insert("include_vdp".to_string(), serde_json::json!(true));
+            }
+            if args.rfchunt_director_no_poc_zip {
+                obj.insert("create_verification_zip".to_string(), serde_json::json!(false));
+            }
+            if args.rfchunt_director_no_sandbox {
+                obj.insert("run_sandbox_verification".to_string(), serde_json::json!(false));
+            }
+            if args.rfchunt_director_no_vision {
+                obj.insert("use_vision".to_string(), serde_json::json!(false));
+            }
+            if args.rfchunt_director_auto_launch {
+                obj.insert("auto_launch_browser".to_string(), serde_json::json!(true));
+            }
         }
-        match run_rfchunt_director_action(payload).await {
+        match run_rfchunt_director_action_ex(payload, true).await {
             Ok(val) => {
                 println!("{}", serde_json::to_string_pretty(&val)?);
                 return Ok(());
@@ -31042,6 +31259,42 @@ public class Pr {
         );
         assert_eq!(
             super::validate_rfchunt_director_payload(&serde_json::json!({ "proxy": "http://evil.example:8080" }))
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // Preserve 24/7 boolean flags & reject submit_approved_draft on start_247
+        let flags_valid = super::validate_rfchunt_director_payload(&serde_json::json!({
+            "action": "start_247",
+            "include_vdp": true,
+            "create_verification_zip": false,
+            "run_sandbox_verification": false,
+            "auto_launch_browser": true,
+            "use_vision": false
+        }))
+        .expect("24/7 boolean flags must be preserved");
+        assert_eq!(flags_valid["action"], "start_247");
+        assert_eq!(flags_valid["include_vdp"], true);
+        assert_eq!(flags_valid["create_verification_zip"], false);
+        assert_eq!(flags_valid["run_sandbox_verification"], false);
+        assert_eq!(flags_valid["auto_launch_browser"], true);
+        assert_eq!(flags_valid["use_vision"], false);
+
+        let camel_valid = super::validate_rfchunt_director_payload(&serde_json::json!({
+            "action": "start",
+            "includeVdp": false,
+            "createVerificationZip": true,
+            "runSandboxVerification": true
+        }))
+        .expect("camelCase 24/7 boolean flags must normalize cleanly");
+        assert_eq!(camel_valid["action"], "start_247");
+        assert_eq!(camel_valid["include_vdp"], false);
+        assert_eq!(camel_valid["create_verification_zip"], true);
+        assert_eq!(camel_valid["run_sandbox_verification"], true);
+
+        assert_eq!(
+            super::validate_rfchunt_director_payload(&serde_json::json!({ "action": "submit_approved_draft" }))
                 .unwrap_err()
                 .0,
             400

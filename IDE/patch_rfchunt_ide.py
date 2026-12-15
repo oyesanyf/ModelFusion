@@ -134,6 +134,8 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'controlDirectorDaemonAsync' in content
         and 'explicitTarget' in content
         and 'runHackerOneApiActionAsync' in content
+        and 'runPackagePocArchiveAsync' in content
+        and 'includeVdp' in content
         and 'createOutputChannel("HugOS Hunt247")' not in content
         and 'HugOS Hunt247 Live' not in content
         and 'submit_approved_draft' not in content
@@ -233,7 +235,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const maxCycM = prompt.match(/--max-cycles(?:=|\\s+)(\\d+)/i);\n"
         f"                  const cleanedDirPrompt = prompt\n"
         f"                    .replace(/--(?:proxy|program|hackerone-url|url|stages|target|cdp-port|interval-minutes|max-cycles)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
-        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser)\\b/gi, \"\")\n"
+        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|include-vdp|no-poc-zip|no-sandbox)\\b/gi, \"\")\n"
         f"                    .replace(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/gi, \"\")\n"
         f"                    .trim();\n"
         f"                  const posTokens = cleanedDirPrompt.split(/\\s+/).filter((t) => t && !t.startsWith(\"-\") && ![\"run\", \"start\", \"resume\", \"plan\", \"direct\"].includes(t.toLowerCase()));\n"
@@ -250,6 +252,9 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    dryRun,\n"
         f"                    useVision: !/--no-vision\\b/i.test(prompt),\n"
         f"                    autoLaunchBrowser: /--auto-launch(?:-browser)?\\b/i.test(prompt),\n"
+        f"                    includeVdp: /--include-vdp\\b/i.test(prompt),\n"
+        f"                    createVerificationZip: !/--no-poc-zip\\b/i.test(prompt),\n"
+        f"                    runSandboxVerification: !/--no-sandbox\\b/i.test(prompt),\n"
         f"                    cdpPort: cdpM ? Number(cdpM[1]) : 9222,\n"
         f"                    intervalMinutes: intM ? Number(intM[1]) : undefined,\n"
         f"                    maxCycles: maxCycM ? Number(maxCycM[1]) : 0,\n"
@@ -280,6 +285,17 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const res = await _bridge.runHackerOneApiActionAsync({{ prompt, goal: prompt }});\n"
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: \"api\", status: res.status, action: res.action }} }};\n"
+        f"                }}\n"
+        f"                if (\n"
+        f"                  cmd === \"package-poc\" ||\n"
+        f"                  cmd === \"poc\" ||\n"
+        f"                  (participantRole === \"hackerone\" && /^\\/?(?:package-poc|poc)\\b/i.test(prompt)) ||\n"
+        f"                  (participantRole === \"rfchunt\" && /^\\/?(?:package-poc|poc)\\b/i.test(prompt))\n"
+        f"                ) {{\n"
+        f"                  stream.progress(\"Packaging redacted offline PoC verification .zip archive (Draft-Only HITL)...\");\n"
+        f"                  const res = await _bridge.runPackagePocArchiveAsync({{ prompt, goal: prompt }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: \"package-poc\", status: res.status, zip_path: res.zip_path || \"\" }} }};\n"
         f"                }}\n"
         f"                if (cmd === \"gmail\" || /^gmail\\b/i.test(prompt)) {{\n"
         f"                  stream.progress(\"Running strictly read-only Gmail & HackerOne Triage RL sync...\");\n"
@@ -637,6 +653,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "gmail", "description": "Read-only sync of Gmail HackerOne private invites & triage RL outcomes"},
         {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
         {"name": "api", "description": "Query HackerOne Hacker API v1 (balance, notifications, needs_action_reports, hacktivity, scope_exclusions, report_intents, etc.)"},
+        {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
 
@@ -737,6 +754,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "rfchunt-ensemble", "description": "Run RFCHunt --all --ensemble --proxy multi-engine security audit"},
         {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
         {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
+        {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
     for p in participants:

@@ -33,6 +33,8 @@ const {
   sendHttpControlRequest,
   selectToolsForProgramAndSurface,
   mergeToolFindingsNonNegating,
+  inferProgramFromRepoDir,
+  classifyProgramBountyTier,
 } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
 const {
   CHANNEL_DEFS,
@@ -1427,6 +1429,7 @@ async function main() {
         rfchuntRoot: tmpRfc,
         workspaceRoot: wsDir,
         explicitTarget: false,
+        includeVdp: true,
         writeFiles: true,
         bridge: rotBridge,
       });
@@ -1784,6 +1787,513 @@ async function main() {
     assert.ok(res.markdown.includes('@hackerone /api hacktivity'));
     assert.ok(res.markdown.includes('Critical Auth Bypass'));
     assert.ok(res.markdown.includes('submission_allowed: false'));
+  });
+
+  await runTest('R6.14: classifyProgramBountyTier & inferProgramFromRepoDir prefer Paid Cash BBP over VDPs in Stage 4 unless includeVdp or explicit VDP program', async () => {
+    const rankedSample = [
+      { handle: 'anthropic', offers_bounties: true, is_vdp: false, bounty_max_usd: 10000, roe_automated_prohibited: false },
+      { handle: 'aws_vdp', offers_bounties: false, is_vdp: true, in_scope_repos: ['https://github.com/awslabs/mcp', 'https://github.com/aws/aws-sdk.git/'], roe_automated_prohibited: false },
+      { handle: 'ibm', offers_bounties: false, is_vdp: true, roe_automated_prohibited: false },
+      { handle: 'custom_bbp', offers_bounties: true, is_vdp: false, in_scope_repos: ['https://github.com/someorg/target-repo.git'], roe_automated_prohibited: false },
+    ];
+    assert.strictEqual(inferProgramFromRepoDir('anthropics__claude-code', rankedSample), 'anthropic');
+    assert.strictEqual(inferProgramFromRepoDir('IBM__power-device-plugin', rankedSample), 'ibm');
+    assert.strictEqual(inferProgramFromRepoDir('awslabs__mcp', rankedSample), 'aws_vdp');
+    assert.strictEqual(inferProgramFromRepoDir('aws__aws-sdk', rankedSample), 'aws_vdp');
+    assert.strictEqual(inferProgramFromRepoDir('someorg__target-repo', rankedSample), 'custom_bbp');
+
+    assert.strictEqual(classifyProgramBountyTier('anthropic', rankedSample), 'bbp');
+    assert.strictEqual(classifyProgramBountyTier('ibm', rankedSample), 'vdp');
+    assert.strictEqual(classifyProgramBountyTier('aws_vdp', rankedSample), 'vdp');
+    assert.strictEqual(classifyProgramBountyTier('unlisted_prog', rankedSample), 'unknown');
+
+    const tmpDir = makeTempDir('director-r6-bbp-pref-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const wsDir = path.join(tmpDir, 'ide_workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const repoIbm = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'IBM__power-device-plugin');
+    const repoAws = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'awslabs__mcp');
+    const repoAnthropic = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'anthropics__claude-code');
+    fs.mkdirSync(repoIbm, { recursive: true });
+    fs.mkdirSync(repoAws, { recursive: true });
+    fs.mkdirSync(repoAnthropic, { recursive: true });
+
+    let daemon = null;
+    let daemonIncVdp = null;
+    let daemonExplicitVdp = null;
+    try {
+      const bbpBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'bb_rank_programs') {
+            return { ranked_programs: rankedSample };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return {
+              status: 'ok',
+              replenished_targets: [
+                { local_path: repoIbm, program_handle: 'ibm' },
+                { local_path: repoAws, program_handle: 'aws_vdp' },
+              ],
+            };
+          }
+          return { status: 'ok' };
+        },
+      });
+
+      // Default: Paid Cash BBP (anthropic) beats VDP (ibm, aws_vdp) even when replenish_hunt_queue lists VDPs first
+      daemon = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs1'),
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        writeFiles: true,
+        bridge: bbpBridge,
+      });
+      const rPaid = await daemon.runOnce({ target: wsDir, workspaceRoot: wsDir, explicitTarget: false, stages: ['program_rank'] });
+      assert.strictEqual(rPaid.target, repoAnthropic, 'Stage 4 selects Paid Cash BBP anthropics__claude-code over VDPs');
+      assert.strictEqual(rPaid.program, 'anthropic');
+      const s4Paid = rPaid.stages_executed.find((s) => s.stage === 'program_rank');
+      assert.strictEqual(s4Paid.details.bounty_tier, 'bbp');
+      assert.strictEqual(s4Paid.details.paid_bbp_preferred, true);
+      assert.ok(s4Paid.key_output.includes('tier=bbp'));
+
+      // With includeVdp: true -> accepts VDP from replenish_hunt_queue
+      daemonIncVdp = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs2'),
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        includeVdp: true,
+        writeFiles: true,
+        bridge: bbpBridge,
+      });
+      const rVdp = await daemonIncVdp.runOnce({ target: wsDir, workspaceRoot: wsDir, explicitTarget: false, stages: ['program_rank'] });
+      assert.strictEqual(rVdp.target, repoIbm, 'Stage 4 honors includeVdp=true and picks VDP');
+
+      // With explicit --program ibm -> narrows candidatePool to IBM__* even if anthropics__* is present
+      const explicitIbmBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'bb_rank_programs') {
+            return { ranked_programs: rankedSample };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return {
+              status: 'ok',
+              replenished_targets: [
+                { local_path: repoAnthropic, program_handle: 'anthropic' },
+                { local_path: repoIbm, program_handle: 'ibm' },
+              ],
+            };
+          }
+          return { status: 'ok' };
+        },
+      });
+      daemonExplicitVdp = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs3'),
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        program: 'ibm',
+        writeFiles: true,
+        bridge: explicitIbmBridge,
+      });
+      const rExpIbm = await daemonExplicitVdp.runOnce({ target: wsDir, workspaceRoot: wsDir, explicitTarget: false, program: 'ibm', stages: ['program_rank'] });
+      assert.strictEqual(rExpIbm.target, repoIbm, 'Stage 4 honors explicit --program ibm even when anthropic repo appears earlier');
+    } finally {
+      if (daemon) await daemon.dispose();
+      if (daemonIncVdp) await daemonIncVdp.dispose();
+      if (daemonExplicitVdp) await daemonExplicitVdp.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.15: Stage 7 requests create_verification_zip & run_sandbox_verification (exec lane) and surfaces zip paths + attachment counts', async () => {
+    const tmpDir = makeTempDir('director-r6-zip-s7-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    fs.writeFileSync(
+      path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+      'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+      'utf8'
+    );
+    const zipPath1 = path.join(tmpRfc, 'reports', 'hackerone', 'anthropic_poc_1.zip');
+    fs.mkdirSync(path.dirname(zipPath1), { recursive: true });
+    fs.writeFileSync(zipPath1, 'PK\x03\x04dummy', 'utf8');
+
+    const calls = [];
+    let daemon = null;
+    try {
+      const zipBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs, opts = {}) => {
+          calls.push({ tool: toolName, args: toolArgs || {}, opts });
+          if (toolName === 'bb_synthesize_and_stage_drafts') {
+            return {
+              status: 'completed',
+              qa_passed_count: 1,
+              staged_count: 1,
+              filtered_noise_count: 0,
+              verification_zip_paths: [zipPath1],
+              staged_drafts: [
+                {
+                  id: 202,
+                  title: 'Verified Archive Draft',
+                  program_handle: 'anthropic',
+                  staged: true,
+                  attachment_zip_path: zipPath1,
+                  vulnerability_information: '## Summary\nDetails.',
+                },
+              ],
+            };
+          }
+          if (toolName === 'bb_qa_drafts') {
+            return { status: 'completed', passed_count: 1, reports: [{ id: 202, passed: true }] };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return {
+              status: 'completed',
+              delivery_mode: toolArgs.delivery_mode,
+              auto_submitted: false,
+              submission_allowed: false,
+              staged_count: 1,
+              uploaded_attachments_count: 2,
+              draft_urls: ['https://hackerone.com/anthropic/reports/new'],
+              results: [{ staged: true, uploaded_attachments: ['a.zip', 'b.txt'] }],
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: zipBridge,
+      });
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        program: 'anthropic',
+        stages: ['qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      assert.strictEqual(report.submission_allowed, false);
+      assert.strictEqual(report.auto_submit_forbidden, true);
+
+      const synthCall = calls.find((c) => c.tool === 'bb_synthesize_and_stage_drafts');
+      assert.ok(synthCall, 'Stage 7 invokes bb_synthesize_and_stage_drafts');
+      assert.strictEqual(synthCall.args.create_verification_zip, true);
+      assert.strictEqual(synthCall.args.run_sandbox_verification, true);
+      assert.strictEqual(synthCall.opts.lane, 'exec', 'Sandbox verification synthesis runs on exec lane');
+      assert.strictEqual(synthCall.opts.timeoutMs, 120000);
+
+      assert.strictEqual(report.summary.verification_zip_count, 1);
+      assert.deepStrictEqual(report.summary.verification_zip_paths, [zipPath1]);
+      assert.strictEqual(report.summary.uploaded_attachments_count, 2);
+      assert.strictEqual(daemon.state.verification_zip_count, 1);
+      assert.deepStrictEqual(daemon.state.verification_zip_paths, [zipPath1]);
+      assert.strictEqual(daemon.state.uploaded_attachments_count, 2);
+
+      const s7 = report.stages_executed.find((s) => s.stage === 'qa_and_handoff');
+      assert.ok(s7.key_output.includes('poc_zips=1'));
+      assert.ok(s7.key_output.includes('api_attachments=2'));
+      assert.ok(report.markdown.includes('**PoC Archives (.zip):** `1`'));
+      assert.ok(report.markdown.includes('**API Attachments Uploaded:** `2`'));
+      assert.ok(report.markdown.includes('**Verification Archives (.zip):** `anthropic_poc_1.zip`'));
+
+      const stateOnDisk = JSON.parse(fs.readFileSync(path.join(logDir, 'director_state.json'), 'utf8'));
+      assert.strictEqual(stateOnDisk.verification_zip_count, 1);
+      assert.strictEqual(stateOnDisk.uploaded_attachments_count, 2);
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.16: bridge.runPackagePocArchiveAsync packages newest staged draft & patch_rfchunt_ide.py registers /package-poc', async () => {
+    assert.strictEqual(typeof bridge.runPackagePocArchiveAsync, 'function');
+    const tmpDir = makeTempDir('director-r6-pkg-poc-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const h1Dir = path.join(tmpRfc, 'reports', 'hackerone');
+    fs.mkdirSync(h1Dir, { recursive: true });
+    const olderDraft = path.join(h1Dir, 'old_draft.json');
+    const newerDraft = path.join(h1Dir, 'new_draft.json');
+    fs.writeFileSync(olderDraft, JSON.stringify({ title: 'Older' }), 'utf8');
+    fs.writeFileSync(newerDraft, JSON.stringify({ title: 'Newer' }), 'utf8');
+    const tOld = new Date(Date.now() - 60000);
+    const tNew = new Date();
+    fs.utimesSync(olderDraft, tOld, tOld);
+    fs.utimesSync(newerDraft, tNew, tNew);
+
+    const captured = [];
+    try {
+      const res = await bridge.runPackagePocArchiveAsync({
+        rfchuntRoot: tmpRfc,
+        prompt: '/package-poc --sandbox --attach-intent 4292238 --line 55',
+        invokeMcpOverride: async (srv, toolName, toolArgs, opts) => {
+          captured.push({ srv, toolName, toolArgs, opts });
+          return {
+            status: 'ok',
+            zip_path: path.join(h1Dir, 'new_draft_verification.zip'),
+            size_bytes: 4096,
+            sha256: 'deadbeef1234',
+            entries: ['README.md', 'report.md', 'source_evidence.txt', 'verification_transcript.txt', 'remediation.md', 'metadata.json', 'custom_poc_entry.log'],
+            verification_backend: 'linux_docker',
+            verification_status: 'verified',
+            intent_attachment_status: 'attached (#4292238)',
+          };
+        },
+      });
+
+      assert.strictEqual(res.status, 'ok');
+      assert.strictEqual(res.submission_allowed, false);
+      assert.strictEqual(res.auto_submit_forbidden, true);
+      assert.strictEqual(captured.length, 1);
+      assert.strictEqual(captured[0].srv, 'rfchunt-bugbounty');
+      assert.strictEqual(captured[0].toolName, 'bb_package_poc_archive');
+      assert.strictEqual(captured[0].opts.lane, 'exec');
+      assert.strictEqual(captured[0].toolArgs.staged_draft_path, newerDraft);
+      assert.strictEqual(captured[0].toolArgs.run_sandbox_verification, true);
+      assert.strictEqual(captured[0].toolArgs.attach_to_intent_id, '4292238');
+      assert.strictEqual(captured[0].toolArgs.line_number, 55);
+      assert.ok(res.markdown.includes('new_draft_verification.zip'));
+      assert.ok(res.markdown.includes('4.0 KB'));
+      assert.ok(res.markdown.includes('deadbeef1234'));
+      assert.ok(res.markdown.includes('`custom_poc_entry.log`'));
+      assert.ok(res.markdown.includes('submission_allowed: false'));
+
+      const patchPy = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'patch_rfchunt_ide.py'), 'utf8');
+      assert.ok(patchPy.includes('runPackagePocArchiveAsync'), 'patch_rfchunt_ide.py wires runPackagePocArchiveAsync');
+      assert.ok(patchPy.includes('"package-poc"'), 'patch_rfchunt_ide.py registers package-poc command');
+      assert.ok(patchPy.includes('--include-vdp'), 'patch_rfchunt_ide.py passes --include-vdp to director');
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.17: start247 persists 24/7 flags, counts maxCycles per-session from cycle 10->12, auto-rotates Paid BBP repos & survives errors via backoff', async () => {
+    const tmpDir = makeTempDir('director-r6-247-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const wsDir = path.join(tmpDir, 'ide_workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const repo1 = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'anthropics__claude-code');
+    const repo2 = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'anthropics__claude-agent-sdk-python');
+    fs.mkdirSync(repo1, { recursive: true });
+    fs.mkdirSync(repo2, { recursive: true });
+    const logDir = path.join(tmpDir, 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logDir, 'director_state.json'),
+      JSON.stringify({
+        loop_state: 'idle',
+        cycle_number: 10,
+        active_program: 'ibm',
+        active_target: wsDir,
+        recently_audited_targets: [],
+      }),
+      'utf8'
+    );
+
+    const selectedRepos = [];
+    const synthCalls = [];
+    const sleepWaits = [];
+    let oodaCalls = 0;
+    let daemon = null;
+    let daemonUncaught = null;
+
+    try {
+      const bbpBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          if (toolName === 'bb_rank_programs') {
+            return {
+              ranked_programs: [
+                { handle: 'anthropic', offers_bounties: true, is_vdp: false, bounty_max_usd: 15000, roe_automated_prohibited: false },
+              ],
+            };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return { status: 'ok', replenished_targets: [] };
+          }
+          if (toolName === 'bb_run_fast_ooda') {
+            oodaCalls++;
+            selectedRepos.push(path.basename(toolArgs.target));
+            if (oodaCalls === 1) {
+              throw new Error('HTTP 429 rate limit exceeded');
+            }
+            return { status: 'completed', stage1_production_count: 0, top_candidates: [] };
+          }
+          if (toolName === 'bb_synthesize_and_stage_drafts') {
+            synthCalls.push(toolArgs);
+            return { status: 'completed', qa_passed_count: 0, staged_count: 0, filtered_noise_count: 0, staged_drafts: [] };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return { status: 'completed', staged_count: 0, results: [] };
+          }
+          return { status: 'ok' };
+        },
+      });
+
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: wsDir,
+        explicitTarget: true,
+        program: 'ibm',
+        writeFiles: true,
+        bridge: bbpBridge,
+        sleepHook: async (ms) => {
+          sleepWaits.push(ms);
+          await new Promise((r) => setTimeout(r, 15));
+        },
+      });
+      assert.strictEqual(daemon.state.cycle_number, 10, 'Loads persisted cycle_number=10');
+
+      const startRes = await daemon.start247({
+        explicitTarget: false,
+        includeVdp: false,
+        createVerificationZip: true,
+        runSandboxVerification: false,
+        intervalMinutes: 5,
+        maxCycles: 2,
+        stages: ['program_rank', 'fast_ooda', 'qa_and_handoff'],
+      });
+      assert.strictEqual(startRes.accepted, true);
+
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline && daemon.state.loop_state !== 'stopped') {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.strictEqual(daemon.state.loop_state, 'stopped', 'Stops cleanly after 2 session cycles');
+      assert.strictEqual(daemon.state.cycle_number, 12, 'Runs cycles 11 and 12 from persisted cycle_number=10');
+      assert.strictEqual(daemon.state.interval_minutes, 5);
+      assert.strictEqual(daemon.state.max_cycles, 2);
+      assert.strictEqual(daemon.defaultConfig.includeVdp, false);
+      assert.strictEqual(daemon.defaultConfig.createVerificationZip, true);
+      assert.strictEqual(daemon.defaultConfig.runSandboxVerification, false);
+      assert.strictEqual(selectedRepos.length, 2, 'Two cycles ran fast_ooda');
+      assert.notStrictEqual(selectedRepos[0], selectedRepos[1], 'Rotated across two distinct Paid BBP repos');
+      assert.deepStrictEqual(
+        selectedRepos.slice().sort(),
+        ['anthropics__claude-agent-sdk-python', 'anthropics__claude-code'],
+        'Bare start247 resets explicitTarget/program and rotates Paid BBP repos'
+      );
+      assert.ok(synthCalls.length >= 2, 'Stage 7 synthesis ran on both cycles');
+      assert.strictEqual(synthCalls[0].create_verification_zip, true);
+      assert.strictEqual(synthCalls[0].run_sandbox_verification, false);
+      assert.ok(sleepWaits.length === 1 && sleepWaits[0] >= 54000, `Cycle 11 429 triggered exponential backoff (sleep=${sleepWaits[0]}ms)`);
+      assert.strictEqual(daemon.state.consecutive_errors, 0, 'Resets consecutive_errors after cycle 12 succeeds');
+
+      const stateOnDisk = JSON.parse(fs.readFileSync(path.join(logDir, 'director_state.json'), 'utf8'));
+      assert.strictEqual(stateOnDisk.cycle_number, 12);
+      assert.strictEqual(stateOnDisk.interval_minutes, 5);
+      assert.strictEqual(stateOnDisk.max_cycles, 2);
+
+      // Verify _run247Loop catches uncaught exceptions thrown directly by _executeCycle
+      const uncaughtSleeps = [];
+      let execCalls = 0;
+      daemonUncaught = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs-uncaught'),
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: bbpBridge,
+        sleepHook: async (ms) => {
+          uncaughtSleeps.push(ms);
+          await new Promise((r) => setTimeout(r, 15));
+        },
+      });
+      daemonUncaught._executeCycle = async () => {
+        execCalls++;
+        if (execCalls === 1) {
+          throw new Error('Synthetic uncaught _executeCycle crash');
+        }
+        daemonUncaught.state.cycle_number++;
+        return { status: 'ok', rate_limited_or_transient_error: false };
+      };
+      await daemonUncaught.start247({ maxCycles: 2, intervalMinutes: 5 });
+      const dl2 = Date.now() + 5000;
+      while (Date.now() < dl2 && daemonUncaught.state.loop_state !== 'stopped') {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.strictEqual(daemonUncaught.state.loop_state, 'stopped');
+      assert.strictEqual(execCalls, 2, 'Loop survived uncaught _executeCycle error via backoff and ran cycle 2');
+      assert.ok(uncaughtSleeps.length === 1 && uncaughtSleeps[0] >= 54000);
+    } finally {
+      if (daemon) await daemon.dispose();
+      if (daemonUncaught) await daemonUncaught.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.18: Stage 1 preflight auto-wakes offline server via wakeServerHook & markdown renders 24/7 loop + Needs More Info IDs', async () => {
+    const tmpDir = makeTempDir('director-r6-wake-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    let serverOnline = false;
+    const wakeCalls = [];
+
+    const wakeServer = http.createServer((req, res) => {
+      const reqUrl = String(req.url || '').split('?')[0];
+      if (req.method === 'GET' && reqUrl === '/health') {
+        if (!serverOnline) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'offline' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'error' }));
+    });
+    await new Promise((resolve) => wakeServer.listen(0, '127.0.0.1', resolve));
+    const wakePort = wakeServer.address().port;
+
+    let daemon = null;
+    try {
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        port: wakePort,
+        writeFiles: true,
+        bridge: createMockBridge(tmpRfc),
+        wakeServerHook: async (port) => {
+          wakeCalls.push(port);
+          serverOnline = true;
+        },
+      });
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        stages: ['preflight'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      assert.deepStrictEqual(wakeCalls, [wakePort], 'Stage 1 invoked wakeServerHook when server health failed');
+      const s1 = report.stages_executed.find((s) => s.stage === 'preflight');
+      assert.strictEqual(s1.details.server_auto_woke, true);
+      assert.ok(
+        s1.key_output.includes(`server:${wakePort}=online(auto_woke)`),
+        `Expected auto_woke marker in key_output, got: ${s1.key_output}`
+      );
+
+      const md = formatCompactDirectorChatMarkdown({
+        loop_state: 'cycle_active',
+        cycle_number: 3,
+        interval_minutes: 15,
+        lock_owner_pid: 4242,
+        active_program: 'anthropic',
+        needs_action_reports_count: 1,
+        needs_action_reports: [
+          { id: '4292238', title: 'Attach PoC archive', state: 'needs-more-info' },
+        ],
+      });
+      assert.ok(md.includes('**24/7 Autonomous Loop:** Active'), 'Renders 24/7 Autonomous Loop bullet');
+      assert.ok(md.includes('(every `15m`)'), 'Renders interval_minutes');
+      assert.ok(md.includes('PID `4242`'), 'Renders lock_owner_pid');
+      assert.ok(md.includes('`#4292238`'), 'Renders Needs More Info report ID');
+      assert.ok(md.includes('`@hackerone /package-poc`'), 'Renders /package-poc hint');
+    } finally {
+      if (daemon) await daemon.dispose();
+      await new Promise((r) => wakeServer.close(() => r()));
+      removeDirSafe(tmpDir);
+    }
   });
 
   // -------------------------------------------------------------------------
