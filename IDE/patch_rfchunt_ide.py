@@ -132,6 +132,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'director_log_router.js' in content
         and 'hugos.director.showLogs' in content
         and 'controlDirectorDaemonAsync' in content
+        and 'explicitTarget' in content
         and 'createOutputChannel("HugOS Hunt247")' not in content
         and 'HugOS Hunt247 Live' not in content
         and 'submit_approved_draft' not in content
@@ -235,9 +236,11 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    .replace(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/gi, \"\")\n"
         f"                    .trim();\n"
         f"                  const posTokens = cleanedDirPrompt.split(/\\s+/).filter((t) => t && !t.startsWith(\"-\") && ![\"run\", \"start\", \"resume\", \"plan\", \"direct\"].includes(t.toLowerCase()));\n"
+        f"                  const explicitTarget = Boolean(tgtFlagM || posTokens[0]);\n"
         f"                  const resolvedTarget = tgtFlagM ? tgtFlagM[1] : (posTokens[0] || defaultTarget);\n"
         f"                  const dirOpts = {{\n"
         f"                    target: resolvedTarget,\n"
+        f"                    explicitTarget,\n"
         f"                    workspaceRoot: defaultTarget,\n"
         f"                    program: progM ? progM[1] : undefined,\n"
         f"                    hackeroneUrl: urlM ? (urlM[1] || urlM[0]) : undefined,\n"

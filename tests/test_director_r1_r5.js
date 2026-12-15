@@ -31,6 +31,8 @@ const {
   acquireDirectorLock,
   releaseDirectorLock,
   sendHttpControlRequest,
+  selectToolsForProgramAndSurface,
+  mergeToolFindingsNonNegating,
 } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
 const {
   CHANNEL_DEFS,
@@ -503,6 +505,8 @@ async function main() {
       });
       assert.ok(builtNone.argv.includes('--no-auto-proxy'), 'proxy=none must emit --no-auto-proxy');
       assert.ok(!builtNone.argv.includes('--proxy'), 'proxy=none must not emit --proxy');
+      const qIdx = builtNone.argv.indexOf('--quorum');
+      assert.ok(qIdx !== -1 && builtNone.argv[qIdx + 1] === '1', 'buildRfcHuntEnsembleArgs must include --quorum 1 by default');
       assert.strictEqual(builtNone.argv[builtNone.argv.length - 1], '--json', 'Ensemble args must append --json');
 
       const builtLoopback = bridge.buildRfcHuntEnsembleArgs({
@@ -753,8 +757,15 @@ async function main() {
         loop_state: 'cooldown_wait',
         cycle_number: 2,
         active_program: 'github',
+        program_profile: 'ai_llm_mcp',
         active_target: 'c:\\harfile\\ModelFusion',
         drafts_ready_count: 1,
+        api_drafts_posted: 2,
+        installed_tools_count: '46/51',
+        tools_executed: 9,
+        tools_executed_names: ['rfc_hunt_swarm', 'run_physics_code_field_audit'],
+        violation_breaker_tripped: false,
+        pending_targets_queue: [{ program_handle: 'acme' }],
         next_tick_at: new Date().toISOString(),
         last_report: {
           stages_executed: [
@@ -764,11 +775,600 @@ async function main() {
         },
       });
       assert.ok(md.includes('| Stage | Status | Time | Summary |'), 'Renders compact Markdown stage table');
+      assert.ok(md.includes('API Drafts Posted (Unsubmitted)'), 'Displays API Drafts Posted (Unsubmitted)');
+      assert.ok(md.includes('Gmail Invites Queued'), 'Displays Gmail Invites Queued');
+      assert.ok(md.includes('Tools Executed'), 'Displays Tools Executed');
+      assert.ok(md.includes('46/51'), 'Displays installed tools count');
+      assert.ok(md.includes('**Program Profile:** `ai_llm_mcp`'), 'Displays Program Profile');
+      assert.ok(md.includes('**Violation Breaker:** `CLEAN`'), 'Displays Violation Breaker status');
       assert.ok(md.includes('command:hugos.director.showLogs'), 'Includes showLogs command link');
       assert.ok(!/\[Director 2026-/.test(md), 'Never dumps raw [Director 2026-...] blocks into Chat');
       assert.ok(!/\/schedule\b|\/unschedule\b|submit_approved_draft/.test(md), 'Never mentions deprecated /schedule or submit_approved_draft');
     } finally {
       router.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // R6: Concurrency Guards, 202 Accepted IPC, Violation Gate, Auto-Target,
+  //     Installed-Tool Dispatch, & Draft-Only API Draft Posting
+  // -------------------------------------------------------------------------
+  await runTest('R6.1: runOnce re-entrancy guard returns already_running & proxied run_once returns 202 Accepted immediately', async () => {
+    const tmpDir = makeTempDir('director-r6-ipc-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const mockSrv = await startMockLoopbackServer({ hitlChallenge: false });
+    let d1 = null;
+    let d2 = null;
+    try {
+      const slowBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'rfchunt_provision_tools') {
+            await new Promise((r) => setTimeout(r, 350));
+            return { status: 'ok', installed_count: 10, total: 10 };
+          }
+          return { status: 'ok' };
+        },
+      });
+      d1 = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        port: mockSrv.port,
+        writeFiles: true,
+        bridge: slowBridge,
+      });
+      const lockRes = await d1.ensureControlServerAndLock();
+      assert.strictEqual(lockRes.acquired, true);
+
+      // Start first runOnce asynchronously
+      const firstRunPromise = d1.runOnce({ target: tmpRfc, stages: ['preflight'] });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Overlapping runOnce on owner must immediately return already_running
+      const overlapRes = await d1.runOnce({ target: tmpRfc, stages: ['preflight'] });
+      assert.strictEqual(overlapRes.already_running, true);
+      assert.strictEqual(overlapRes.status, 'already_running');
+
+      await firstRunPromise;
+      assert.strictEqual(d1.state.cycle_number, 1, 'Only 1 cycle executed despite overlapping runOnce call');
+
+      // Now verify proxied run_once returns 202 Accepted immediately (<1500ms) while stage is slow
+      const t0 = Date.now();
+      d2 = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        port: mockSrv.port,
+        writeFiles: true,
+        bridge: slowBridge,
+      });
+      const proxiedRes = await d2.runOnce({ target: tmpRfc, stages: ['preflight'] });
+      const elapsed = Date.now() - t0;
+      assert.strictEqual(proxiedRes.proxied, true);
+      assert.strictEqual(proxiedRes.accepted, true);
+      assert.strictEqual(proxiedRes.status, 'started');
+      assert.ok(elapsed < 1500, `Proxied run_once must return 202 immediately without waiting (elapsed=${elapsed}ms)`);
+
+      // Wait for background cycle on d1 to settle cleanly
+      const settleDeadline = Date.now() + 3000;
+      while (Date.now() < settleDeadline && d1._activeCyclePromise) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    } finally {
+      if (d2) await d2.dispose();
+      if (d1) await d1.dispose();
+      await mockSrv.close();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.2: Stage 1 violation_breaker_tripped triggers immediate paused_hitl & skips offensive stages', async () => {
+    const tmpDir = makeTempDir('director-r6-vb-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const calledTools = [];
+    let daemon = null;
+    try {
+      const vbBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          calledTools.push(toolName);
+          if (toolName === 'autonomous_24x7_status') {
+            return {
+              status: 'ok',
+              violation_breaker_tripped: true,
+              violation_breaker: { tripped: true, reason: 'RoE cooldown active' },
+            };
+          }
+          return { status: 'ok' };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: vbBridge,
+      });
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        stages: ['preflight', 'gmail_rl_sync', 'fast_ooda', 'qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'paused_hitl');
+      assert.strictEqual(daemon.state.loop_state, 'paused_hitl');
+      assert.strictEqual(daemon.state.violation_breaker_tripped, true);
+      assert.ok(/Violation circuit breaker tripped/i.test(daemon.state.hitl_pause_reason || ''));
+      assert.strictEqual(report.stages_executed.length, 1, 'Offensive stages skipped after Stage 1 violation breaker pause');
+      assert.ok(!calledTools.includes('bb_run_fast_ooda'), 'fast_ooda must not run when violation breaker is tripped');
+      assert.ok(report.markdown.includes('**Violation Breaker:** `TRIPPED`'));
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.3: Stage 2 populates pending_targets_queue from private_invitations & private_invitations_inbox.json', async () => {
+    const tmpDir = makeTempDir('director-r6-gmail-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    fs.writeFileSync(
+      path.join(tmpRfc, 'out', 'autonomous_hunt', 'private_invitations_inbox.json'),
+      JSON.stringify({
+        total_count: 2,
+        new_private_invitations: [],
+        private_invitations: [
+          { program_handle: 'inbox_prog_1', invitation_url: 'https://hackerone.com/invitations/111' },
+          { program_handle: 'inbox_prog_2', invitation_url: 'https://hackerone.com/invitations/222' },
+        ],
+      }),
+      'utf8'
+    );
+    let daemon = null;
+    try {
+      const gmailBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'art_sync_gmail_hackerone_rl') {
+            return {
+              status: 'ok',
+              events_parsed: 4,
+              new_events_ingested: 1,
+              signal_score: 0.72,
+              new_private_invitations: [],
+              private_invitations: [
+                { program_handle: 'rl_priv_prog', invitation_url: 'https://hackerone.com/invitations/333' },
+              ],
+            };
+          }
+          return { status: 'ok' };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: gmailBridge,
+      });
+      const report = await daemon.runOnce({ target: tmpRfc, stages: ['gmail_rl_sync'] });
+      assert.strictEqual(report.status, 'ok');
+      const queuedHandles = (daemon.state.pending_targets_queue || []).map((x) => x.program_handle);
+      assert.ok(queuedHandles.includes('rl_priv_prog'), 'Ingests sr.private_invitations even when new_private_invitations is empty');
+      assert.ok(queuedHandles.includes('inbox_prog_1') && queuedHandles.includes('inbox_prog_2'), 'Ingests private_invitations_inbox.json');
+      assert.strictEqual(daemon.state.signal_score, 0.72);
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.4: Stage 4 auto-selects real HackerOne target from repos_cache when explicitTarget is false', async () => {
+    const tmpDir = makeTempDir('director-r6-target-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const wsDir = path.join(tmpDir, 'ide_workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const cachedRepo = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'anthropics__claude-code');
+    fs.mkdirSync(cachedRepo, { recursive: true });
+    const logDir = path.join(tmpDir, 'logs');
+    let daemon = null;
+    try {
+      const rankBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'bb_rank_programs') {
+            return {
+              ranked_programs: [
+                { handle: 'anthropic', roe_automated_prohibited: false },
+                { handle: 'blocked_prog', roe_automated_prohibited: true },
+              ],
+            };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return { status: 'ok', replenished_targets: [] };
+          }
+          return { status: 'ok' };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        writeFiles: true,
+        bridge: rankBridge,
+      });
+      const report = await daemon.runOnce({
+        target: wsDir,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        stages: ['program_rank'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      assert.strictEqual(report.target, cachedRepo, 'Auto-selected repos_cache repo instead of IDE workspace');
+      assert.strictEqual(report.program, 'anthropic', 'Mapped anthropics__* repo prefix to anthropic program');
+      assert.strictEqual(report.stages_executed[0].details.roe_filtered_count, 1, 'Filtered roe_automated_prohibited program');
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.5: Stage 6 dispatches installed tools (46/51) & Stage 7 posts unsubmitted API drafts via post_ready_drafts(api_draft)', async () => {
+    const tmpDir = makeTempDir('director-r6-s6s7-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    fs.writeFileSync(
+      path.join(tmpRfc, 'tools', 'provision_report.json'),
+      JSON.stringify({
+        installed_count: 46,
+        total: 51,
+        tools: { raptor: { installed: true }, lean4: { installed: false } },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+      'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+      'utf8'
+    );
+    const toolCalls = [];
+    let daemon = null;
+    try {
+      const s67Bridge = Object.assign({}, createMockBridge(tmpRfc), {
+        getRfcHuntProvisionReport: () => ({
+          exists: true,
+          report_path: path.join(tmpRfc, 'tools', 'provision_report.json'),
+          summary: {
+            installed_count: 46,
+            total: 51,
+            tools: { raptor: { installed: true }, lean4: { installed: false } },
+          },
+        }),
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          toolCalls.push({ tool: toolName, args: toolArgs || {} });
+          if (toolName === 'bb_run_fast_ooda') {
+            return {
+              status: 'completed',
+              stage1_production_count: 1,
+              clusters: [],
+              facts: ['fact1'],
+              top_candidates: [
+                {
+                  program_handle: 'anthropic',
+                  asset: 'src/index.js',
+                  weakness_cwe: 'CWE-20',
+                  severity_rating: 'High',
+                  title: 'Verified Input Validation Bypass',
+                  vulnerability_information: 'Detailed steps to reproduce.',
+                  impact: 'Remote impact',
+                  language: 'node',
+                  poc_cmd: ['node', '-e', 'process.exit(0)'],
+                  poc_verified: false,
+                },
+              ],
+            };
+          }
+          if (toolName === 'bb_run_linux_poc') {
+            return { verified: true, exit_code: 0, transcript: 'POC_VERIFIED_OK' };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return {
+              status: 'completed',
+              delivery_mode: toolArgs.delivery_mode,
+              auto_submitted: false,
+              submission_allowed: false,
+              staged_count: 1,
+              results: [{ staged: true, draft_url: 'https://hackerone.com/anthropic/reports/new' }],
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: s67Bridge,
+      });
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        program: 'anthropic',
+        stages: ['fast_ooda', 'ensemble_audit', 'qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      assert.strictEqual(report.submission_allowed, false);
+      assert.strictEqual(report.auto_submit_forbidden, true);
+      assert.strictEqual(report.summary.installed_tools_count, '46/51');
+      assert.ok(toolCalls.some((c) => c.tool === 'raptor_scan_project'), 'Dispatched raptor_scan_project when raptor installed');
+      assert.ok(toolCalls.some((c) => c.tool === 'run_physics_code_field_audit'), 'Dispatched core MCP security tools');
+      const pocCall = toolCalls.find((c) => c.tool === 'bb_run_linux_poc');
+      assert.ok(pocCall, 'Verified PoC via bb_run_linux_poc');
+      const stageCall = toolCalls.find((c) => c.tool === 'bb_stage_hackerone_draft');
+      assert.ok(stageCall && stageCall.args.poc_verified === true, 'Staged draft only after PoC verification');
+      const postCall = toolCalls.find((c) => c.tool === 'post_ready_drafts');
+      assert.ok(postCall, 'Called post_ready_drafts in Stage 7');
+      assert.strictEqual(postCall.args.delivery_mode, 'api_draft', 'post_ready_drafts locked strictly to delivery_mode=api_draft');
+      assert.strictEqual(report.summary.api_drafts_posted, 1);
+      assert.ok(report.markdown.includes('API Drafts Posted (Unsubmitted)'), 'Chat card surfaces posted API drafts');
+      assert.ok(report.markdown.includes('46/51'), 'Chat card surfaces installed tools count');
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.6: selectToolsForProgramAndSurface selects & prioritizes best-fit tools across program profiles', async () => {
+    const tmpDir = makeTempDir('director-r6-selector-');
+    try {
+      const installed = {
+        raptor: { installed: true },
+        droid_llm_hunter: { installed: true },
+        cisco_mcp_scanner: { installed: true },
+        cisco_skill_scanner: { installed: true },
+        lean4: { installed: true },
+      };
+
+      // 1. ai_llm_mcp (anthropic / ai_in_scope: true + MCP/SKILL)
+      const aiDir = path.join(tmpDir, 'ai_repo');
+      fs.mkdirSync(aiDir, { recursive: true });
+      fs.writeFileSync(path.join(aiDir, 'mcp_server.py'), '# mcp\n', 'utf8');
+      fs.writeFileSync(path.join(aiDir, 'SKILL.md'), '# skill\n', 'utf8');
+      const aiSel = selectToolsForProgramAndSurface({ handle: 'anthropic', ai_in_scope: true, bounty_max_usd: 50000 }, aiDir, installed);
+      assert.strictEqual(aiSel.profile, 'ai_llm_mcp');
+      const aiToolNames = aiSel.orderedTools.map((t) => t.tool);
+      assert.ok(aiToolNames.indexOf('run_all_arxiv_research_detectors') < aiToolNames.indexOf('mantis_scan_all'));
+      assert.ok(aiToolNames.includes('cisco_scan_mcp_server') && aiToolNames.includes('cisco_scan_agent_skill'));
+
+      // 2. cloud_infra_go_rust (aws_vdp + go.mod + GHA)
+      const cloudDir = path.join(tmpDir, 'cloud_repo');
+      fs.mkdirSync(path.join(cloudDir, '.github', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(cloudDir, 'go.mod'), 'module example.com/svc\n', 'utf8');
+      fs.writeFileSync(path.join(cloudDir, 'main.go'), 'package main\n', 'utf8');
+      const cloudSel = selectToolsForProgramAndSurface({ handle: 'aws_vdp', lane: 'cloud_infra' }, cloudDir, installed);
+      assert.strictEqual(cloudSel.profile, 'cloud_infra_go_rust');
+      const cloudTools = cloudSel.orderedTools.map((t) => t.tool);
+      assert.ok(cloudTools.includes('bb_gha_workflow_audit') && cloudTools.includes('run_crlf_conformance_audit'));
+      assert.ok(cloudTools.indexOf('run_semantic_boundary_audit') < cloudTools.indexOf('generate_stride_threat_model'));
+
+      // 3. web_api_js (temu + JS + OpenAPI)
+      const webDir = path.join(tmpDir, 'web_repo');
+      fs.mkdirSync(webDir, { recursive: true });
+      fs.writeFileSync(path.join(webDir, 'openapi.yaml'), 'openapi: 3.0.0\n', 'utf8');
+      fs.writeFileSync(path.join(webDir, 'app.js'), 'console.log(1);\n', 'utf8');
+      const webSel = selectToolsForProgramAndSurface({ handle: 'temu', lane: 'web_api' }, webDir, installed);
+      assert.strictEqual(webSel.profile, 'web_api_js');
+      const webTools = webSel.orderedTools.map((t) => t.tool);
+      assert.ok(webTools.includes('audit_openapi_graphql_schema') && webTools.includes('bb_analyze_js_bundles'));
+      assert.ok(webTools.indexOf('audit_openapi_graphql_schema') < webTools.indexOf('run_pqc_cbom_scan'));
+
+      // 4. mobile_android (.apk / AndroidManifest.xml)
+      const mobDir = path.join(tmpDir, 'android_repo');
+      fs.mkdirSync(mobDir, { recursive: true });
+      fs.writeFileSync(path.join(mobDir, 'AndroidManifest.xml'), '<manifest/>\n', 'utf8');
+      const mobSel = selectToolsForProgramAndSurface({ handle: 'mobile_prog' }, mobDir, installed);
+      assert.strictEqual(mobSel.profile, 'mobile_android');
+      assert.strictEqual(mobSel.orderedTools[0].tool, 'run_droid_llm_hunter_scan', 'Droid-LLM-Hunter prioritized first for mobile_android');
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.7: mergeToolFindingsNonNegating is monotonic (clean/error/timeout tools never negate Tool A; corroboration merges detected_by & max rank)', async () => {
+    const merged = mergeToolFindingsNonNegating([
+      {
+        tool: 'toolA',
+        status: 'ok',
+        findings: [
+          {
+            title: 'Unvalidated Redirect in Proxy',
+            file: 'src/proxy.go',
+            line: 42,
+            weakness_cwe: 'CWE-601',
+            severity_rating: 'Medium',
+            confidence: 0.65,
+            poc_verified: false,
+          },
+          {
+            title: 'Unique ToolA Secret Leak',
+            file: 'src/config.js',
+            line: 9,
+            weakness_cwe: 'CWE-798',
+            severity_rating: 'High',
+            confidence: 0.8,
+          },
+        ],
+      },
+      { tool: 'toolB', status: 'ok', findings: [] },
+      { tool: 'toolC', status: 'timeout', findings: [], error: 'Timed out after 45000ms' },
+      {
+        tool: 'toolD',
+        status: 'ok',
+        findings: [
+          {
+            title: 'Unvalidated Redirect in Proxy',
+            file: 'src/proxy.go',
+            line: 42,
+            weakness_cwe: 'CWE-601',
+            severity_rating: 'High',
+            confidence: 0.94,
+            poc_verified: true,
+            poc_transcript: 'curl -i http://127.0.0.1/redirect -> 302',
+          },
+        ],
+      },
+    ]);
+
+    assert.strictEqual(merged.merged_findings.length, 2, 'Zero findings negated or dropped by clean/timeout tools');
+    assert.strictEqual(merged.per_tool_results.length, 4);
+    assert.strictEqual(merged.tools_errored, 1);
+    assert.strictEqual(merged.tools_clean, 1);
+
+    const redirectFinding = merged.merged_findings.find((f) => f.title === 'Unvalidated Redirect in Proxy');
+    assert.ok(redirectFinding);
+    assert.deepStrictEqual(redirectFinding.detected_by, ['toolA', 'toolD']);
+    assert.strictEqual(redirectFinding.severity_rating, 'High', 'Monotonic max severity preserved');
+    assert.strictEqual(redirectFinding.confidence, 0.94, 'Monotonic max confidence preserved');
+    assert.strictEqual(redirectFinding.poc_verified, true, 'Monotonic poc_verified preserved');
+
+    const uniqueFinding = merged.merged_findings.find((f) => f.title === 'Unique ToolA Secret Leak');
+    assert.ok(uniqueFinding, 'Finding from ToolA alone preserved when ToolB/C/D omit it');
+    assert.deepStrictEqual(uniqueFinding.detected_by, ['toolA']);
+  });
+
+  await runTest('R6.8: McpLaneWorker recycles stalled worker on timeout & respawns cleanly for subsequent calls', async () => {
+    const tmpDir = makeTempDir('director-r6-recycle-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const mockServer = `
+      let buf = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05' } }) + '\\n');
+          } else if (msg.method === 'tools/call') {
+            const tool = msg.params && msg.params.name;
+            if (tool === 'hang_tool') {
+              // Deliberately hang forever until killed on timeout
+              return;
+            }
+            process.stdout.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tool, pid: process.pid }) }] }
+            }) + '\\n');
+          }
+        }
+      });
+    `;
+    fs.writeFileSync(path.join(tmpRfc, 'bugbounty_mcp_server.py'), mockServer, 'utf8');
+
+    const client = new bridge.RfcHuntMcpClient({
+      rfchuntRoot: tmpRfc,
+      pythonExecutable: process.execPath,
+    });
+    try {
+      const firstOk = await client.invokeTool('rfchunt-bugbounty', 'fast_tool', {}, { lane: 'query', timeoutMs: 3000 });
+      assert.strictEqual(firstOk.ok, true);
+      const pid1 = firstOk.pid;
+
+      let timedOut = false;
+      try {
+        await client.invokeTool('rfchunt-bugbounty', 'hang_tool', {}, { lane: 'query', timeoutMs: 250 });
+      } catch (err) {
+        if (/timed out/i.test(err && err.message ? err.message : String(err))) {
+          timedOut = true;
+        }
+      }
+      assert.strictEqual(timedOut, true, 'hang_tool must reject with timeout');
+
+      const t0 = Date.now();
+      const afterRecycle = await client.invokeTool('rfchunt-bugbounty', 'fast_tool', {}, { lane: 'query', timeoutMs: 3000 });
+      const elapsed = Date.now() - t0;
+      assert.strictEqual(afterRecycle.ok, true, 'Subsequent call after timeout must succeed cleanly');
+      assert.notStrictEqual(afterRecycle.pid, pid1, 'Stalled worker must be recycled into a new process');
+      assert.ok(elapsed < 2000, `Respawned worker must respond promptly (elapsed=${elapsed}ms)`);
+    } finally {
+      client.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.9: Stage 4 override to ibm on Go repo sets cloud_infra_go_rust (never amazonvrp ai_llm_mcp), Stage 6 uses exec lane & Stage 7 uses max_drafts=5', async () => {
+    const tmpDir = makeTempDir('director-r6-ibm-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const wsDir = path.join(tmpDir, 'ide_workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const ibmRepo = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'IBM__power-device-plugin');
+    fs.mkdirSync(ibmRepo, { recursive: true });
+    fs.writeFileSync(path.join(ibmRepo, 'go.mod'), 'module github.com/IBM/power-device-plugin\n', 'utf8');
+    fs.writeFileSync(path.join(ibmRepo, 'main.go'), 'package main\nfunc main() {}\n', 'utf8');
+    fs.writeFileSync(
+      path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+      'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+      'utf8'
+    );
+    const logDir = path.join(tmpDir, 'logs');
+    const toolInvocations = [];
+    let daemon = null;
+    try {
+      const ibmBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (srv, toolName, toolArgs, opts = {}) => {
+          toolInvocations.push({ srv, tool: toolName, args: toolArgs || {}, opts });
+          if (toolName === 'bb_rank_programs') {
+            return {
+              ranked_programs: [
+                { handle: 'amazonvrp', ai_in_scope: true, roe_automated_prohibited: false },
+              ],
+            };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return { status: 'ok', replenished_targets: [] };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return {
+              status: 'completed',
+              delivery_mode: toolArgs.delivery_mode,
+              auto_submitted: false,
+              submission_allowed: false,
+              staged_count: 0,
+              results: [],
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        writeFiles: true,
+        bridge: ibmBridge,
+      });
+      const report = await daemon.runOnce({
+        target: wsDir,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        stages: ['program_rank', 'ensemble_audit', 'qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      assert.strictEqual(report.program, 'ibm');
+      assert.strictEqual(report.target, ibmRepo);
+      const s6 = report.stages_executed.find((s) => s.stage === 'ensemble_audit');
+      assert.strictEqual(s6.details.program_profile, 'cloud_infra_go_rust', 'Go repo overridden to ibm must classify as cloud_infra_go_rust, not ai_llm_mcp');
+
+      const s6McpCall = toolInvocations.find((c) => c.tool === 'run_semantic_boundary_audit');
+      assert.ok(s6McpCall && s6McpCall.opts.lane === 'exec', 'Stage 6 MCP scan tools must run on exec lane');
+
+      const postCall = toolInvocations.find((c) => c.tool === 'post_ready_drafts');
+      assert.ok(postCall, 'Stage 7 calls post_ready_drafts');
+      assert.strictEqual(postCall.opts.lane, 'query', 'Stage 7 post_ready_drafts runs on query lane');
+      assert.strictEqual(postCall.opts.timeoutMs, 90000, 'Stage 7 post_ready_drafts uses 90000ms timeout');
+      assert.strictEqual(postCall.args.max_drafts, 5, 'Stage 7 post_ready_drafts passes max_drafts=5');
+      assert.strictEqual(postCall.args.delivery_mode, 'api_draft');
+    } finally {
+      if (daemon) await daemon.dispose();
       removeDirSafe(tmpDir);
     }
   });
