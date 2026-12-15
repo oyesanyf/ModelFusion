@@ -133,6 +133,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'hugos.director.showLogs' in content
         and 'controlDirectorDaemonAsync' in content
         and 'explicitTarget' in content
+        and 'runHackerOneApiActionAsync' in content
         and 'createOutputChannel("HugOS Hunt247")' not in content
         and 'HugOS Hunt247 Live' not in content
         and 'submit_approved_draft' not in content
@@ -273,6 +274,12 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const res = await _bridge.runThreatHuntDirectorAsync(dirOpts);\n"
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: dirSub === \"plan\" ? \"plan\" : \"run\", status: res.status }} }};\n"
+        f"                }}\n"
+        f"                if (cmd === \"api\" || (participantRole === \"hackerone\" && /^\\/?api\\b/i.test(prompt))) {{\n"
+        f"                  stream.progress(\"Querying HackerOne Hacker API v1 (Draft-Only HITL)...\");\n"
+        f"                  const res = await _bridge.runHackerOneApiActionAsync({{ prompt, goal: prompt }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: \"api\", status: res.status, action: res.action }} }};\n"
         f"                }}\n"
         f"                if (cmd === \"gmail\" || /^gmail\\b/i.test(prompt)) {{\n"
         f"                  stream.progress(\"Running strictly read-only Gmail & HackerOne Triage RL sync...\");\n"
@@ -629,6 +636,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "vision", "description": "Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)"},
         {"name": "gmail", "description": "Read-only sync of Gmail HackerOne private invites & triage RL outcomes"},
         {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
+        {"name": "api", "description": "Query HackerOne Hacker API v1 (balance, notifications, needs_action_reports, hacktivity, scope_exclusions, report_intents, etc.)"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
 

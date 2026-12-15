@@ -979,8 +979,21 @@ class DirectorDaemon {
       consecutive_errors: 0,
       hitl_pause_reason: null,
       pending_targets_queue: [],
+      recently_audited_targets: [],
+      unread_notifications_count: 0,
+      needs_action_reports_count: 0,
+      needs_action_reports: [],
+      gateway_vpn_required: false,
+      has_required_custom_fields: false,
+      scope_exclusions_count: 0,
+      latest_policy_version_at: null,
+      hacktivity_samples: [],
       drafts_ready_count: 0,
+      qa_passed_count: 0,
+      staged_count: 0,
+      filtered_noise_count: 0,
       api_drafts_posted: 0,
+      existing_portal_intents_count: 0,
       draft_urls: [],
       installed_tools_count: '',
       tools_executed: 0,
@@ -999,6 +1012,9 @@ class DirectorDaemon {
         base.current_stage = null;
         base.next_tick_at = null;
       }
+    }
+    if (!Array.isArray(base.recently_audited_targets)) {
+      base.recently_audited_targets = [];
     }
     base.submission_allowed = false;
     base.auto_submit_forbidden = true;
@@ -1750,6 +1766,14 @@ class DirectorDaemon {
     const summary = {
       private_invites_count: 0,
       triage_events_parsed: 0,
+      unread_notifications_count: 0,
+      needs_action_reports_count: 0,
+      needs_action_reports: [],
+      gateway_vpn_required: false,
+      has_required_custom_fields: false,
+      scope_exclusions_count: 0,
+      latest_policy_version_at: null,
+      hacktivity_samples: [],
       signal_score: null,
       signal_dropped: false,
       violation_breaker_tripped: false,
@@ -1759,7 +1783,11 @@ class DirectorDaemon {
       tools_executed: 0,
       tools_executed_names: [],
       ready_drafts_count: 0,
+      qa_passed_count: 0,
+      staged_count: 0,
+      filtered_noise_count: 0,
       api_drafts_posted: 0,
+      existing_portal_intents_count: 0,
       draft_urls: [],
       ready_md_exists: false,
       ready_md_preview: '',
@@ -1767,6 +1795,7 @@ class DirectorDaemon {
     let oodaOutput = null;
     let ensembleOutput = null;
     let activeProgramMeta = { handle: activeProgram };
+    let stage4ScopeExclusions = [];
     let liveSignalScore = null;
     let liveSignalDropped = false;
     let hitlTriggered = false;
@@ -2008,6 +2037,92 @@ class DirectorDaemon {
             pushInvites(inboxFileData.private_invitations);
           }
 
+          // Live HackerOne Hacker API v1 inbox sync (invitations, notifications, needs_action_reports)
+          let h1ApiInvitations = null;
+          let h1ApiNotifications = null;
+          let h1ApiNeedsAction = null;
+          const h1ApiWarnings = [];
+          if (!dryRun) {
+            const safeH1ApiCall = async (apiArgs) => {
+              try {
+                return await bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt-bugbounty',
+                  'bb_hackerone_api',
+                  apiArgs,
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 25000 }
+                );
+              } catch (apiErr) {
+                return { error: apiErr.message || String(apiErr) };
+              }
+            };
+            const [invRes, notifRes, needsRes] = await Promise.all([
+              safeH1ApiCall({ action: 'invitations', state: 'open', limit: 25 }),
+              safeH1ApiCall({ action: 'notifications', unread_only: true, limit: 25 }),
+              safeH1ApiCall({ action: 'needs_action_reports', limit: 10 }),
+            ]);
+            h1ApiInvitations = invRes;
+            h1ApiNotifications = notifRes;
+            h1ApiNeedsAction = needsRes;
+
+            const invList = (invRes && (invRes.invitations || invRes.items || invRes.data)) || [];
+            if (Array.isArray(invList)) {
+              for (const invItem of invList) {
+                if (!invItem || typeof invItem !== 'object') continue;
+                const attrs = invItem.attributes || invItem;
+                const relProg = invItem.relationships && invItem.relationships.program && invItem.relationships.program.data && invItem.relationships.program.data.attributes;
+                const pHandle = invItem.program_handle || invItem.handle || attrs.program_handle || (relProg && relProg.handle) || '';
+                const invUrl = invItem.invitation_url || invItem.url || attrs.url || (pHandle ? `https://hackerone.com/${pHandle}` : '');
+                if (pHandle || invUrl) {
+                  allInvites.push({
+                    program_handle: pHandle,
+                    invitation_url: invUrl,
+                    source: 'hackerone_api',
+                    expires_at: invItem.expires_at || attrs.expires_at || null,
+                  });
+                }
+              }
+            }
+
+            const notifItems = (notifRes && (notifRes.notifications || notifRes.items || notifRes.data)) || [];
+            const unreadCount = Number(
+              (notifRes && (notifRes.unread_count ?? notifRes.unread_notifications_count ?? notifRes.count)) ??
+              (Array.isArray(notifItems) ? notifItems.length : 0)
+            ) || 0;
+            summary.unread_notifications_count = unreadCount;
+            this.state.unread_notifications_count = unreadCount;
+            if (Array.isArray(notifItems)) {
+              for (const n of notifItems) {
+                if (!n) continue;
+                const nAttrs = n.attributes || n;
+                h1ApiWarnings.push({
+                  subject: n.title || n.subject || nAttrs.title || '',
+                  message: n.message || n.body || nAttrs.message || nAttrs.body || '',
+                  warning: n.type || nAttrs.type || '',
+                });
+              }
+            }
+
+            const needsItems = (needsRes && (needsRes.reports || needsRes.needs_action_reports || needsRes.items || needsRes.data)) || [];
+            const needsCount = Number(
+              (needsRes && (needsRes.needs_action_reports_count ?? needsRes.count)) ??
+              (Array.isArray(needsItems) ? needsItems.length : 0)
+            ) || 0;
+            const normalizedNeeds = Array.isArray(needsItems)
+              ? needsItems.slice(0, 10).map((r) => {
+                const ra = (r && r.attributes) || r || {};
+                return {
+                  id: r && r.id ? String(r.id) : (ra.id ? String(ra.id) : ''),
+                  title: String(ra.title || (r && r.title) || 'Needs more info'),
+                  state: String(ra.state || (r && r.state) || 'needs-more-info'),
+                };
+              })
+              : [];
+            summary.needs_action_reports_count = needsCount;
+            summary.needs_action_reports = normalizedNeeds;
+            this.state.needs_action_reports_count = needsCount;
+            this.state.needs_action_reports = normalizedNeeds;
+          }
+
           if (!dryRun && allInvites.length > 0) {
             this._enqueuePendingTargets(allInvites);
           }
@@ -2046,7 +2161,8 @@ class DirectorDaemon {
           const warningList = []
             .concat(Array.isArray(sr && sr.roe_warnings) ? sr.roe_warnings : [])
             .concat(Array.isArray(sr && sr.warnings) ? sr.warnings : [])
-            .concat(Array.isArray(lbData && lbData.roe_warnings) ? lbData.roe_warnings : []);
+            .concat(Array.isArray(lbData && lbData.roe_warnings) ? lbData.roe_warnings : [])
+            .concat(h1ApiWarnings);
           let roeWarningReason = scanEventsForRoeWarning(parsedEventsList, warningList);
           if (!roeWarningReason && sr && (sr.roe_warning_detected === true || sr.strike_detected === true || sr.suspension_notice === true)) {
             roeWarningReason = String(sr.roe_warning_reason || 'HackerOne RoE warning / strike / suspension notice detected in Gmail RL sync');
@@ -2066,6 +2182,12 @@ class DirectorDaemon {
             sync_result: sr,
             loopback_result: lbData,
             inbox_total_invitations: inboxFileData ? (inboxFileData.total_count || 0) : 0,
+            hackerone_api_invitations: h1ApiInvitations,
+            hackerone_api_notifications: h1ApiNotifications,
+            hackerone_api_needs_action: h1ApiNeedsAction,
+            unread_notifications_count: summary.unread_notifications_count,
+            needs_action_reports_count: summary.needs_action_reports_count,
+            planned_hackerone_api_calls: dryRun ? ['invitations', 'notifications', 'needs_action_reports'] : undefined,
             signal_score: liveSignalScore,
             signal_dropped: liveSignalDropped,
             roe_warning: roeWarningReason,
@@ -2086,7 +2208,7 @@ class DirectorDaemon {
             }
           } else {
             stageRec.status = dryRun ? 'dry_run' : 'ok';
-            stageRec.key_output = `invites=${invites}, parsed=${events}, ingested=${ingested}, queue=${(this.state.pending_targets_queue || []).length}${liveSignalScore != null ? `, signal=${liveSignalScore}` : ''}`;
+            stageRec.key_output = `invites=${invites}, parsed=${events}, ingested=${ingested}, queue=${(this.state.pending_targets_queue || []).length}${!dryRun ? `, unread_notif=${summary.unread_notifications_count}, needs_info=${summary.needs_action_reports_count}` : ''}${liveSignalScore != null ? `, signal=${liveSignalScore}` : ''}`;
           }
         } else if (stage === 'hackerone_vision_cdp') {
           if (dryRun) {
@@ -2252,43 +2374,68 @@ class DirectorDaemon {
               { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
             ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
 
-            // Smart real-target auto-selection when explicitTarget === false
+            // Smart real-target auto-selection with rotation across recently_audited_targets when explicitTarget === false
             let targetSource = explicitTarget ? 'explicit' : 'workspace_fallback';
             if (!explicitTarget) {
               const repTargets = Array.isArray(replenishRes && replenishRes.replenished_targets)
                 ? replenishRes.replenished_targets
                 : [];
-              let pickedFromReplenish = false;
+              const candidatePool = [];
+              const seenPool = new Set();
+              const addPoolItem = (targetPath, source, programHint = '') => {
+                const norm = String(targetPath || '').trim();
+                if (!norm || !fs.existsSync(norm)) return;
+                const bn = path.basename(norm);
+                const key = bn.toLowerCase();
+                if (!key || seenPool.has(key)) return;
+                seenPool.add(key);
+                candidatePool.push({ targetPath: norm, basename: bn, source, programHint });
+              };
+
               for (const rt of repTargets) {
                 if (!rt || typeof rt !== 'object') continue;
                 const candPath = rt.local_path || rt.repo_path || rt.path;
-                if (candPath && fs.existsSync(String(candPath))) {
-                  activeTarget = String(candPath);
-                  targetSource = 'replenish_hunt_queue';
-                  pickedFromReplenish = true;
-                  const repProg = rt.program_handle || rt.program || rt.handle || inferProgramFromRepoDir(path.basename(activeTarget), ranked);
-                  if (repProg && /^[A-Za-z0-9_-]{1,64}$/.test(String(repProg)) && activeProgram === 'generic') {
-                    activeProgram = String(repProg);
-                  }
-                  break;
-                }
+                const hint = rt.program_handle || rt.program || rt.handle || '';
+                addPoolItem(candPath, 'replenish_hunt_queue', hint);
+              }
+              for (const dirName of listCachedRepos()) {
+                addPoolItem(path.join(reposCacheDir, dirName), 'repos_cache', '');
               }
 
-              if (!pickedFromReplenish) {
-                const cachedRepos = listCachedRepos();
-                if (cachedRepos.length > 0) {
-                  const rotIdx = Math.abs(Number(this.state.cycle_number || 0)) % cachedRepos.length;
-                  const chosenDir = cachedRepos[rotIdx];
-                  activeTarget = path.join(reposCacheDir, chosenDir);
-                  targetSource = 'repos_cache';
-                  const inferredProg = inferProgramFromRepoDir(chosenDir, ranked);
-                  if (inferredProg && /^[A-Za-z0-9_-]{1,64}$/.test(inferredProg)) {
-                    const rankedMatch = ranked.some((p) => String((p && (p.handle || p.program_handle || p.name)) || '').toLowerCase() === inferredProg);
-                    if (activeProgram === 'generic' || rankedMatch) {
-                      activeProgram = inferredProg;
-                    }
+              const recentList = Array.isArray(this.state.recently_audited_targets)
+                ? this.state.recently_audited_targets.map((x) => String(x || '').trim()).filter(Boolean)
+                : [];
+              const recentLowSet = new Set(recentList.map((x) => x.toLowerCase()));
+
+              let chosenCand = candidatePool.find((c) => !recentLowSet.has(c.basename.toLowerCase())) || null;
+              if (!chosenCand && candidatePool.length > 0) {
+                const lastLow = recentList.length > 0 ? recentList[recentList.length - 1].toLowerCase() : '';
+                const recencyRank = (bnLow) => {
+                  const idx = recentList.findIndex((r) => r.toLowerCase() === bnLow);
+                  return idx === -1 ? -1 : idx;
+                };
+                const sortedByOldest = candidatePool
+                  .slice()
+                  .sort((a, b) => recencyRank(a.basename.toLowerCase()) - recencyRank(b.basename.toLowerCase()));
+                chosenCand = (candidatePool.length > 1 && sortedByOldest[0].basename.toLowerCase() === lastLow)
+                  ? sortedByOldest[1]
+                  : sortedByOldest[0];
+              }
+
+              if (chosenCand) {
+                activeTarget = chosenCand.targetPath;
+                targetSource = chosenCand.source;
+                const inferredProg = chosenCand.programHint || inferProgramFromRepoDir(chosenCand.basename, ranked);
+                if (inferredProg && /^[A-Za-z0-9_-]{1,64}$/.test(String(inferredProg))) {
+                  const infLow = String(inferredProg).toLowerCase();
+                  const rankedMatch = ranked.some((p) => String((p && (p.handle || p.program_handle || p.name)) || '').toLowerCase() === infLow);
+                  if (activeProgram === 'generic' || rankedMatch) {
+                    activeProgram = infLow;
                   }
                 }
+                const updatedRecent = recentList.filter((x) => x.toLowerCase() !== chosenCand.basename.toLowerCase());
+                updatedRecent.push(chosenCand.basename);
+                this.state.recently_audited_targets = updatedRecent.slice(-12);
               }
             }
 
@@ -2307,8 +2454,87 @@ class DirectorDaemon {
             this.state.active_target = activeTarget;
             this.state.active_program = activeProgram;
 
+            // Live HackerOne Hacker API v1 Program Compliance & Hacktivity checks
+            let h1ProgInfo = null;
+            let h1ScopeExcl = null;
+            let h1PolicyVers = null;
+            let h1Hacktivity = null;
+            if (activeProgram && activeProgram !== 'generic') {
+              const safeProgApi = async (apiArgs) => {
+                try {
+                  return await bridge.invokeRfcHuntMcpToolAsync(
+                    'rfchunt-bugbounty',
+                    'bb_hackerone_api',
+                    apiArgs,
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 20000 }
+                  );
+                } catch (apiErr) {
+                  return { error: apiErr.message || String(apiErr) };
+                }
+              };
+              const [pInfo, pExcl, pPolicy, pHack] = await Promise.all([
+                safeProgApi({ action: 'program_info', program_handle: activeProgram }),
+                safeProgApi({ action: 'scope_exclusions', program_handle: activeProgram }),
+                safeProgApi({ action: 'policy_versions', program_handle: activeProgram, limit: 3 }),
+                safeProgApi({ action: 'hacktivity', query: `program:${activeProgram}`, sort: '-disclosed_at', limit: 5 }),
+              ]);
+              h1ProgInfo = pInfo;
+              h1ScopeExcl = pExcl;
+              h1PolicyVers = pPolicy;
+              h1Hacktivity = pHack;
+
+              const pAttrs = (pInfo && (pInfo.program || pInfo.attributes || pInfo.data?.attributes)) || pInfo || {};
+              const gwReq = Boolean(
+                (pInfo && (pInfo.gateway_vpn_required ?? pInfo.gateway)) ??
+                pAttrs.gateway ??
+                pAttrs.gateway_vpn_required
+              );
+              const customFieldsArr = (pInfo && pInfo.custom_fields) || pAttrs.custom_fields || [];
+              const hasReqFields = Boolean(
+                (pInfo && pInfo.has_required_custom_fields) ||
+                (Array.isArray(customFieldsArr) && customFieldsArr.some((cf) => cf && cf.required))
+              );
+              summary.gateway_vpn_required = gwReq;
+              summary.has_required_custom_fields = hasReqFields;
+              this.state.gateway_vpn_required = gwReq;
+              this.state.has_required_custom_fields = hasReqFields;
+              activeProgramMeta.gateway_vpn_required = gwReq;
+              activeProgramMeta.has_required_custom_fields = hasReqFields;
+
+              const exclItems = (pExcl && (pExcl.exclusions || pExcl.scope_exclusions || pExcl.excluded_categories || pExcl.items || pExcl.data)) || [];
+              stage4ScopeExclusions = Array.isArray(exclItems) ? exclItems : [];
+              const exclCount = Number(
+                (pExcl && (pExcl.scope_exclusions_count ?? pExcl.count)) ?? stage4ScopeExclusions.length
+              ) || 0;
+              summary.scope_exclusions_count = exclCount;
+              this.state.scope_exclusions_count = exclCount;
+
+              const pvItems = (pPolicy && (pPolicy.policy_versions || pPolicy.versions || pPolicy.items || pPolicy.data)) || [];
+              let latestPolicyAt = (pPolicy && (pPolicy.latest_policy_version_at || pPolicy.latest_updated_at)) || null;
+              if (!latestPolicyAt && Array.isArray(pvItems) && pvItems.length > 0) {
+                const p0 = pvItems[0];
+                latestPolicyAt = (p0 && (p0.created_at || p0.updated_at || (p0.attributes && (p0.attributes.created_at || p0.attributes.updated_at)))) || null;
+              }
+              summary.latest_policy_version_at = latestPolicyAt;
+              this.state.latest_policy_version_at = latestPolicyAt;
+
+              const hackItems = (pHack && (pHack.hacktivity || pHack.reports || pHack.items || pHack.data)) || [];
+              const hackSamples = Array.isArray(hackItems)
+                ? hackItems.slice(0, 5).map((h) => {
+                  const ha = (h && h.attributes) || h || {};
+                  return {
+                    title: String(ha.title || (h && h.title) || ''),
+                    cwe: String(ha.cwe || ha.weakness || (h && h.cwe) || ''),
+                    severity: String(ha.severity_rating || ha.severity || (h && h.severity) || ''),
+                  };
+                }).filter((x) => x.title || x.cwe)
+                : [];
+              summary.hacktivity_samples = hackSamples;
+              this.state.hacktivity_samples = hackSamples;
+            }
+
             const topHandles = ranked.slice(0, 3).map((p) => p.handle || p.program_handle || p.name || '?').join(', ');
-            stageRec.key_output = `ranked=${ranked.length}${topHandles ? ` (top: ${topHandles})` : ''}, target=${path.basename(activeTarget)} (${targetSource}), program=${activeProgram}`;
+            stageRec.key_output = `ranked=${ranked.length}${topHandles ? ` (top: ${topHandles})` : ''}, target=${path.basename(activeTarget)} (${targetSource}), program=${activeProgram}${summary.gateway_vpn_required ? ', gateway_vpn=true' : ''}${summary.scope_exclusions_count ? `, exclusions=${summary.scope_exclusions_count}` : ''}`;
             stageRec.details = {
               sync_public_directory: syncRes,
               rank_programs: rankRes,
@@ -2317,6 +2543,15 @@ class DirectorDaemon {
               signal_recovery_tickets: sigRecRes,
               replenish_hunt_queue: replenishRes,
               freshness_watch: freshnessRes,
+              hackerone_api_program_info: h1ProgInfo,
+              hackerone_api_scope_exclusions: h1ScopeExcl,
+              hackerone_api_policy_versions: h1PolicyVers,
+              hackerone_api_hacktivity: h1Hacktivity,
+              gateway_vpn_required: summary.gateway_vpn_required,
+              has_required_custom_fields: summary.has_required_custom_fields,
+              scope_exclusions_count: summary.scope_exclusions_count,
+              latest_policy_version_at: summary.latest_policy_version_at,
+              hacktivity_samples: summary.hacktivity_samples,
               explicit_target: explicitTarget,
               selected_target: activeTarget,
               target_source: targetSource,
@@ -2512,12 +2747,17 @@ class DirectorDaemon {
           stageRec.details = ensembleOutput;
         } else if (stage === 'qa_and_handoff') {
           let pocVerifications = [];
+          let synthResult = null;
           let qaResult = null;
           let checkDraftsResult = null;
           const stagedDraftResults = [];
           let stagedDraftPath = '';
+          let qaPassedCount = 0;
+          let stagedCount = 0;
+          let filteredNoiseCount = 0;
           let postReadyResult = null;
           let apiDraftsPosted = 0;
+          let existingPortalIntentsCount = 0;
           let draftUrls = [];
           let visionFillResult = null;
           let handoffSpec = null;
@@ -2586,30 +2826,90 @@ class DirectorDaemon {
                 }
               }
 
-              // 7b. Signal-Protection QA (bb_qa_drafts + bb_check_drafts)
-              const snapshots = candidates
-                .filter((c) => c && (c.title || c.vulnerability_information || c.summary || c.description))
-                .slice(0, 10)
-                .map((c, idx) => ({
-                  id: Number.isInteger(Number(c.id)) ? Number(c.id) : (idx + 1),
-                  title: String(c.title || c.name || `Candidate ${idx + 1}`),
-                  team_handle: String(c.program_handle || activeProgram),
-                  state: 'Draft',
-                  vulnerability_information: String(
-                    c.vulnerability_information || c.markdown || c.description || c.summary || c.title
-                  ),
-                }));
+              // 7b. Synthesize structured HackerOne drafts & stage locally via bb_synthesize_and_stage_drafts
+              const h1OutDir = path.join(rfchuntRoot, 'reports', 'hackerone');
+              synthResult = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt-bugbounty',
+                'bb_synthesize_and_stage_drafts',
+                {
+                  findings: candidates,
+                  program_handle: activeProgram,
+                  repo_path: activeTarget,
+                  out_dir: h1OutDir,
+                  max_drafts: 3,
+                  dry_run: false,
+                },
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000 }
+              ).catch((e) => ({ error: e.message || String(e) }));
+
+              const synthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
+                ? synthResult.staged_drafts
+                : ((synthResult && Array.isArray(synthResult.drafts)) ? synthResult.drafts : []);
+              filteredNoiseCount = Number(
+                (synthResult && (synthResult.filtered_noise_count ?? synthResult.noise_filtered_count)) ?? 0
+              ) || 0;
+              stagedCount = Number(
+                (synthResult && synthResult.staged_count != null)
+                  ? synthResult.staged_count
+                  : synthDrafts.filter((d) => d && (d.staged === true || d.json_path || d.out_path || d.staged_path)).length
+              ) || 0;
+              qaPassedCount = Number((synthResult && synthResult.qa_passed_count) ?? 0) || 0;
+              if (synthResult && (synthResult.staged_draft_path || synthResult.first_staged_path)) {
+                stagedDraftPath = String(synthResult.staged_draft_path || synthResult.first_staged_path);
+              } else {
+                const firstSynth = synthDrafts.find((d) => d && (d.json_path || d.out_path || d.staged_path));
+                if (firstSynth) {
+                  stagedDraftPath = String(firstSynth.json_path || firstSynth.out_path || firstSynth.staged_path);
+                }
+              }
+
+              // 7c. Signal-Protection QA (bb_qa_drafts + bb_check_drafts) using full synthesized markdown/bodies
+              const synthSnapshots = synthDrafts
+                .map((d, idx) => {
+                  if (!d || typeof d !== 'object') return null;
+                  let bodyText = String(d.vulnerability_information || d.markdown || d.body || '').trim();
+                  const mdPath = d.markdown_path ? String(d.markdown_path) : '';
+                  if (!bodyText && mdPath && fs.existsSync(mdPath)) {
+                    try {
+                      bodyText = fs.readFileSync(mdPath, 'utf8').trim();
+                    } catch (_) {}
+                  }
+                  if (!bodyText) return null;
+                  return {
+                    id: Number.isInteger(Number(d.id)) ? Number(d.id) : (idx + 1),
+                    title: String(d.title || `Synthesized Draft ${idx + 1}`),
+                    team_handle: String(d.program_handle || activeProgram),
+                    state: 'Draft',
+                    vulnerability_information: bodyText,
+                  };
+                })
+                .filter(Boolean);
+
+              const fallbackSnapshots = synthSnapshots.length > 0
+                ? synthSnapshots
+                : candidates
+                  .filter((c) => c && (c.vulnerability_information || c.markdown || c.description))
+                  .slice(0, 10)
+                  .map((c, idx) => ({
+                    id: Number.isInteger(Number(c.id)) ? Number(c.id) : (idx + 1),
+                    title: String(c.title || c.name || `Candidate ${idx + 1}`),
+                    team_handle: String(c.program_handle || activeProgram),
+                    state: 'Draft',
+                    vulnerability_information: String(
+                      c.vulnerability_information || c.markdown || c.description || c.summary || c.title
+                    ),
+                  }));
 
               const mdFile = (ensembleOutput && ensembleOutput.json && ensembleOutput.json.markdown_file)
                 || (oodaOutput && oodaOutput.markdown_file)
                 || '';
               const mdBody = (ensembleOutput && ensembleOutput.json && ensembleOutput.json.markdown_body) || '';
 
-              if (snapshots.length > 0) {
+              if (fallbackSnapshots.length > 0) {
                 qaResult = await bridge.invokeRfcHuntMcpToolAsync(
                   'rfchunt-bugbounty',
                   'bb_qa_drafts',
-                  { snapshots, program: activeProgram, verify_sources: true },
+                  { snapshots: fallbackSnapshots, program: activeProgram, verify_sources: true },
                   { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
                 );
               } else if (mdFile && fs.existsSync(mdFile)) {
@@ -2628,6 +2928,14 @@ class DirectorDaemon {
                 );
               }
 
+              if (qaResult && typeof qaResult === 'object') {
+                const qaReports = Array.isArray(qaResult.reports) ? qaResult.reports : [];
+                const passedFromQa = Number(
+                  qaResult.passed_count ?? qaResult.passed ?? qaReports.filter((r) => r && r.passed).length
+                ) || 0;
+                qaPassedCount = Math.max(qaPassedCount, passedFromQa);
+              }
+
               checkDraftsResult = await bridge.invokeRfcHuntMcpToolAsync(
                 'rfchunt-bugbounty',
                 'bb_check_drafts',
@@ -2635,56 +2943,73 @@ class DirectorDaemon {
                 { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
               ).catch((e) => ({ error: e.message || String(e) }));
 
-              // 7c. Stage verified drafts ONLY if poc_verified === true and all required fields present
-              const verifiedCands = candidates.filter((c) =>
-                c && c.poc_verified === true && c.asset && c.weakness_cwe && c.severity_rating && c.title && c.vulnerability_information && c.impact
-              );
-              for (let vcIdx = 0; vcIdx < verifiedCands.length; vcIdx++) {
-                const vc = verifiedCands[vcIdx];
-                const candProg = String(vc.program_handle || activeProgram);
-                const outDraftPath = path.join(rfchuntRoot, 'reports', 'hackerone', `${candProg}_${Date.now()}_${vcIdx}.json`);
-                const stRes = await bridge.invokeRfcHuntMcpToolAsync(
-                  'rfchunt-bugbounty',
-                  'bb_stage_hackerone_draft',
-                  {
-                    program_handle: candProg,
-                    asset: String(vc.asset),
-                    weakness_cwe: String(vc.weakness_cwe),
-                    severity_rating: String(vc.severity_rating),
-                    title: String(vc.title),
-                    vulnerability_information: String(vc.vulnerability_information),
-                    impact: String(vc.impact),
-                    poc_verified: true,
-                    poc_transcript: String(vc.poc_transcript || ''),
-                    require_verified_poc: true,
-                    out_path: outDraftPath,
-                  },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+              // Fallback local staging via bb_stage_hackerone_draft if synthesizer didn't already stage verified PoC candidates
+              if (!stagedDraftPath) {
+                const verifiedCands = candidates.filter((c) =>
+                  c && c.poc_verified === true && c.asset && c.weakness_cwe && c.severity_rating && c.title && c.vulnerability_information && c.impact
                 );
-                stagedDraftResults.push(stRes);
-                if (!stagedDraftPath) stagedDraftPath = outDraftPath;
+                for (let vcIdx = 0; vcIdx < verifiedCands.length; vcIdx++) {
+                  const vc = verifiedCands[vcIdx];
+                  const candProg = String(vc.program_handle || activeProgram);
+                  const outDraftPath = path.join(h1OutDir, `${candProg}_${Date.now()}_${vcIdx}.json`);
+                  const stRes = await bridge.invokeRfcHuntMcpToolAsync(
+                    'rfchunt-bugbounty',
+                    'bb_stage_hackerone_draft',
+                    {
+                      program_handle: candProg,
+                      asset: String(vc.asset),
+                      weakness_cwe: String(vc.weakness_cwe),
+                      severity_rating: String(vc.severity_rating),
+                      title: String(vc.title),
+                      vulnerability_information: String(vc.vulnerability_information),
+                      impact: String(vc.impact),
+                      poc_verified: true,
+                      poc_transcript: String(vc.poc_transcript || ''),
+                      require_verified_poc: true,
+                      out_path: outDraftPath,
+                    },
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+                  );
+                  stagedDraftResults.push(stRes);
+                  stagedCount++;
+                  if (!stagedDraftPath) stagedDraftPath = outDraftPath;
+                }
               }
 
-              // 7d. Automatically post unsubmitted Drafts to HackerOne via API (unconditionally api_draft, auto_submitted=false)
+              // 7d. Automatically post unsubmitted Drafts to HackerOne Portal via API (unconditionally api_draft, auto_submitted=false)
               postReadyResult = await bridge.invokeRfcHuntMcpToolAsync(
                 'rfchunt',
                 'post_ready_drafts',
-                { delivery_mode: 'api_draft', dry_run: false, output_dir: 'reports', max_drafts: 5 },
+                { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: false, output_dir: 'reports' },
                 { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000 }
               ).catch((e) => ({ error: e.message || String(e) }));
 
               const postResults = (postReadyResult && Array.isArray(postReadyResult.results)) ? postReadyResult.results : [];
               const topDraftUrls = (postReadyResult && Array.isArray(postReadyResult.draft_urls)) ? postReadyResult.draft_urls : [];
+              const resultDraftUrls = postResults.map((r) => {
+                if (!r || typeof r !== 'object') return null;
+                if (r.draft_url || r.intent_url) return r.draft_url || r.intent_url;
+                if (r.staged && r.program_handle) {
+                  return `https://hackerone.com/${encodeURIComponent(String(r.program_handle).trim().toLowerCase())}/reports/new`;
+                }
+                return null;
+              });
               draftUrls = Array.from(new Set(
                 topDraftUrls
-                  .concat(postResults.map((r) => r && (r.draft_url || r.intent_url)))
+                  .concat(resultDraftUrls)
                   .filter(Boolean)
                   .map((u) => String(u))
               ));
+              if (draftUrls.length === 0 && (stagedCount > 0 || stagedDraftPath) && activeProgram && activeProgram !== 'generic') {
+                draftUrls = [`https://hackerone.com/${encodeURIComponent(activeProgram.toLowerCase())}/reports/new`];
+              }
               apiDraftsPosted = Number(
                 (postReadyResult && postReadyResult.staged_count != null)
                   ? postReadyResult.staged_count
                   : postResults.filter((r) => r && r.staged).length
+              ) || 0;
+              existingPortalIntentsCount = Number(
+                (postReadyResult && (postReadyResult.existing_portal_intents_count ?? postReadyResult.existing_intents_count)) ?? 0
               ) || 0;
 
               handoffSpec = await bridge.invokeRfcHuntMcpToolAsync(
@@ -2760,13 +3085,29 @@ class DirectorDaemon {
               handoffErr = hErr.message || String(hErr);
             }
           } else {
-            // dryRun: also preview post_ready_drafts & reclaim_runtime_memory safely in dry_run=true
+            // dryRun: safely preview synthesis, post_ready_drafts & reclaim_runtime_memory with dry_run=true
+            synthResult = await bridge.invokeRfcHuntMcpToolAsync(
+              'rfchunt-bugbounty',
+              'bb_synthesize_and_stage_drafts',
+              {
+                findings: candidates,
+                program_handle: activeProgram,
+                repo_path: activeTarget,
+                out_dir: path.join(rfchuntRoot, 'reports', 'hackerone'),
+                max_drafts: 3,
+                dry_run: true,
+              },
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000 }
+            ).catch((e) => ({ error: e.message || String(e) }));
             postReadyResult = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'post_ready_drafts',
-              { delivery_mode: 'api_draft', dry_run: true, output_dir: 'reports', max_drafts: 5 },
+              { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: true, output_dir: 'reports' },
               { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000 }
             ).catch((e) => ({ error: e.message || String(e) }));
+            existingPortalIntentsCount = Number(
+              (postReadyResult && (postReadyResult.existing_portal_intents_count ?? postReadyResult.existing_intents_count)) ?? 0
+            ) || 0;
             reclaimResult = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'reclaim_runtime_memory',
@@ -2787,24 +3128,44 @@ class DirectorDaemon {
             } catch (_) {}
           }
           this.state.drafts_ready_count = readyDraftsCount;
+          this.state.qa_passed_count = qaPassedCount;
+          this.state.staged_count = stagedCount;
+          this.state.filtered_noise_count = filteredNoiseCount;
           this.state.api_drafts_posted = apiDraftsPosted;
+          this.state.existing_portal_intents_count = existingPortalIntentsCount;
           this.state.draft_urls = draftUrls;
           summary.ready_md_exists = readyExists;
           summary.ready_drafts_count = readyDraftsCount;
+          summary.qa_passed_count = qaPassedCount;
+          summary.staged_count = stagedCount;
+          summary.filtered_noise_count = filteredNoiseCount;
           summary.api_drafts_posted = apiDraftsPosted;
+          summary.existing_portal_intents_count = existingPortalIntentsCount;
           summary.draft_urls = draftUrls;
           summary.ready_md_preview = readyPreview;
 
           stageRec.status = hitlTriggered ? 'paused_hitl' : (handoffErr ? 'partial' : (dryRun ? 'dry_run' : 'ok'));
-          stageRec.key_output = `ready_drafts=${readyDraftsCount}, api_drafts_posted=${apiDraftsPosted}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
+          stageRec.key_output = `synthesized_qa_passed=${qaPassedCount}, staged=${stagedCount}, noise_filtered=${filteredNoiseCount}, api_drafts_posted=${apiDraftsPosted}, portal_intents=${existingPortalIntentsCount}, ready_drafts=${readyDraftsCount}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
           stageRec.details = {
             poc_verifications: pocVerifications,
+            synthesize_and_stage: synthResult,
+            qa_passed_count: qaPassedCount,
+            staged_count: stagedCount,
+            filtered_noise_count: filteredNoiseCount,
             qa_result: qaResult,
             check_drafts: checkDraftsResult,
             staged_draft_results: stagedDraftResults,
             staged_draft_result: stagedDraftResults[0] || null,
+            staged_draft_path: stagedDraftPath || null,
             post_ready_drafts: postReadyResult,
             api_drafts_posted: apiDraftsPosted,
+            existing_portal_intents_count: existingPortalIntentsCount,
+            unread_notifications_count: summary.unread_notifications_count,
+            needs_action_reports_count: summary.needs_action_reports_count,
+            gateway_vpn_required: summary.gateway_vpn_required,
+            has_required_custom_fields: summary.has_required_custom_fields,
+            scope_exclusions_count: summary.scope_exclusions_count,
+            scope_exclusions: stage4ScopeExclusions,
             draft_urls: draftUrls,
             vision_draft_fill: visionFillResult,
             handoff_spec: handoffSpec,
