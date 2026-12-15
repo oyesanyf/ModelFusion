@@ -2077,6 +2077,189 @@ async function runGmailHackerOneSyncAsync(options = {}) {
   };
 }
 
+const HACKERONE_API_ACTIONS = Object.freeze([
+  'programs',
+  'program_info',
+  'program_scope',
+  'program_weaknesses',
+  'hacktivity',
+  'my_reports',
+  'report_details',
+  'balance',
+  'earnings',
+  'payouts',
+  'profile',
+  'invitations',
+  'notifications',
+  'needs_action_reports',
+  'scope_exclusions',
+  'policy_versions',
+  'program_updates',
+  'custom_fields',
+  'report_intents',
+]);
+
+const FORBIDDEN_HACKERONE_WRITE_ACTIONS = new Set([
+  'submit',
+  'submit_approved_draft',
+  'create_report',
+  'create_comment',
+  'publish_report',
+  'submit_report',
+]);
+
+function parseHackerOneApiPrompt(options = {}) {
+  const rawPrompt = String(options.prompt || options.goal || '').trim();
+  const cleanPrompt = rawPrompt.replace(/^\/?api\b/i, '').trim();
+
+  let action = options.action ? String(options.action).trim().toLowerCase() : '';
+  if (!action && cleanPrompt) {
+    const firstTok = cleanPrompt.split(/\s+/)[0];
+    if (firstTok && !firstTok.startsWith('-')) {
+      action = firstTok.toLowerCase();
+    }
+  }
+  if (!action) {
+    action = 'balance';
+  }
+
+  if (FORBIDDEN_HACKERONE_WRITE_ACTIONS.has(action)) {
+    throw new Error(`Draft-Only HITL enforced: HackerOne API action '${action}' is permanently disabled`);
+  }
+  if (!HACKERONE_API_ACTIONS.includes(action)) {
+    throw new Error(
+      `Invalid HackerOne API action '${action}'. Allowed actions: ${HACKERONE_API_ACTIONS.join(', ')}`
+    );
+  }
+
+  const progM = cleanPrompt.match(/--program(?:=|\s+)([A-Za-z0-9_-]{1,64})/i);
+  const queryM = cleanPrompt.match(/--query(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+  const reportIdM = cleanPrompt.match(/--(?:report-id|report_id|id)(?:=|\s+)([A-Za-z0-9_-]+)/i);
+  const limitM = cleanPrompt.match(/--limit(?:=|\s+)(\d+)/i);
+  const stateM = cleanPrompt.match(/--state(?:=|\s+)([A-Za-z0-9_-]+)/i);
+  const unreadFlag = /--unread(?:-only)?\b/i.test(cleanPrompt);
+
+  const toolArgs = { action };
+  const programHandle = options.programHandle || options.program_handle || options.program || (progM ? progM[1] : '');
+  if (programHandle) toolArgs.program_handle = String(programHandle).trim();
+
+  const queryVal = options.query || (queryM ? (queryM[1] || queryM[2] || queryM[3]) : '');
+  if (queryVal) toolArgs.query = String(queryVal).trim();
+
+  const reportId = options.reportId || options.report_id || (reportIdM ? reportIdM[1] : '');
+  if (reportId) toolArgs.report_id = String(reportId).trim();
+
+  const limitVal = options.limit != null ? Number(options.limit) : (limitM ? Number(limitM[1]) : undefined);
+  if (Number.isFinite(limitVal) && limitVal > 0) toolArgs.limit = limitVal;
+
+  const stateVal = options.state || (stateM ? stateM[1] : '');
+  if (stateVal) toolArgs.state = String(stateVal).trim();
+
+  if (options.unread_only === true || options.unreadOnly === true || unreadFlag) {
+    toolArgs.unread_only = true;
+  }
+
+  return { action, toolArgs };
+}
+
+function formatHackerOneApiMarkdown(action, toolArgs, data) {
+  const res = data && typeof data === 'object' ? data : {};
+  const lines = [
+    `### 🛡️ HackerOne Hacker API v1 (\`@hackerone /api ${action}\`)`,
+    '',
+  ];
+  const argSummary = Object.entries(toolArgs || {})
+    .filter(([k]) => k !== 'action')
+    .map(([k, v]) => `\`${k}=${v}\``)
+    .join(' · ');
+  if (argSummary) {
+    lines.push(`- **Parameters:** ${argSummary}`);
+  }
+  if (res.error) {
+    lines.push(`- **Status:** \`error\``, `> ⚠️ **API Error:** ${String(res.error).replace(/\r?\n+/g, ' ').trim()}`);
+  } else {
+    lines.push(`- **Status:** \`${res.status || 'ok'}\``);
+    if (res.balance != null || res.currency || res.pending_balance != null) {
+      lines.push(`- **Balance:** \`${res.balance != null ? res.balance : '-'}\`${res.currency ? ` ${res.currency}` : ''}${res.pending_balance != null ? ` (pending: \`${res.pending_balance}\`)` : ''}`);
+    }
+    if (res.gateway != null || res.gateway_vpn_required != null || res.has_required_custom_fields != null) {
+      lines.push(`- **Gateway VPN Required:** \`${Boolean(res.gateway || res.gateway_vpn_required)}\` · **Required Custom Fields:** \`${Boolean(res.has_required_custom_fields)}\``);
+    }
+    const items =
+      (Array.isArray(res.items) && res.items) ||
+      (Array.isArray(res.results) && res.results) ||
+      (Array.isArray(res.data) && res.data) ||
+      (Array.isArray(res.reports) && res.reports) ||
+      (Array.isArray(res.needs_action_reports) && res.needs_action_reports) ||
+      (Array.isArray(res.notifications) && res.notifications) ||
+      (Array.isArray(res.invitations) && res.invitations) ||
+      (Array.isArray(res.exclusions) && res.exclusions) ||
+      (Array.isArray(res.scope_exclusions) && res.scope_exclusions) ||
+      (Array.isArray(res.report_intents) && res.report_intents) ||
+      (Array.isArray(res.hacktivity) && res.hacktivity) ||
+      (Array.isArray(res.programs) && res.programs) ||
+      [];
+    const countVal = res.count != null ? res.count : (res.total != null ? res.total : items.length);
+    if (items.length > 0 || res.count != null || res.total != null) {
+      lines.push(`- **Records Returned:** \`${countVal}\``);
+    }
+    if (items.length > 0) {
+      lines.push('');
+      for (const item of items.slice(0, 8)) {
+        if (typeof item === 'string') {
+          lines.push(`- ${item}`);
+        } else if (item && typeof item === 'object') {
+          const idTag = item.id ? `\`#${item.id}\` ` : '';
+          const label = item.title || item.name || item.handle || item.program_handle || item.asset_identifier || item.message || item.summary || item.category || item.weakness || JSON.stringify(item).slice(0, 120);
+          const extra = item.state || item.severity_rating || item.substate || '';
+          lines.push(`- ${idTag}${String(label).replace(/\r?\n+/g, ' ').trim()}${extra ? ` (\`${extra}\`)` : ''}`);
+        }
+      }
+      if (items.length > 8) {
+        lines.push(`- _...and ${items.length - 8} more item(s)_`);
+      }
+    } else if (!res.balance && !res.gateway && !res.error) {
+      const compactKeys = Object.entries(res)
+        .filter(([k, v]) => k !== 'status' && v != null && typeof v !== 'object')
+        .slice(0, 6)
+        .map(([k, v]) => `\`${k}=${v}\``)
+        .join(' · ');
+      if (compactKeys) lines.push(`- **Details:** ${compactKeys}`);
+    }
+  }
+  lines.push(
+    '',
+    '**Draft-Only HITL Invariant:** Read/draft-intent operations only (`submission_allowed: false`, `auto_submit_forbidden: true`). Never submits live reports or comments.'
+  );
+  return lines.join('\n');
+}
+
+async function runHackerOneApiActionAsync(options = {}) {
+  const { action, toolArgs } = parseHackerOneApiPrompt(options);
+  const invokeMcp = typeof options.invokeMcpOverride === 'function'
+    ? options.invokeMcpOverride
+    : invokeRfcHuntMcpToolAsync;
+  const data = await invokeMcp(
+    'rfchunt-bugbounty',
+    'bb_hackerone_api',
+    toolArgs,
+    Object.assign({}, options, {
+      lane: 'query',
+      timeoutMs: Number(options.timeoutMs || 30000),
+    })
+  );
+  const markdown = formatHackerOneApiMarkdown(action, toolArgs, data);
+  return {
+    status: data && data.error ? 'error' : 'ok',
+    action,
+    args: toolArgs,
+    data,
+    markdown,
+    submission_allowed: false,
+    auto_submit_forbidden: true,
+  };
+}
+
 function getDirectorReportPath(explicitRoot) {
   return path.join(getHunt247StatePaths(explicitRoot).logDir, 'director_latest.json');
 }
@@ -2212,6 +2395,7 @@ function getDirectorStatus(options = {}) {
 
 module.exports = {
   VALID_ACTIONS,
+  HACKERONE_API_ACTIONS,
   HITL_INVARIANTS,
   DIRECTOR_STAGES,
   RfcHuntMcpClient,
@@ -2232,6 +2416,7 @@ module.exports = {
   validateHackerOneUrl,
   runHackerOneInteractiveInIde,
   runHackerOneVisionUrlHunt,
+  runHackerOneApiActionAsync,
   getRfcHuntProvisionReport,
   runRfcHuntAutoProvision,
   runRfcHuntAutoProvisionAsync,

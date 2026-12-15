@@ -760,7 +760,14 @@ async function main() {
         program_profile: 'ai_llm_mcp',
         active_target: 'c:\\harfile\\ModelFusion',
         drafts_ready_count: 1,
+        qa_passed_count: 2,
+        staged_count: 2,
+        filtered_noise_count: 5,
         api_drafts_posted: 2,
+        existing_portal_intents_count: 3,
+        unread_notifications_count: 4,
+        needs_action_reports_count: 1,
+        gateway_vpn_required: true,
         installed_tools_count: '46/51',
         tools_executed: 9,
         tools_executed_names: ['rfc_hunt_swarm', 'run_physics_code_field_audit'],
@@ -776,6 +783,12 @@ async function main() {
       });
       assert.ok(md.includes('| Stage | Status | Time | Summary |'), 'Renders compact Markdown stage table');
       assert.ok(md.includes('API Drafts Posted (Unsubmitted)'), 'Displays API Drafts Posted (Unsubmitted)');
+      assert.ok(md.includes('Synthesized & QA-Passed Drafts'), 'Displays Synthesized & QA-Passed Drafts');
+      assert.ok(md.includes('Filtered Noise'), 'Displays Filtered Noise');
+      assert.ok(md.includes('Portal API Intents'), 'Displays Portal API Intents');
+      assert.ok(md.includes('Unread Notifications'), 'Displays Unread Notifications');
+      assert.ok(md.includes('Needs More Info'), 'Displays Needs More Info');
+      assert.ok(md.includes('**Gateway VPN Required:** `true`'), 'Displays Gateway VPN Required when true');
       assert.ok(md.includes('Gmail Invites Queued'), 'Displays Gmail Invites Queued');
       assert.ok(md.includes('Tools Executed'), 'Displays Tools Executed');
       assert.ok(md.includes('46/51'), 'Displays installed tools count');
@@ -1371,6 +1384,406 @@ async function main() {
       if (daemon) await daemon.dispose();
       removeDirSafe(tmpDir);
     }
+  });
+
+  await runTest('R6.10: Stage 4 rotates away from recently_audited_targets across consecutive cycles instead of repeating same repo', async () => {
+    const tmpDir = makeTempDir('director-r6-rotate-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const wsDir = path.join(tmpDir, 'ide_workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const repoIbm = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'IBM__power-device-plugin');
+    const repoAnthropic = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'anthropics__claude-code');
+    const repoAws = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'aws__amazon-cloudwatch-agent-test');
+    fs.mkdirSync(repoIbm, { recursive: true });
+    fs.mkdirSync(repoAnthropic, { recursive: true });
+    fs.mkdirSync(repoAws, { recursive: true });
+    const logDir = path.join(tmpDir, 'logs');
+    let daemon = null;
+    try {
+      const rotBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'bb_rank_programs') {
+            return {
+              ranked_programs: [
+                { handle: 'anthropic', roe_automated_prohibited: false },
+                { handle: 'aws_vdp', roe_automated_prohibited: false },
+              ],
+            };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            // Even if replenish_hunt_queue returns IBM first every time, rotation must skip recently audited repos
+            return {
+              status: 'ok',
+              replenished_targets: [
+                { local_path: repoIbm, program_handle: 'ibm' },
+              ],
+            };
+          }
+          return { status: 'ok' };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: wsDir,
+        explicitTarget: false,
+        writeFiles: true,
+        bridge: rotBridge,
+      });
+
+      const r1 = await daemon.runOnce({ target: wsDir, workspaceRoot: wsDir, explicitTarget: false, stages: ['program_rank'] });
+      const r2 = await daemon.runOnce({ target: wsDir, workspaceRoot: wsDir, explicitTarget: false, stages: ['program_rank'] });
+      const r3 = await daemon.runOnce({ target: wsDir, workspaceRoot: wsDir, explicitTarget: false, stages: ['program_rank'] });
+      const r4 = await daemon.runOnce({ target: wsDir, workspaceRoot: wsDir, explicitTarget: false, stages: ['program_rank'] });
+
+      assert.strictEqual(r1.target, repoIbm, 'Cycle 1 picks first replenished repo');
+      assert.strictEqual(r2.target, repoAnthropic, 'Cycle 2 rotates away from IBM to anthropics__claude-code');
+      assert.strictEqual(r3.target, repoAws, 'Cycle 3 rotates to aws__amazon-cloudwatch-agent-test');
+      assert.strictEqual(r4.target, repoIbm, 'Cycle 4 wraps around to least-recently-audited repo');
+      assert.deepStrictEqual(
+        daemon.state.recently_audited_targets,
+        ['anthropics__claude-code', 'aws__amazon-cloudwatch-agent-test', 'IBM__power-device-plugin']
+      );
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.11: Stage 7 invokes bb_synthesize_and_stage_drafts -> bb_qa_drafts -> post_ready_drafts(api_draft, include_cool_off=false) & surfaces portal intents', async () => {
+    const tmpDir = makeTempDir('director-r6-synth-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    fs.writeFileSync(
+      path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+      'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+      'utf8'
+    );
+    const synthMdPath = path.join(tmpDir, 'synth_draft_1.md');
+    fs.writeFileSync(synthMdPath, '## Summary\nFull synthesized security finding body.\n\n## Impact\nHigh impact.\n', 'utf8');
+    const synthJsonPath = path.join(tmpDir, 'synth_draft_1.json');
+    fs.writeFileSync(synthJsonPath, JSON.stringify({ title: 'Synthesized SSRF Draft', poc_verified: true }), 'utf8');
+
+    const calls = [];
+    let daemon = null;
+    try {
+      const synthBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          calls.push({ tool: toolName, args: toolArgs || {} });
+          if (toolName === 'bb_run_fast_ooda') {
+            return {
+              status: 'completed',
+              stage1_production_count: 3,
+              top_candidates: [
+                {
+                  title: 'Raw OODA Finding 1',
+                  severity_rating: 'High',
+                  file: 'pkg/server.go',
+                  line: 42,
+                },
+              ],
+            };
+          }
+          if (toolName === 'bb_synthesize_and_stage_drafts') {
+            return {
+              status: 'completed',
+              qa_passed_count: 1,
+              staged_count: 1,
+              filtered_noise_count: 2,
+              staged_drafts: [
+                {
+                  id: 101,
+                  title: 'Synthesized SSRF Draft',
+                  program_handle: 'ibm',
+                  staged: true,
+                  json_path: synthJsonPath,
+                  markdown_path: synthMdPath,
+                },
+              ],
+            };
+          }
+          if (toolName === 'bb_qa_drafts') {
+            return { status: 'completed', passed_count: 1, reports: [{ id: 101, passed: true }] };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return {
+              status: 'completed',
+              delivery_mode: toolArgs.delivery_mode,
+              auto_submitted: false,
+              submission_allowed: false,
+              staged_count: 1,
+              existing_portal_intents_count: 4,
+              draft_urls: ['https://hackerone.com/ibm/reports/new'],
+              results: [{ staged: true, draft_url: 'https://hackerone.com/ibm/reports/new' }],
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: synthBridge,
+      });
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        program: 'ibm',
+        stages: ['fast_ooda', 'ensemble_audit', 'qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      assert.strictEqual(report.submission_allowed, false);
+      assert.strictEqual(report.auto_submit_forbidden, true);
+
+      const synthCall = calls.find((c) => c.tool === 'bb_synthesize_and_stage_drafts');
+      assert.ok(synthCall, 'Stage 7 calls bb_synthesize_and_stage_drafts');
+      assert.strictEqual(synthCall.args.program_handle, 'ibm');
+      assert.strictEqual(synthCall.args.max_drafts, 3);
+      assert.ok(Array.isArray(synthCall.args.findings) && synthCall.args.findings.length >= 1);
+
+      const qaCall = calls.find((c) => c.tool === 'bb_qa_drafts');
+      assert.ok(qaCall && Array.isArray(qaCall.args.snapshots), 'Stage 7 calls bb_qa_drafts with synthesized snapshots');
+      assert.ok(qaCall.args.snapshots[0].vulnerability_information.includes('Full synthesized security finding body'));
+
+      const postCall = calls.find((c) => c.tool === 'post_ready_drafts');
+      assert.ok(postCall, 'Stage 7 calls post_ready_drafts');
+      assert.strictEqual(postCall.args.delivery_mode, 'api_draft');
+      assert.strictEqual(postCall.args.include_cool_off, false);
+      assert.strictEqual(postCall.args.max_drafts, 5);
+
+      assert.strictEqual(report.summary.qa_passed_count, 1);
+      assert.strictEqual(report.summary.staged_count, 1);
+      assert.strictEqual(report.summary.filtered_noise_count, 2);
+      assert.strictEqual(report.summary.api_drafts_posted, 1);
+      assert.strictEqual(report.summary.existing_portal_intents_count, 4);
+      assert.ok(report.markdown.includes('**Portal API Intents:** `4`'));
+      assert.ok(report.markdown.includes('**Synthesized & QA-Passed Drafts:** `1` (staged: `1`)'));
+      assert.ok(report.markdown.includes('**Filtered Noise:** `2`'));
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.12: Stages 2, 4 & 7 integrate bb_hackerone_api (invites, notifications, needs_action_reports, program_info, scope_exclusions, hacktivity & strike HITL pause)', async () => {
+    const tmpDir = makeTempDir('director-r6-h1api-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const repoAws = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'aws__amazon-cloudwatch-agent-test');
+    fs.mkdirSync(repoAws, { recursive: true });
+    fs.writeFileSync(path.join(repoAws, 'go.mod'), 'module example.com/cw\n', 'utf8');
+    const logDir = path.join(tmpDir, 'logs');
+    const apiCalls = [];
+    let daemon = null;
+    let daemonStrike = null;
+    try {
+      const h1ApiBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs, opts) => {
+          if (toolName === 'bb_hackerone_api') {
+            apiCalls.push({ action: toolArgs.action, args: toolArgs, lane: opts && opts.lane });
+            if (toolArgs.action === 'invitations') {
+              return {
+                status: 'ok',
+                invitations: [{ program_handle: 'h1_private_prog', state: 'open' }],
+              };
+            }
+            if (toolArgs.action === 'notifications') {
+              return {
+                status: 'ok',
+                notifications: [
+                  { id: 'n1', message: 'Bounty awarded for report #123' },
+                  { id: 'n2', message: 'New comment on report #456' },
+                ],
+              };
+            }
+            if (toolArgs.action === 'needs_action_reports') {
+              return {
+                status: 'ok',
+                reports: [{ id: '999', title: 'Clarify PoC scope', substate: 'needs-more-info' }],
+              };
+            }
+            if (toolArgs.action === 'program_info') {
+              return {
+                status: 'ok',
+                handle: toolArgs.program_handle,
+                gateway: true,
+                has_required_custom_fields: true,
+              };
+            }
+            if (toolArgs.action === 'scope_exclusions') {
+              return {
+                status: 'ok',
+                exclusions: [{ category: 'DoS' }, { category: 'Social Engineering' }],
+              };
+            }
+            if (toolArgs.action === 'policy_versions') {
+              return {
+                status: 'ok',
+                versions: [{ version: '2026-12-01T00:00:00Z' }],
+              };
+            }
+            if (toolArgs.action === 'hacktivity') {
+              return {
+                status: 'ok',
+                items: [{ id: 'h1', title: 'SSRF in webhook fetcher', severity_rating: 'high' }],
+              };
+            }
+          }
+          if (toolName === 'art_sync_gmail_hackerone_rl') {
+            return {
+              status: 'completed',
+              new_private_invitations: [],
+              signal_score: 6.5,
+              events: [],
+            };
+          }
+          if (toolName === 'bb_rank_programs') {
+            return {
+              ranked_programs: [{ handle: 'aws_vdp', roe_automated_prohibited: false }],
+            };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return {
+              status: 'ok',
+              replenished_targets: [{ local_path: repoAws, program_handle: 'aws_vdp' }],
+            };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return {
+              status: 'completed',
+              delivery_mode: 'api_draft',
+              auto_submitted: false,
+              submission_allowed: false,
+              staged_count: 1,
+              existing_portal_intents_count: 2,
+              draft_urls: [],
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        workspaceRoot: tmpDir,
+        explicitTarget: false,
+        writeFiles: true,
+        bridge: h1ApiBridge,
+      });
+
+      const report = await daemon.runOnce({
+        target: tmpDir,
+        workspaceRoot: tmpDir,
+        explicitTarget: false,
+        stages: ['gmail_rl_sync', 'program_rank', 'qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      const actionsCalled = apiCalls.map((c) => c.action);
+      for (const reqAct of ['invitations', 'notifications', 'needs_action_reports', 'program_info', 'scope_exclusions', 'policy_versions', 'hacktivity']) {
+        assert.ok(actionsCalled.includes(reqAct), `Expected bb_hackerone_api action '${reqAct}'`);
+      }
+      assert.ok(apiCalls.every((c) => c.lane === 'query'), 'All bb_hackerone_api calls run on query lane');
+      assert.ok(
+        daemon.state.pending_targets_queue.some((q) => (q.program_handle || q) === 'h1_private_prog'),
+        'Stage 2 merges bb_hackerone_api open invitations into pending_targets_queue'
+      );
+      assert.strictEqual(report.summary.unread_notifications_count, 2);
+      assert.strictEqual(report.summary.needs_action_reports_count, 1);
+      assert.strictEqual(report.summary.gateway_vpn_required, true);
+      assert.strictEqual(report.summary.has_required_custom_fields, true);
+      assert.strictEqual(report.summary.scope_exclusions_count, 2);
+      assert.ok(report.markdown.includes('**Unread Notifications:** `2`'));
+      assert.ok(report.markdown.includes('**Needs More Info:** `1`'));
+      assert.ok(report.markdown.includes('**Gateway VPN Required:** `true`'));
+
+      // Verify strike warning inside bb_hackerone_api notifications triggers paused_hitl
+      const strikeBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          if (toolName === 'bb_hackerone_api' && toolArgs.action === 'notifications') {
+            return {
+              status: 'ok',
+              notifications: [{ id: 'warn-1', message: 'Formal warning: automated scanner violation detected' }],
+            };
+          }
+          if (toolName === 'art_sync_gmail_hackerone_rl') {
+            return { status: 'completed', new_private_invitations: [], signal_score: 5.0, events: [] };
+          }
+          return { status: 'ok' };
+        },
+      });
+      daemonStrike = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs-strike'),
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: strikeBridge,
+      });
+      const strikeReport = await daemonStrike.runOnce({
+        target: repoAws,
+        stages: ['gmail_rl_sync', 'fast_ooda'],
+      });
+      assert.strictEqual(strikeReport.status, 'paused_hitl', 'Notification strike warning pauses at HITL gate');
+      assert.strictEqual(daemonStrike.state.loop_state, 'paused_hitl', 'Daemon loop_state set to paused_hitl');
+      assert.strictEqual(strikeReport.stages_executed.length, 1, 'Offensive stages skipped after Stage 2 notification strike pause');
+      assert.ok(!strikeReport.stages_executed.some((s) => s.stage === 'fast_ooda'), 'fast_ooda must not run when notification strike pauses HITL');
+    } finally {
+      if (daemon) await daemon.dispose();
+      if (daemonStrike) await daemonStrike.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.13: bridge.runHackerOneApiActionAsync validates 19 actions, enforces Draft-Only HITL, and queries lane=query', async () => {
+    assert.ok(Array.isArray(bridge.HACKERONE_API_ACTIONS));
+    assert.strictEqual(bridge.HACKERONE_API_ACTIONS.length, 19);
+
+    // Reject write/submit actions immediately
+    for (const forbidden of ['submit_approved_draft', 'submit', 'create_report', 'create_comment']) {
+      let rejected = false;
+      try {
+        await bridge.runHackerOneApiActionAsync({ action: forbidden, invokeMcpOverride: async () => ({}) });
+      } catch (err) {
+        rejected = /Draft-Only HITL enforced/i.test(err.message);
+      }
+      assert.ok(rejected, `runHackerOneApiActionAsync rejects forbidden action '${forbidden}'`);
+    }
+
+    // Reject unknown action
+    let unknownRejected = false;
+    try {
+      await bridge.runHackerOneApiActionAsync({ prompt: '/api nonexistent_action', invokeMcpOverride: async () => ({}) });
+    } catch (err) {
+      unknownRejected = /Invalid HackerOne API action/i.test(err.message);
+    }
+    assert.ok(unknownRejected, 'Unknown HackerOne API action throws clear validation error');
+
+    // Valid invocation parsing CLI flags & using lane: 'query'
+    const captured = [];
+    const res = await bridge.runHackerOneApiActionAsync({
+      prompt: '/api hacktivity --program ibm --query "severity:critical" --limit 5',
+      invokeMcpOverride: async (serverName, toolName, toolArgs, opts) => {
+        captured.push({ serverName, toolName, toolArgs, opts });
+        return {
+          status: 'ok',
+          items: [{ id: '9001', title: 'Critical Auth Bypass', severity_rating: 'critical' }],
+        };
+      },
+    });
+    assert.strictEqual(res.status, 'ok');
+    assert.strictEqual(res.action, 'hacktivity');
+    assert.strictEqual(res.submission_allowed, false);
+    assert.strictEqual(res.auto_submit_forbidden, true);
+    assert.strictEqual(captured.length, 1);
+    assert.strictEqual(captured[0].serverName, 'rfchunt-bugbounty');
+    assert.strictEqual(captured[0].toolName, 'bb_hackerone_api');
+    assert.strictEqual(captured[0].opts.lane, 'query');
+    assert.deepStrictEqual(captured[0].toolArgs, {
+      action: 'hacktivity',
+      program_handle: 'ibm',
+      query: 'severity:critical',
+      limit: 5,
+    });
+    assert.ok(res.markdown.includes('@hackerone /api hacktivity'));
+    assert.ok(res.markdown.includes('Critical Auth Bypass'));
+    assert.ok(res.markdown.includes('submission_allowed: false'));
   });
 
   // -------------------------------------------------------------------------
