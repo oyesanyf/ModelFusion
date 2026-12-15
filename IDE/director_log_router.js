@@ -626,12 +626,13 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   const report = obj.last_report && typeof obj.last_report === 'object' ? obj.last_report : obj;
   const loopState = obj.loop_state || report.loop_state || report.status || 'idle';
   const cycleNum = obj.cycle_number != null ? obj.cycle_number : (report.cycle_number != null ? report.cycle_number : null);
+  const summary = report.summary || {};
   const program = obj.active_program || report.program || 'generic';
+  const programProfile = obj.program_profile || summary.program_profile || '';
   const target = obj.active_target || report.target || '';
   const stages = Array.isArray(report.stages_executed)
     ? report.stages_executed
     : (Array.isArray(obj.stages_executed) ? obj.stages_executed : []);
-  const summary = report.summary || {};
 
   const draftsReady = obj.drafts_ready_count != null
     ? obj.drafts_ready_count
@@ -639,11 +640,28 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   const queueCount = Array.isArray(obj.pending_targets_queue)
     ? obj.pending_targets_queue.length
     : (summary.private_invites_count != null ? summary.private_invites_count : 0);
+  const apiDraftsPosted = obj.api_drafts_posted != null
+    ? obj.api_drafts_posted
+    : (summary.api_drafts_posted != null ? summary.api_drafts_posted : 0);
+  const installedToolsCount = obj.installed_tools_count || summary.installed_tools_count || '';
+  const toolsExecutedNames = Array.isArray(obj.tools_executed_names)
+    ? obj.tools_executed_names
+    : (Array.isArray(summary.tools_executed_names) ? summary.tools_executed_names : []);
+  const toolsExecuted = obj.tools_executed != null
+    ? obj.tools_executed
+    : (summary.tools_executed != null
+      ? summary.tools_executed
+      : toolsExecutedNames.length);
+  const vbTripped = Boolean(obj.violation_breaker_tripped === true || summary.violation_breaker_tripped === true);
+  const vbLabel = vbTripped ? 'TRIPPED' : 'CLEAN';
+  const draftUrls = Array.isArray(obj.draft_urls)
+    ? obj.draft_urls
+    : (Array.isArray(summary.draft_urls) ? summary.draft_urls : []);
 
   const lines = [
     '### 🎯 Threat Hunt Director (`@director`)',
     '',
-    `- **State:** \`${loopState}\`${cycleNum != null ? ` · **Cycle:** \`#${cycleNum}\`` : ''} · **Program:** \`${sanitizeTableCell(program, 40)}\``,
+    `- **State:** \`${loopState}\`${cycleNum != null ? ` · **Cycle:** \`#${cycleNum}\`` : ''} · **Program:** \`${sanitizeTableCell(program, 40)}\`${programProfile ? ` · **Program Profile:** \`${sanitizeTableCell(programProfile, 32)}\`` : ''}`,
   ];
 
   if (target) {
@@ -655,7 +673,16 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   if (obj.next_tick_at) {
     lines.push(`- **Next Cycle:** \`${formatShortTime(obj.next_tick_at)} UTC\`${obj.backoff_sec ? ` (backoff \`${obj.backoff_sec}s\`)` : ''}`);
   }
-  lines.push(`- **Queued Targets:** \`${queueCount}\` · **Drafts Ready:** \`${draftsReady}\` · **Auto-Submit:** \`false (HITL Locked)\``);
+  const toolNamePreview = toolsExecutedNames.length > 0
+    ? ` (${toolsExecutedNames.slice(0, 6).map((t) => sanitizeTableCell(t, 32)).join(', ')}${toolsExecutedNames.length > 6 ? `, +${toolsExecutedNames.length - 6} more` : ''})`
+    : '';
+  lines.push(
+    `- **Gmail Invites Queued:** \`${queueCount}\` · **Drafts Ready:** \`${draftsReady}\` · **API Drafts Posted (Unsubmitted):** \`${apiDraftsPosted}\``,
+    `- **Tools Executed:** \`${toolsExecuted}\`${installedToolsCount ? ` (**Installed:** \`${sanitizeTableCell(installedToolsCount, 24)}\`)` : ''}${toolNamePreview} · **Violation Breaker:** \`${vbLabel}\` · **Auto-Submit:** \`false (HITL Locked)\``
+  );
+  if (draftUrls.length > 0) {
+    lines.push(`- **Unsubmitted Draft URLs:** ${draftUrls.slice(0, 3).map((u) => sanitizeTableCell(u, 80)).join(', ')}`);
+  }
 
   if (stages.length > 0) {
     lines.push('', '| Stage | Status | Time | Summary |', '|---|---|---|---|');

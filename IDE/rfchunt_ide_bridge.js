@@ -397,16 +397,21 @@ class McpLaneWorker {
         return;
       }
 
+      const laneEnv = Object.assign({}, process.env, {
+        PYTHONPATH: this.rfchuntRoot,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUNBUFFERED: '1',
+      });
+      if (this.lane === 'exec' && laneEnv.RFCHUNT_AUTO_INSTALL_TOOLS === undefined) {
+        laneEnv.RFCHUNT_AUTO_INSTALL_TOOLS = '0';
+      }
+
       const child = spawn(this.pythonExe, scriptArgs, {
         cwd: this.rfchuntRoot,
         shell: false,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: Object.assign({}, process.env, {
-          PYTHONPATH: this.rfchuntRoot,
-          PYTHONIOENCODING: 'utf-8',
-          PYTHONUNBUFFERED: '1',
-        }),
+        env: laneEnv,
       });
       this.child = child;
       this.initialized = false;
@@ -453,25 +458,30 @@ class McpLaneWorker {
       const handleDeath = (reason) => {
         stdoutSplitter.flush();
         stderrSplitter.flush();
+        const isCurrentChild = (this.child === child);
         const wasInit = this.initialized;
-        this.initialized = false;
-        if (this.child === child) {
+        if (isCurrentChild) {
+          this.initialized = false;
           this.child = null;
         }
-        for (const [id, pending] of this.inFlight.entries()) {
-          clearTimeout(pending.timer);
-          pending.reject(new Error(`MCP lane '${label}' closed (${reason})`));
-          this.inFlight.delete(id);
+        if (isCurrentChild) {
+          for (const [id, pending] of this.inFlight.entries()) {
+            clearTimeout(pending.timer);
+            pending.reject(new Error(`MCP lane '${label}' closed (${reason})`));
+            this.inFlight.delete(id);
+          }
         }
-        if (!this.disposed) {
+        if (!this.disposed && !child.__recycledOnTimeout) {
           this.crashCount += 1;
           const delay = Math.min(10000, 500 * Math.pow(2, Math.min(4, this.crashCount - 1)));
           this.backoffUntil = Date.now() + delay;
           if (router) {
             router.warn('rfchunt', label, `Worker exited (${reason}); respawn backoff ${delay}ms`);
           }
+        } else if (child.__recycledOnTimeout && router) {
+          router.warn('rfchunt', label, `Recycled stalled worker (${reason}); ready for immediate respawn`);
         }
-        if (!wasInit) {
+        if (isCurrentChild && !wasInit) {
           this.initializingPromise = null;
           reject(new Error(`MCP lane '${label}' failed during initialize (${reason})`));
         }
@@ -506,6 +516,21 @@ class McpLaneWorker {
     return this.initializingPromise;
   }
 
+  _killChildTree(ch) {
+    if (!ch) return;
+    if (process.platform === 'win32' && ch.pid) {
+      try {
+        spawnSync('taskkill', ['/PID', String(ch.pid), '/T', '/F'], {
+          shell: false,
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 3000,
+        });
+      } catch (_) {}
+    }
+    try { ch.kill(); } catch (_) {}
+  }
+
   _sendRpcInternal(child, id, method, params, timeoutMs) {
     return new Promise((resolve, reject) => {
       if (!child || child.killed || child.exitCode !== null || !child.stdin || child.stdin.destroyed) {
@@ -515,9 +540,19 @@ class McpLaneWorker {
       this._setStreamRefState(true);
       const timer = setTimeout(() => {
         this.inFlight.delete(id);
-        if (this.inFlight.size === 0) {
-          this._setStreamRefState(false);
+        child.__recycledOnTimeout = true;
+        if (this.child === child) {
+          this.child = null;
         }
+        this.initialized = false;
+        this.backoffUntil = 0;
+        for (const [remId, pending] of this.inFlight.entries()) {
+          clearTimeout(pending.timer);
+          this.inFlight.delete(remId);
+          pending.reject(new Error(`RFCHunt MCP worker '${this.serverKey}-${this.lane}' recycled after '${method}' timeout (${timeoutMs}ms)`));
+        }
+        this._setStreamRefState(false);
+        this._killChildTree(child);
         reject(new Error(`RFCHunt MCP '${method}' timed out after ${timeoutMs}ms on lane ${this.lane}`));
       }, timeoutMs);
 
@@ -596,17 +631,8 @@ class McpLaneWorker {
     if (this.child) {
       const ch = this.child;
       this.child = null;
-      if (process.platform === 'win32' && ch.pid) {
-        try {
-          spawnSync('taskkill', ['/PID', String(ch.pid), '/T', '/F'], {
-            shell: false,
-            windowsHide: true,
-            stdio: 'ignore',
-            timeout: 3000,
-          });
-        } catch (_) {}
-      }
-      try { ch.kill(); } catch (_) {}
+      this.initialized = false;
+      this._killChildTree(ch);
     }
   }
 }
@@ -1055,6 +1081,8 @@ async function runHackerOneVisionUrlHunt(options = {}) {
   const visionTarget = options.visionTarget || options.vision_target || (vtMatch ? (vtMatch[1] || vtMatch[2] || vtMatch[3]) : undefined);
   const visionModel = options.visionModel || options.vision_model || (vmMatch ? vmMatch[1] : undefined);
   const executeVisionClick = Boolean(options.executeVisionClick || options.execute_vision_click || /--click\b/i.test(goal));
+  const fillDraftFields = Boolean(options.fillDraftFields || options.fill_draft_fields);
+  const stagedDraftPath = options.stagedDraftPath || options.staged_draft_path || ctx.stagedDraftPath || undefined;
 
   let liveCdpResult = null;
   let computerUseResponse = null;
@@ -1073,6 +1101,8 @@ async function runHackerOneVisionUrlHunt(options = {}) {
           existing_draft_url: validatedUrl,
           program_handle: ctx.programHandle && ctx.programHandle !== 'inbox' ? ctx.programHandle : undefined,
           action: ctx.action,
+          staged_draft_path: stagedDraftPath,
+          fill_draft_fields: fillDraftFields,
           live_cdp: true,
           auto_launch_browser: autoLaunchBrowser,
           cdp_port: cdpPort,
@@ -1322,13 +1352,12 @@ function buildRfcHuntEnsembleArgs(options = {}) {
   }
   if (options.noLlm) argv.push('--no-llm');
   if (options.stride) argv.push('--stride');
-  if (options.quorum !== undefined && options.quorum !== null) {
-    const q = Number(options.quorum);
-    if (!Number.isInteger(q) || q < 1 || q > 16) {
-      throw new Error(`Invalid quorum '${options.quorum}': expected integer 1..16`);
-    }
-    argv.push('--quorum', String(q));
+  const rawQuorum = (options.quorum !== undefined && options.quorum !== null) ? options.quorum : 1;
+  const q = Number(rawQuorum);
+  if (!Number.isInteger(q) || q < 1 || q > 16) {
+    throw new Error(`Invalid quorum '${options.quorum}': expected integer 1..16`);
   }
+  argv.push('--quorum', String(q));
 
   const swarmWorkers = options.swarmWorkers !== undefined && options.swarmWorkers !== null
     ? Number(options.swarmWorkers)
