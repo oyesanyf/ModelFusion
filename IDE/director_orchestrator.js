@@ -1858,6 +1858,44 @@ async function runMcpToolWithDynamicRetry(spec, invokeFn, options = {}) {
   }
 }
 
+function _compactReportForState(report) {
+  if (!report || typeof report !== 'object') return report;
+  const compact = Object.assign({}, report);
+  if (typeof compact.markdown === 'string' && compact.markdown.length > 4000) {
+    compact.markdown = compact.markdown.slice(0, 4000);
+  }
+  if (Array.isArray(report.stages_executed)) {
+    compact.stages_executed = report.stages_executed.map((st) => {
+      if (!st || typeof st !== 'object') return st;
+      const stClone = Object.assign({}, st);
+      if (st.details && typeof st.details === 'object' && !Array.isArray(st.details)) {
+        const dClone = Object.assign({}, st.details);
+        if (dClone.mcp_tool_results && typeof dClone.mcp_tool_results === 'object') {
+          dClone.mcp_tool_results_omitted_count = Object.keys(dClone.mcp_tool_results).length;
+          delete dClone.mcp_tool_results;
+        }
+        if (dClone.tool_routing_manifest && typeof dClone.tool_routing_manifest === 'object') {
+          if (dClone.tool_routing_manifest_count === undefined) {
+            dClone.tool_routing_manifest_count = Object.keys(dClone.tool_routing_manifest).length;
+          }
+          delete dClone.tool_routing_manifest;
+        }
+        if (Array.isArray(dClone.merged_findings)) {
+          dClone.merged_findings_omitted_count = dClone.merged_findings.length;
+          delete dClone.merged_findings;
+        }
+        if (Array.isArray(dClone.mcp_findings)) {
+          dClone.mcp_findings_omitted_count = dClone.mcp_findings.length;
+          delete dClone.mcp_findings;
+        }
+        stClone.details = dClone;
+      }
+      return stClone;
+    });
+  }
+  return compact;
+}
+
 class DirectorDaemon {
   constructor(options = {}) {
     this.options = options;
@@ -1881,6 +1919,10 @@ class DirectorDaemon {
       includeVdp: Boolean(options.includeVdp !== undefined ? options.includeVdp : options.include_vdp),
       createVerificationZip: (options.createVerificationZip !== undefined ? options.createVerificationZip : options.create_verification_zip) !== false,
       runSandboxVerification: (options.runSandboxVerification !== undefined ? options.runSandboxVerification : options.run_sandbox_verification) !== false,
+      autoPostDrafts: (options.autoPostDrafts !== undefined || options.auto_post_drafts !== undefined)
+        ? Boolean(options.autoPostDrafts !== undefined ? options.autoPostDrafts : options.auto_post_drafts)
+        : undefined,
+      localOnlyDrafts: Boolean(options.localOnlyDrafts !== undefined ? options.localOnlyDrafts : options.local_only_drafts),
       verbose: options.verbose !== false,
       rfchuntRoot: options.rfchuntRoot || null,
       onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
@@ -1971,6 +2013,8 @@ class DirectorDaemon {
       portal_skipped_duplicate_count: 0,
       portal_drafts_url: 'https://hackerone.com/bugs?view=draft&substates[]=editing',
       portal_saved_draft_urls: [],
+      auto_post_drafts: true,
+      local_only_drafts: false,
       installed_tools_count: '',
       tools_executed: 0,
       tools_executed_names: [],
@@ -2001,7 +2045,10 @@ class DirectorDaemon {
     this.state.submission_allowed = false;
     this.state.auto_submit_forbidden = true;
     try {
-      writeJsonAtomic(this.paths.statePath, this.state);
+      const stateToPersist = this.state.last_report
+        ? Object.assign({}, this.state, { last_report: _compactReportForState(this.state.last_report) })
+        : this.state;
+      writeJsonAtomic(this.paths.statePath, stateToPersist);
     } catch (_) {}
     if (eventType) {
       appendNdjson(this.paths.historyPath, {
@@ -2328,6 +2375,11 @@ class DirectorDaemon {
     this.state.hitl_pause_reason = null;
     this.state.backoff_sec = 0;
     this.state.consecutive_errors = 0;
+    const loopAutoPost = this.defaultConfig.localOnlyDrafts === true
+      ? false
+      : (this.defaultConfig.autoPostDrafts !== undefined ? Boolean(this.defaultConfig.autoPostDrafts) : false);
+    this.state.auto_post_drafts = loopAutoPost;
+    this.state.local_only_drafts = !loopAutoPost;
     this._transitionState('preflight_provision', { current_stage: 'preflight', next_tick_at: null });
 
     this._activeLoopPromise = this._run247Loop().catch((err) => {
@@ -2543,6 +2595,10 @@ class DirectorDaemon {
       ? params.autoLaunchBrowser
       : params.auto_launch_browser;
     if (rawAutoLaunch !== undefined) this.defaultConfig.autoLaunchBrowser = Boolean(rawAutoLaunch);
+    const rawAutoPost = params.autoPostDrafts !== undefined ? params.autoPostDrafts : params.auto_post_drafts;
+    if (rawAutoPost !== undefined) this.defaultConfig.autoPostDrafts = Boolean(rawAutoPost);
+    const rawLocalOnly = params.localOnlyDrafts !== undefined ? params.localOnlyDrafts : params.local_only_drafts;
+    if (rawLocalOnly !== undefined) this.defaultConfig.localOnlyDrafts = Boolean(rawLocalOnly);
     if (typeof params.onProgress === 'function') this.defaultConfig.onProgress = params.onProgress;
     if (typeof params.onHitlPause === 'function') this.options.onHitlPause = params.onHitlPause;
     if (params.verbose !== undefined) {
@@ -2607,7 +2663,7 @@ class DirectorDaemon {
           break;
         }
 
-        const cyclePromise = this._executeCycle({ dryRun: false });
+        const cyclePromise = this._executeCycle({ dryRun: false, isAutonomousLoop: true });
         this._activeCyclePromise = cyclePromise;
         let report;
         try {
@@ -4689,6 +4745,23 @@ class DirectorDaemon {
               ? Boolean(cycleOptions.runSandboxVerification)
               : (this.defaultConfig.runSandboxVerification !== false)
           );
+          const isAutonomousLoop = Boolean(cycleOptions && cycleOptions.isAutonomousLoop);
+          let autoPostDrafts;
+          if (
+            cycleOptions.localOnlyDrafts === true ||
+            cycleOptions.local_only_drafts === true ||
+            this.defaultConfig.localOnlyDrafts === true
+          ) {
+            autoPostDrafts = false;
+          } else if (cycleOptions.autoPostDrafts !== undefined) {
+            autoPostDrafts = Boolean(cycleOptions.autoPostDrafts);
+          } else if (cycleOptions.auto_post_drafts !== undefined) {
+            autoPostDrafts = Boolean(cycleOptions.auto_post_drafts);
+          } else if (this.defaultConfig.autoPostDrafts !== undefined) {
+            autoPostDrafts = Boolean(this.defaultConfig.autoPostDrafts);
+          } else {
+            autoPostDrafts = !isAutonomousLoop;
+          }
 
           if (!dryRun) {
             try {
@@ -5062,51 +5135,66 @@ class DirectorDaemon {
               }
 
               // 7d. Automatically post unsubmitted Drafts to HackerOne Portal via API (unconditionally api_draft, auto_submitted=false)
-              this._logVerbose(
-                'qa_and_handoff',
-                '▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=5, dryRun=false, auto_submitted=false)...',
-                cycleOptions
-              );
-              postReadyResult = await this._withHeartbeat(
-                'qa_and_handoff',
-                'post_ready_drafts',
-                () => bridge.invokeRfcHuntMcpToolAsync(
-                  'rfchunt',
+              if (autoPostDrafts) {
+                this._logVerbose(
+                  'qa_and_handoff',
+                  '▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=5, dryRun=false, auto_submitted=false)...',
+                  cycleOptions
+                );
+                postReadyResult = await this._withHeartbeat(
+                  'qa_and_handoff',
                   'post_ready_drafts',
-                  { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: false, output_dir: 'reports' },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000, quietMcpLog: mcpQuiet }
-                ).catch((e) => ({ error: e.message || String(e) })),
-                cycleOptions
-              );
-              logPostReadySummary(postReadyResult);
+                  () => bridge.invokeRfcHuntMcpToolAsync(
+                    'rfchunt',
+                    'post_ready_drafts',
+                    { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: false, output_dir: 'reports' },
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000, quietMcpLog: mcpQuiet }
+                  ).catch((e) => ({ error: e.message || String(e) })),
+                  cycleOptions
+                );
+                logPostReadySummary(postReadyResult);
 
-              const postResults = (postReadyResult && Array.isArray(postReadyResult.results)) ? postReadyResult.results : [];
-              const topDraftUrls = (postReadyResult && Array.isArray(postReadyResult.draft_urls)) ? postReadyResult.draft_urls : [];
-              const resultDraftUrls = postResults.map((r) => {
-                if (!r || typeof r !== 'object') return null;
-                if (r.draft_url || r.intent_url) return r.draft_url || r.intent_url;
-                if (r.staged && r.program_handle) {
-                  return `https://hackerone.com/${encodeURIComponent(String(r.program_handle).trim().toLowerCase())}/reports/new`;
+                const postResults = (postReadyResult && Array.isArray(postReadyResult.results)) ? postReadyResult.results : [];
+                const topDraftUrls = (postReadyResult && Array.isArray(postReadyResult.draft_urls)) ? postReadyResult.draft_urls : [];
+                const resultDraftUrls = postResults.map((r) => {
+                  if (!r || typeof r !== 'object') return null;
+                  if (r.draft_url || r.intent_url) return r.draft_url || r.intent_url;
+                  if (r.staged && r.program_handle) {
+                    return `https://hackerone.com/${encodeURIComponent(String(r.program_handle).trim().toLowerCase())}/reports/new`;
+                  }
+                  return null;
+                });
+                draftUrls = Array.from(new Set(
+                  topDraftUrls
+                    .concat(resultDraftUrls)
+                    .filter(Boolean)
+                    .map((u) => String(u))
+                ));
+                if (draftUrls.length === 0 && (stagedCount > 0 || stagedDraftPath) && activeProgram && activeProgram !== 'generic') {
+                  draftUrls = [`https://hackerone.com/${encodeURIComponent(activeProgram.toLowerCase())}/reports/new`];
                 }
-                return null;
-              });
-              draftUrls = Array.from(new Set(
-                topDraftUrls
-                  .concat(resultDraftUrls)
-                  .filter(Boolean)
-                  .map((u) => String(u))
-              ));
-              if (draftUrls.length === 0 && (stagedCount > 0 || stagedDraftPath) && activeProgram && activeProgram !== 'generic') {
-                draftUrls = [`https://hackerone.com/${encodeURIComponent(activeProgram.toLowerCase())}/reports/new`];
+                apiDraftsPosted = Number(
+                  (postReadyResult && postReadyResult.staged_count != null)
+                    ? postReadyResult.staged_count
+                    : postResults.filter((r) => r && r.staged).length
+                ) || 0;
+                existingPortalIntentsCount = Number(
+                  (postReadyResult && (postReadyResult.existing_portal_intents_count ?? postReadyResult.existing_intents_count)) ?? 0
+                ) || 0;
+              } else {
+                this._logVerbose(
+                  'qa_and_handoff',
+                  '⏸️ Skipping post_ready_drafts (local-only mode for 24/7 cycle; run @director /run or @director /sync-drafts to stage on HackerOne)',
+                  cycleOptions
+                );
+                postReadyResult = {
+                  status: 'skipped_local_only',
+                  auto_post_drafts: false,
+                  local_only_drafts: true,
+                  auto_submitted: false,
+                  results: [],
+                };
               }
-              apiDraftsPosted = Number(
-                (postReadyResult && postReadyResult.staged_count != null)
-                  ? postReadyResult.staged_count
-                  : postResults.filter((r) => r && r.staged).length
-              ) || 0;
-              existingPortalIntentsCount = Number(
-                (postReadyResult && (postReadyResult.existing_portal_intents_count ?? postReadyResult.existing_intents_count)) ?? 0
-              ) || 0;
 
               handoffSpec = await bridge.invokeRfcHuntMcpToolAsync(
                 'rfchunt-bugbounty',
@@ -5122,6 +5210,21 @@ class DirectorDaemon {
               );
 
               // 7e. Portal-visible saved drafts sync via bb_save_portal_drafts when Chrome CDP is live (Draft-Only HITL, NEVER clicks Submit)
+              if (!autoPostDrafts) {
+                this._logVerbose(
+                  'qa_and_handoff',
+                  '⏸️ Skipping Stage 7e bb_save_portal_drafts (local-only mode; auto_post_drafts=false, auto_submitted=false)',
+                  cycleOptions
+                );
+                portalSyncResult = {
+                  status: 'skipped_local_only',
+                  auto_post_drafts: false,
+                  local_only_drafts: true,
+                  auto_submitted: false,
+                  saved_count: 0,
+                  results: [],
+                };
+              } else {
               const cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
               const stagedDraftPathsList = Array.from(new Set(
                 []
@@ -5256,6 +5359,7 @@ class DirectorDaemon {
                   `Chrome CDP :${this.cdpPort} offline — skipped Stage 7e bb_save_portal_drafts (API drafts & staged JSON preserved)`,
                   cycleOptions
                 );
+              }
               }
 
               // 7f. Memory reclaim (best-effort)
@@ -5404,6 +5508,8 @@ class DirectorDaemon {
           this.state.portal_skipped_duplicate_count = portalSkippedDuplicateCount;
           this.state.portal_drafts_url = portalDraftsUrl;
           this.state.portal_saved_draft_urls = portalSavedDraftUrls;
+          this.state.auto_post_drafts = autoPostDrafts;
+          this.state.local_only_drafts = !autoPostDrafts;
           summary.ready_md_exists = readyExists;
           summary.ready_drafts_count = readyDraftsCount;
           summary.qa_passed_count = qaPassedCount;
@@ -5420,10 +5526,12 @@ class DirectorDaemon {
           summary.portal_skipped_duplicate_count = portalSkippedDuplicateCount;
           summary.portal_drafts_url = portalDraftsUrl;
           summary.portal_saved_draft_urls = portalSavedDraftUrls;
+          summary.auto_post_drafts = autoPostDrafts;
+          summary.local_only_drafts = !autoPostDrafts;
           summary.ready_md_preview = readyPreview;
 
           stageRec.status = hitlTriggered ? 'paused_hitl' : (handoffErr ? 'partial' : (dryRun ? 'dry_run' : 'ok'));
-          stageRec.key_output = `synthesized_qa_passed=${qaPassedCount}, staged=${stagedCount}, noise_filtered=${filteredNoiseCount}, api_drafts_posted=${apiDraftsPosted}, portal_intents=${existingPortalIntentsCount}, portal_saved=${portalSavedCount}, poc_zips=${verificationZipPaths.length}, api_attachments=${uploadedAttachmentsCount}, ready_drafts=${readyDraftsCount}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
+          stageRec.key_output = `synthesized_qa_passed=${qaPassedCount}, staged=${stagedCount}, noise_filtered=${filteredNoiseCount}, api_drafts_posted=${apiDraftsPosted}, portal_intents=${existingPortalIntentsCount}, portal_saved=${portalSavedCount}, poc_zips=${verificationZipPaths.length}, api_attachments=${uploadedAttachmentsCount}, ready_drafts=${readyDraftsCount}, local_only=${!autoPostDrafts}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
           stageRec.details = {
             poc_verifications: pocVerifications,
             artex_coverage_report: artexCoverageRes,
@@ -5449,6 +5557,8 @@ class DirectorDaemon {
             portal_skipped_duplicate_count: portalSkippedDuplicateCount,
             portal_drafts_url: portalDraftsUrl,
             portal_saved_draft_urls: portalSavedDraftUrls,
+            auto_post_drafts: autoPostDrafts,
+            local_only_drafts: !autoPostDrafts,
             unread_notifications_count: summary.unread_notifications_count,
             needs_action_reports_count: summary.needs_action_reports_count,
             gateway_vpn_required: summary.gateway_vpn_required,
@@ -5717,5 +5827,6 @@ module.exports = {
   classifyRetryableError,
   buildRetryFallbackSpec,
   runMcpToolWithDynamicRetry,
+  _compactReportForState,
   DirectorDaemon,
 };
