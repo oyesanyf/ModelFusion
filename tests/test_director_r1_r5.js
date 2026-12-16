@@ -3903,6 +3903,157 @@ print(json.dumps({
     }
   });
 
+  await runTest('R6.20: 24/7 loop defaults to Local-Only drafts, manual/opt-in posts, and _compactReportForState compacts director_state.json while keeping director_latest.json full', async () => {
+    const tmpDir = makeTempDir('director-r6-localonly-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    fs.writeFileSync(
+      path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+      'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+      'utf8'
+    );
+    const cdpSrv = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Browser: 'Chrome/159.0.0.0' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => cdpSrv.listen(0, '127.0.0.1', r));
+    const cdpPort = cdpSrv.address().port;
+
+    let daemon247 = null;
+    let daemonManual = null;
+    try {
+      const calls247 = [];
+      const bridge247 = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          calls247.push(toolName);
+          if (toolName === 'bb_synthesize_and_stage_drafts') {
+            return {
+              status: 'completed',
+              qa_passed_count: 1,
+              staged_count: 1,
+              filtered_noise_count: 0,
+              staged_drafts: [{ id: 1, title: 'Local Draft', staged: true, vulnerability_information: 'PoC body' }],
+            };
+          }
+          if (toolName === 'bb_qa_drafts') return { status: 'completed', passed_count: 1 };
+          if (toolName === 'bb_check_drafts') return { status: 'completed', count: 0 };
+          if (toolName === 'bb_browser_handoff_spec') return { status: 'ok' };
+          return {
+            status: 'ok',
+            findings: [{ title: `Finding from ${toolName}`, file: 'app.py', line: 1, severity_rating: 'Low' }],
+            huge_blob: 'x'.repeat(2048),
+          };
+        },
+      });
+
+      // 1) 24/7 loop (start247) defaults to local-only drafts + compacts director_state.json
+      const logDir247 = path.join(tmpDir, 'logs247');
+      daemon247 = new DirectorDaemon({
+        logDir: logDir247,
+        rfchuntRoot: tmpRfc,
+        cdpPort,
+        writeFiles: true,
+        bridge: bridge247,
+        sleepHook: async () => {},
+      });
+      const startRes = await daemon247.start247({
+        target: tmpRfc,
+        program: 'anthropic',
+        maxCycles: 1,
+        intervalMinutes: 5,
+        stages: ['ensemble_audit', 'qa_and_handoff'],
+      });
+      assert.strictEqual(startRes.accepted, true);
+      assert.ok(
+        startRes.markdown.includes('Local-Only Drafts'),
+        `24/7 banner must show Local-Only Drafts by default: ${startRes.markdown}`
+      );
+      const dl = Date.now() + 8000;
+      while (Date.now() < dl && daemon247.state.loop_state !== 'stopped') {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.strictEqual(daemon247.state.loop_state, 'stopped');
+      assert.ok(calls247.includes('bb_synthesize_and_stage_drafts'), '24/7 loop still runs bb_synthesize_and_stage_drafts');
+      assert.ok(calls247.includes('bb_qa_drafts'), '24/7 loop still runs bb_qa_drafts');
+      assert.ok(calls247.includes('bb_check_drafts'), '24/7 loop still runs bb_check_drafts');
+      assert.ok(calls247.includes('bb_browser_handoff_spec'), '24/7 loop still runs bb_browser_handoff_spec');
+      assert.ok(!calls247.includes('post_ready_drafts'), '24/7 loop must skip post_ready_drafts by default');
+      assert.ok(!calls247.includes('bb_save_portal_drafts'), '24/7 loop must skip bb_save_portal_drafts by default');
+      assert.strictEqual(daemon247.state.auto_post_drafts, false);
+      assert.strictEqual(daemon247.state.local_only_drafts, true);
+
+      // Verify director_state.json is compacted while director_latest.json retains full details
+      const stateDisk = JSON.parse(fs.readFileSync(path.join(logDir247, 'director_state.json'), 'utf8'));
+      const latestDisk = JSON.parse(fs.readFileSync(path.join(logDir247, 'director_latest.json'), 'utf8'));
+      const stateS6 = stateDisk.last_report.stages_executed.find((s) => s.stage === 'ensemble_audit');
+      const latestS6 = latestDisk.stages_executed.find((s) => s.stage === 'ensemble_audit');
+      assert.strictEqual(stateS6.status, 'ok');
+      assert.ok(stateS6.key_output && stateS6.key_output.length > 0);
+      assert.strictEqual(stateS6.details.mcp_tool_results, undefined, 'director_state.json strips mcp_tool_results');
+      assert.ok(stateS6.details.mcp_tool_results_omitted_count >= 35, 'director_state.json records mcp_tool_results_omitted_count');
+      assert.strictEqual(stateS6.details.tool_routing_manifest, undefined, 'director_state.json strips tool_routing_manifest');
+      assert.strictEqual(stateS6.details.merged_findings, undefined, 'director_state.json strips merged_findings');
+      assert.strictEqual(stateS6.details.mcp_findings, undefined, 'director_state.json strips mcp_findings');
+      assert.ok(latestS6.details.mcp_tool_results && Object.keys(latestS6.details.mcp_tool_results).length >= 35, 'director_latest.json retains full mcp_tool_results');
+      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 131, 'director_latest.json retains full tool_routing_manifest');
+      assert.ok(Array.isArray(latestS6.details.merged_findings) && latestS6.details.merged_findings.length > 0, 'director_latest.json retains merged_findings');
+
+      // 2) Manual runOnce invokes post_ready_drafts + bb_save_portal_drafts (and 24/7 opt-in autoPostDrafts: true does too)
+      const callsManual = [];
+      const bridgeManual = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          callsManual.push(toolName);
+          if (toolName === 'bb_synthesize_and_stage_drafts') {
+            return { status: 'completed', qa_passed_count: 0, staged_count: 0, filtered_noise_count: 0, staged_drafts: [] };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return { status: 'completed', staged_count: 1, existing_portal_intents_count: 1, results: [{ staged: true, program_handle: 'anthropic' }] };
+          }
+          if (toolName === 'bb_save_portal_drafts') {
+            return { status: 'completed', saved_count: 1, auto_submitted: false, results: [] };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      daemonManual = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logsManual'),
+        rfchuntRoot: tmpRfc,
+        cdpPort,
+        writeFiles: true,
+        bridge: bridgeManual,
+      });
+      const manualRep = await daemonManual.runOnce({
+        target: tmpRfc,
+        program: 'anthropic',
+        stages: ['qa_and_handoff'],
+      });
+      assert.strictEqual(manualRep.status, 'ok');
+      assert.strictEqual(manualRep.summary.auto_post_drafts, true);
+      assert.ok(callsManual.includes('post_ready_drafts'), 'Manual runOnce must invoke post_ready_drafts');
+      assert.ok(callsManual.includes('bb_save_portal_drafts'), 'Manual runOnce must invoke bb_save_portal_drafts when CDP is live');
+
+      callsManual.length = 0;
+      await daemonManual.runOnce({
+        target: tmpRfc,
+        program: 'anthropic',
+        isAutonomousLoop: true,
+        autoPostDrafts: true,
+        stages: ['qa_and_handoff'],
+      });
+      assert.ok(callsManual.includes('post_ready_drafts'), 'isAutonomousLoop with autoPostDrafts:true must invoke post_ready_drafts');
+      assert.ok(callsManual.includes('bb_save_portal_drafts'), 'isAutonomousLoop with autoPostDrafts:true must invoke bb_save_portal_drafts');
+    } finally {
+      if (daemon247) await daemon247.dispose();
+      if (daemonManual) await daemonManual.dispose();
+      await new Promise((r) => cdpSrv.close(() => r()));
+      removeDirSafe(tmpDir);
+    }
+  });
+
   // -------------------------------------------------------------------------
   // R5: Static Safety Gate Across All Touched ModelFusion Production Files
   // -------------------------------------------------------------------------

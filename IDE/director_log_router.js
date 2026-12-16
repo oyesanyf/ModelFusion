@@ -710,8 +710,11 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
     lines.push(`- **Target:** \`${sanitizeTableCell(target, 96)}\``);
   }
   if (['preflight_provision', 'cycle_active', 'cooldown_wait'].includes(loopState)) {
+    const draftModeLabel = (obj.auto_post_drafts === false || summary.auto_post_drafts === false)
+      ? 'Local-Only Drafts'
+      : 'API Drafts';
     lines.push(
-      `- **24/7 Autonomous Loop:** Active${obj.interval_minutes ? ` (every \`${obj.interval_minutes}m\`)` : ''}${obj.lock_owner_pid ? ` · PID \`${obj.lock_owner_pid}\`` : ''} · Paid BBP Auto-Rotation · All 7 Stages + PoC \`.zip\` + API Drafts`
+      `- **24/7 Autonomous Loop:** Active${obj.interval_minutes ? ` (every \`${obj.interval_minutes}m\`)` : ''}${obj.lock_owner_pid ? ` · PID \`${obj.lock_owner_pid}\`` : ''} · Paid BBP Auto-Rotation · All 7 Stages + PoC \`.zip\` + ${draftModeLabel}`
     );
   }
   if (obj.hitl_pause_reason) {
