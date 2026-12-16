@@ -33,6 +33,7 @@ const {
   sendHttpControlRequest,
   inspectTargetCapabilities,
   selectToolsForProgramAndSurface,
+  normalizeCandidateFinding,
   mergeToolFindingsNonNegating,
   mapCandidateToProofOracleSpec,
   inferProgramFromRepoDir,
@@ -2914,6 +2915,168 @@ async function main() {
     }
   });
 
+  await runTest('W2.1: normalizeCandidateFinding backfills canonical fields & mapCandidateToProofOracleSpec supports expanded CWEs/rules', async () => {
+    const n1 = normalizeCandidateFinding({
+      check_id: 'go.ssrf.http-get',
+      summary: 'Unvalidated SSRF via user URL',
+      cwe_id: 'CWE-918: SSRF',
+      path: 'pkg/fetch.go',
+      start_line: 77,
+      custom_meta: 'keep_me',
+    }, 'semgrep_mcp');
+    assert.strictEqual(n1.rule_id, 'go.ssrf.http-get');
+    assert.strictEqual(n1.title, 'Unvalidated SSRF via user URL');
+    assert.strictEqual(n1.weakness_cwe, 'CWE-918: SSRF');
+    assert.strictEqual(n1.cwe, 'CWE-918: SSRF');
+    assert.strictEqual(n1.file_path, 'pkg/fetch.go');
+    assert.strictEqual(n1.file, 'pkg/fetch.go');
+    assert.strictEqual(n1.line, 77);
+    assert.strictEqual(n1.source_tool, 'semgrep_mcp');
+    assert.strictEqual(n1.custom_meta, 'keep_me');
+
+    const n2 = normalizeCandidateFinding({
+      category: 'auth-bypass',
+      message: 'Missing auth check on admin route',
+      cwe_family: 'CWE-862',
+      asset: 'routes/admin.ts',
+      line_number: 12,
+    });
+    assert.strictEqual(n2.rule_id, 'auth-bypass');
+    assert.strictEqual(n2.title, 'Missing auth check on admin route');
+    assert.strictEqual(n2.weakness_cwe, 'CWE-862');
+    assert.strictEqual(n2.file_path, 'routes/admin.ts');
+    assert.strictEqual(n2.line, 12);
+
+    const spec918 = mapCandidateToProofOracleSpec({
+      weakness_cwe: 'CWE-918',
+      proof_oracle_params: { domain_suffix: '.internal', checks_http_scheme: true },
+    });
+    assert.deepStrictEqual(spec918, {
+      technique: 'smt_string',
+      template: 'url_scheme_wildcard_bypass',
+      params: { domain_suffix: '.internal', checks_http_scheme: true },
+      fromCandidateParams: true,
+    });
+
+    const spec918Formatted = mapCandidateToProofOracleSpec({
+      cwe_id: 'CWE-918: SSRF',
+      proof_oracle_params: { domain_suffix: '.169.254.169.254', desired_scheme: 'https' },
+    });
+    assert.strictEqual(spec918Formatted.technique, 'smt_string');
+    assert.strictEqual(spec918Formatted.template, 'url_scheme_wildcard_bypass');
+
+    const spec287 = mapCandidateToProofOracleSpec({
+      cwe: 'CWE-287',
+      proof_oracle_params: { untrusted_influences_sink: true },
+    });
+    assert.strictEqual(spec287.technique, 'non_interference');
+    assert.strictEqual(spec287.template, 'integrity_trust_boundary');
+
+    const spec862 = mapCandidateToProofOracleSpec({
+      weakness_cwe: 'CWE-862',
+      proof_oracle_params: { sanitizer_strips_privileged_keys: false },
+    });
+    assert.strictEqual(spec862.technique, 'non_interference');
+    assert.strictEqual(spec862.template, 'integrity_trust_boundary');
+
+    const spec78 = mapCandidateToProofOracleSpec({
+      weakness_cwe: 'CWE-78',
+      proof_oracle_params: { parser_preserves_ctl: true, has_downstream_sink: true },
+    });
+    assert.strictEqual(spec78.technique, 'dolev_yao');
+    assert.strictEqual(spec78.template, 'parser_downstream_sink_reachability');
+
+    const specRuleCheckId = mapCandidateToProofOracleSpec({
+      check_id: 'custom_url_scheme_wildcard_check',
+      proof_oracle_params: { domain_suffix: '.acme.com' },
+    });
+    assert.strictEqual(specRuleCheckId.technique, 'smt_string');
+    assert.strictEqual(specRuleCheckId.template, 'url_scheme_wildcard_bypass');
+
+    const specCategory = mapCandidateToProofOracleSpec({
+      category: 'integrity_trust_boundary_violation',
+      proof_oracle_params: { untrusted_influences_sink: true },
+    });
+    assert.strictEqual(specCategory.technique, 'non_interference');
+    assert.strictEqual(specCategory.template, 'integrity_trust_boundary');
+
+    const specRule = mapCandidateToProofOracleSpec({
+      rule: 'http_connection_ows_smuggling',
+      proof_oracle_params: { uses_rfc9110_strip: false },
+    });
+    assert.strictEqual(specRule.technique, 'diff_equivalence');
+    assert.strictEqual(specRule.template, 'http_connection_ows_split');
+  });
+
+  await runTest('W2.2: Stage 6 runs plannedToolSpecs MCP tools FIRST and preserves results when rfc_hunt_swarm times out', async () => {
+    const tmpDir = makeTempDir('director-w2-s6-timeout-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    fs.writeFileSync(
+      path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+      'setTimeout(() => {}, 10000);\n',
+      'utf8'
+    );
+    const mcpCalls = [];
+    let daemon = null;
+    try {
+      const s6Bridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          mcpCalls.push({ tool: toolName, args: toolArgs || {} });
+          if (toolName === 'run_formal_verification') {
+            return {
+              status: 'ok',
+              findings: [
+                {
+                  check_id: 'formal.ssrf.sink',
+                  summary: 'Formal SSRF sink reachable',
+                  cwe_id: 'CWE-918: SSRF',
+                  path: 'src/proxy.py',
+                  start_line: 33,
+                  severity_rating: 'High',
+                },
+              ],
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      daemon = new DirectorDaemon({
+        logDir,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: s6Bridge,
+      });
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        program: 'anthropic',
+        stages: ['ensemble_audit'],
+        swarmTimeoutMs: 250,
+      });
+
+      assert.strictEqual(report.status, 'ok', 'Stage 6 succeeds when MCP tools complete despite swarm timeout');
+      const s6 = report.stages_executed.find((s) => s.stage === 'ensemble_audit');
+      assert.ok(s6, 'ensemble_audit stage recorded');
+      assert.strictEqual(s6.status, 'ok');
+      assert.ok(s6.key_output.includes('swarm=timeout'), `Expected swarm=timeout in key_output: ${s6.key_output}`);
+      assert.ok(s6.key_output.includes('merged_findings=1'), `Expected merged_findings=1 in key_output: ${s6.key_output}`);
+      assert.ok(mcpCalls.length > 0, 'MCP tools executed despite swarm timeout');
+      assert.strictEqual(s6.details.exit_code, 124);
+      assert.strictEqual(s6.details.merged_findings.length, 1);
+      assert.strictEqual(s6.details.merged_findings[0].rule_id, 'formal.ssrf.sink');
+      assert.strictEqual(s6.details.merged_findings[0].title, 'Formal SSRF sink reachable');
+      const swarmRun = s6.details.tool_runs.find((r) => r.tool === 'rfc_hunt_swarm');
+      assert.ok(swarmRun && swarmRun.status === 'timeout', 'rfc_hunt_swarm timeout recorded in tool_runs');
+
+      daemon.logRouter.flushAll();
+      const dirLog = fs.readFileSync(path.join(logDir, 'director.log'), 'utf8');
+      assert.ok(dirLog.includes('rfc_hunt_swarm timed out'), 'Logs clear rfc_hunt_swarm timeout warning');
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
   await runTest('R1.5: Stage 7e syncs portal drafts on live CDP even with 0 newly staged drafts, handles paused_hitl & renders Portal Saved Drafts markdown', async () => {
     const tmpDir = makeTempDir('director-r1-s7e-');
     const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
@@ -2961,7 +3124,10 @@ async function main() {
               status: 'completed',
               saved_count: 1,
               skipped_noise_count: 2,
+              skipped_unsubstantiated_count: 3,
               skipped_duplicate_count: 1,
+              skipped_ineligible_scope_count: 4,
+              skipped_lean4_count: 5,
               portal_drafts_url: 'https://hackerone.com/bugs?view=draft&substates[]=editing',
               advisory_508128: 'Do NOT submit #508128 (unsubstantiated static match)',
               blocked_508128_advisory: 'Do NOT submit #508128 (unsubstantiated static match)',
@@ -2970,9 +3136,19 @@ async function main() {
               auto_submit_forbidden: true,
               results: [
                 {
+                  source: 'api_intent',
+                  id: '445566',
+                  status: 'saved',
                   saved: true,
                   portal_report_id: '445566',
                   portal_draft_url: 'https://hackerone.com/reports/445566',
+                  program_handle: 'anthropic',
+                },
+                {
+                  source: 'staged',
+                  id: '508128',
+                  status: 'skipped_unsubstantiated',
+                  reason: 'unverified static pattern without PoC',
                   program_handle: 'anthropic',
                 },
               ],
@@ -3004,6 +3180,19 @@ async function main() {
       daemonOk.logRouter.flushAll();
       const s7eLog = fs.readFileSync(path.join(logDir, 'director.log'), 'utf8');
       assert.ok(s7eLog.includes('saved_count=1') && s7eLog.includes('auto_submitted=false'), 'Verbose log records Stage 7e summary');
+      assert.ok(
+        s7eLog.includes('skipped_noise=2') &&
+        s7eLog.includes('skipped_unsubstantiated=3') &&
+        s7eLog.includes('skipped_duplicate=1') &&
+        s7eLog.includes('skipped_ineligible_scope=4') &&
+        s7eLog.includes('skipped_lean4=5'),
+        'Verbose log records all Stage 7e skip counters'
+      );
+      assert.ok(
+        s7eLog.includes('Portal sync [api_intent] 445566 (anthropic): saved') &&
+        s7eLog.includes('Portal sync [staged] 508128 (anthropic): skipped_unsubstantiated (unverified static pattern without PoC)'),
+        'Verbose log records per-item Stage 7e Portal sync lines'
+      );
       assert.ok(s7eLog.includes('#508128 Advisory:'), 'Verbose log surfaces #508128 advisory');
 
       // HITL pause inside Stage 7e transitions daemon to paused_hitl
