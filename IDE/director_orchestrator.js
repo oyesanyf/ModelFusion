@@ -978,6 +978,63 @@ function getSeverityRank(sev) {
   return SEVERITY_RANK[s] !== undefined ? SEVERITY_RANK[s] : 1;
 }
 
+function normalizeCandidateFinding(rawF, toolName = '') {
+  if (!rawF || typeof rawF !== 'object') return rawF;
+  const norm = Object.assign({}, rawF);
+  const ruleId = String(
+    rawF.rule_id ||
+    rawF.source_rule_id ||
+    rawF.rule ||
+    rawF.check_id ||
+    rawF.category ||
+    rawF.detector_rule ||
+    rawF.pattern_id ||
+    rawF.id ||
+    ''
+  ).trim();
+  const title = String(
+    rawF.title ||
+    rawF.name ||
+    rawF.summary ||
+    rawF.message ||
+    ruleId ||
+    ''
+  ).trim();
+  const cwe = String(
+    rawF.weakness_cwe ||
+    rawF.cwe ||
+    rawF.cwe_id ||
+    rawF.cwe_family ||
+    ''
+  ).trim();
+  const filePath = String(
+    rawF.file_path ||
+    rawF.file ||
+    rawF.path ||
+    rawF.asset ||
+    ''
+  ).trim();
+  const lineVal = rawF.line !== undefined && rawF.line !== null && rawF.line !== ''
+    ? rawF.line
+    : (rawF.line_number !== undefined && rawF.line_number !== null && rawF.line_number !== ''
+      ? rawF.line_number
+      : (rawF.start_line !== undefined && rawF.start_line !== null && rawF.start_line !== '' ? rawF.start_line : null));
+
+  if (!norm.rule_id) norm.rule_id = ruleId;
+  if (!norm.title) norm.title = title;
+  if (!norm.weakness_cwe && cwe) norm.weakness_cwe = cwe;
+  if (!norm.cwe && cwe) norm.cwe = cwe;
+  if (!norm.file_path && filePath) norm.file_path = filePath;
+  if (!norm.file && filePath) norm.file = filePath;
+  if (norm.line === undefined || norm.line === null || norm.line === '') {
+    norm.line = lineVal;
+  }
+  if (!norm.source_tool && toolName) {
+    norm.source_tool = toolName;
+  }
+  return norm;
+}
+
 function mergeToolFindingsNonNegating(toolRuns = []) {
   const perToolResults = [];
   const mergedMap = new Map();
@@ -1009,8 +1066,9 @@ function mergeToolFindingsNonNegating(toolRuns = []) {
       toolsClean++;
     }
 
-    for (const rawF of rawFindings) {
+    for (const rawItem of rawFindings) {
       totalRawFindings++;
+      const rawF = normalizeCandidateFinding(rawItem, toolName);
       const normTitle = String(rawF.title || rawF.name || rawF.rule_id || rawF.id || '').trim().toLowerCase().replace(/\s+/g, ' ');
       const normLoc = String(rawF.file || rawF.file_path || rawF.path || rawF.asset || '').trim().toLowerCase();
       const normLine = rawF.line != null && rawF.line !== '' ? String(rawF.line) : '';
@@ -1058,7 +1116,7 @@ function mergeToolFindingsNonNegating(toolRuns = []) {
       if (rawF.poc_transcript && (!existing.poc_transcript || String(rawF.poc_transcript).length > String(existing.poc_transcript).length)) {
         existing.poc_transcript = rawF.poc_transcript;
       }
-      for (const fillKey of ['asset', 'weakness_cwe', 'vulnerability_information', 'impact', 'language', 'poc_cmd', 'program_handle', 'file', 'file_path', 'path', 'line']) {
+      for (const fillKey of ['rule_id', 'title', 'cwe', 'asset', 'weakness_cwe', 'vulnerability_information', 'impact', 'language', 'poc_cmd', 'program_handle', 'file', 'file_path', 'path', 'line']) {
         if ((existing[fillKey] === undefined || existing[fillKey] === null || existing[fillKey] === '') && rawF[fillKey] !== undefined && rawF[fillKey] !== null && rawF[fillKey] !== '') {
           existing[fillKey] = rawF[fillKey];
         }
@@ -1130,8 +1188,10 @@ function mapCandidateToProofOracleSpec(cand) {
 
   const rawTech = String(cand.proof_oracle_technique || '').trim().toLowerCase();
   const rawTmpl = String(cand.proof_oracle_template || '').trim().toLowerCase();
-  const ruleId = String(cand.rule_id || cand.id || '').trim().toLowerCase();
-  const cweNorm = String(cand.weakness_cwe || cand.cwe || cand.cwe_family || '').trim().toUpperCase();
+  const ruleId = String(cand.rule_id || cand.rule || cand.check_id || cand.category || cand.id || '').trim().toLowerCase();
+  const rawCweStr = String(cand.weakness_cwe || cand.cwe || cand.cwe_id || cand.cwe_family || '').trim().toUpperCase();
+  const cweMatchRegex = rawCweStr.match(/\bCWE-\d+\b/);
+  const cweNorm = cweMatchRegex ? cweMatchRegex[0] : rawCweStr;
 
   let technique = '';
   let template = '';
@@ -1172,14 +1232,28 @@ function mapCandidateToProofOracleSpec(cand) {
         'CWE-22': ['smt_string', 'percent_decode_split'],
         'CWE-23': ['smt_string', 'percent_decode_split'],
         'CWE-601': ['smt_string', 'url_scheme_wildcard_bypass'],
+        'CWE-918': ['smt_string', 'url_scheme_wildcard_bypass'],
         'CWE-367': ['bmc_temporal', 'toctou_check_use_window'],
         'CWE-200': ['non_interference', 'confidentiality_secret_leak'],
+        'CWE-287': ['non_interference', 'integrity_trust_boundary'],
+        'CWE-306': ['non_interference', 'integrity_trust_boundary'],
+        'CWE-862': ['non_interference', 'integrity_trust_boundary'],
+        'CWE-863': ['non_interference', 'integrity_trust_boundary'],
+        'CWE-284': ['non_interference', 'integrity_trust_boundary'],
+        'CWE-269': ['non_interference', 'integrity_trust_boundary'],
         'CWE-120': ['bitvec_bounds', 'c_buffer_concat_overrun'],
         'CWE-787': ['bitvec_bounds', 'c_buffer_concat_overrun'],
         'CWE-190': ['bitvec_bounds', 'wasi_alloc_mul_wraparound'],
         'CWE-119': ['bitvec_bounds', 'slice_uninit_or_overlap'],
         'CWE-908': ['bitvec_bounds', 'slice_uninit_or_overlap'],
         'CWE-444': ['diff_equivalence', 'http_connection_ows_split'],
+        'CWE-93': ['diff_equivalence', 'http_connection_ows_split'],
+        'CWE-113': ['diff_equivalence', 'http_connection_ows_split'],
+        'CWE-74': ['dolev_yao', 'parser_downstream_sink_reachability'],
+        'CWE-78': ['dolev_yao', 'parser_downstream_sink_reachability'],
+        'CWE-79': ['dolev_yao', 'parser_downstream_sink_reachability'],
+        'CWE-89': ['dolev_yao', 'parser_downstream_sink_reachability'],
+        'CWE-94': ['dolev_yao', 'parser_downstream_sink_reachability'],
       };
       const cweMatch = cweMappings[cweNorm];
       if (cweMatch) {
@@ -3504,72 +3578,14 @@ class DirectorDaemon {
           const plannedMcpToolNames = plannedToolSpecs.map((t) => `${t.server}.${t.tool}`);
           this._logVerbose(
             'ensemble_audit',
-            `Profile=${toolSelection.profile} (${toolSelection.rationale}); executing rfc_hunt_swarm + ${plannedToolSpecs.length} MCP tools: ${plannedMcpToolNames.join(', ') || 'none'}`,
+            `Profile=${toolSelection.profile} (${toolSelection.rationale}); executing ${plannedToolSpecs.length} MCP tools + rfc_hunt_swarm: ${plannedMcpToolNames.join(', ') || 'none'}`,
             cycleOptions
           );
-
-          const ensBuilt = bridge.buildRfcHuntEnsembleArgs({
-            target: activeTarget,
-            proxy,
-            program: activeProgram,
-            dryRun,
-            rfchuntRoot,
-            pythonExecutable: pythonExe,
-            cpuAware: true,
-            swarmWorkers: 1,
-          });
-          this._logVerbose(
-            'ensemble_audit',
-            `▶ Starting rfc_hunt_swarm (target=${path.basename(activeTarget)}, proxy=${proxy}, dryRun=${dryRun})...`,
-            cycleOptions
-          );
-          const ensRes = await this._withHeartbeat(
-            'ensemble_audit',
-            'rfc_hunt_swarm',
-            () => this._spawnLoggedProcess(
-              'rfchunt',
-              ensBuilt.pythonExe,
-              ensBuilt.argv,
-              rfchuntRoot,
-              'ensemble_audit',
-              signal,
-              Number(cycleOptions.timeoutMs || 600000)
-            ),
-            cycleOptions
-          );
-          const parsedJson = parseSwarmJsonFromStdout(ensRes.stdout);
-          if (/429|too many requests|rate limit/i.test(ensRes.stderr)) {
-            rateLimitedOrTransient = true;
-          }
 
           const mcpToolResults = {};
           const stage6ToolRuns = [];
           const toolsExecutedNames = [];
           let mcpOkCount = 0;
-
-          const swarmFindings = (parsedJson && Array.isArray(parsedJson.findings)) ? parsedJson.findings : [];
-          this._logVerbose(
-            'ensemble_audit',
-            `${ensRes.status === 0 ? '✅' : '⚠️'} rfc_hunt_swarm exited (${ensRes.status}) -> findings=${swarmFindings.length}`,
-            cycleOptions
-          );
-          stage6ToolRuns.push({
-            tool: 'rfc_hunt_swarm',
-            status: ensRes.status === 0 ? (dryRun ? 'dry_run' : 'ok') : 'error',
-            findings: swarmFindings,
-            error: ensRes.status === 0 ? null : `exit_${ensRes.status}`,
-          });
-          if (parsedJson && typeof parsedJson.per_engine === 'object' && parsedJson.per_engine) {
-            for (const [engName, engVal] of Object.entries(parsedJson.per_engine)) {
-              const engF = extractFindingsFromToolResult(engName, engVal);
-              stage6ToolRuns.push({
-                tool: `swarm:${engName}`,
-                status: (engVal && engVal.status) || 'ok',
-                findings: engF,
-                error: (engVal && engVal.error) || null,
-              });
-            }
-          }
 
           if (!dryRun && fs.existsSync(activeTarget)) {
             for (let ti = 0; ti < plannedToolSpecs.length; ti++) {
@@ -3641,6 +3657,90 @@ class DirectorDaemon {
             }
           }
 
+          const swarmTimeoutMs = Number(cycleOptions.swarmTimeoutMs || cycleOptions.timeoutMs || 240000);
+          const ensBuilt = bridge.buildRfcHuntEnsembleArgs({
+            target: activeTarget,
+            proxy,
+            program: activeProgram,
+            dryRun,
+            rfchuntRoot,
+            pythonExecutable: pythonExe,
+            cpuAware: true,
+            swarmWorkers: 1,
+          });
+          this._logVerbose(
+            'ensemble_audit',
+            `▶ Starting rfc_hunt_swarm (target=${path.basename(activeTarget)}, proxy=${proxy}, dryRun=${dryRun}, timeout=${Math.round(swarmTimeoutMs / 1000)}s)...`,
+            cycleOptions
+          );
+          let ensRes = { status: 1, stdout: '', stderr: '' };
+          let swarmTimedOut = false;
+          let swarmErrMsg = null;
+          try {
+            ensRes = await this._withHeartbeat(
+              'ensemble_audit',
+              'rfc_hunt_swarm',
+              () => this._spawnLoggedProcess(
+                'rfchunt',
+                ensBuilt.pythonExe,
+                ensBuilt.argv,
+                rfchuntRoot,
+                'ensemble_audit',
+                signal,
+                swarmTimeoutMs
+              ),
+              cycleOptions
+            );
+          } catch (swarmErr) {
+            const errMsg = (swarmErr && swarmErr.message) ? swarmErr.message : String(swarmErr);
+            const isTimeout = /timed out/i.test(errMsg);
+            swarmTimedOut = isTimeout;
+            swarmErrMsg = errMsg;
+            ensRes = {
+              status: isTimeout ? 124 : 1,
+              stdout: (swarmErr && typeof swarmErr.stdout === 'string') ? swarmErr.stdout : '',
+              stderr: (swarmErr && typeof swarmErr.stderr === 'string' && swarmErr.stderr) ? swarmErr.stderr : errMsg,
+            };
+            this._logVerbose(
+              'ensemble_audit',
+              `⚠️ rfc_hunt_swarm ${isTimeout ? `timed out after ${Math.round(swarmTimeoutMs / 1000)}s` : `errored (${errMsg})`} — keeping ${mcpOkCount}/${plannedToolSpecs.length} MCP tool results`,
+              cycleOptions
+            );
+            this.logRouter.warn('rfchunt', 'stage6', `rfc_hunt_swarm non-fatal ${isTimeout ? 'timeout' : 'error'}: ${errMsg}`);
+          }
+          const parsedJson = parseSwarmJsonFromStdout(ensRes.stdout);
+          if (/429|too many requests|rate limit/i.test(ensRes.stderr || '')) {
+            rateLimitedOrTransient = true;
+          }
+
+          const swarmFindings = (!swarmErrMsg && parsedJson && Array.isArray(parsedJson.findings))
+            ? parsedJson.findings
+            : [];
+          if (!swarmErrMsg) {
+            this._logVerbose(
+              'ensemble_audit',
+              `${ensRes.status === 0 ? '✅' : '⚠️'} rfc_hunt_swarm exited (${ensRes.status}) -> findings=${swarmFindings.length}`,
+              cycleOptions
+            );
+          }
+          stage6ToolRuns.push({
+            tool: 'rfc_hunt_swarm',
+            status: swarmErrMsg ? (swarmTimedOut ? 'timeout' : 'error') : (ensRes.status === 0 ? (dryRun ? 'dry_run' : 'ok') : 'error'),
+            findings: swarmFindings,
+            error: swarmErrMsg || (ensRes.status === 0 ? null : `exit_${ensRes.status}`),
+          });
+          if (!swarmErrMsg && parsedJson && typeof parsedJson.per_engine === 'object' && parsedJson.per_engine) {
+            for (const [engName, engVal] of Object.entries(parsedJson.per_engine)) {
+              const engF = extractFindingsFromToolResult(engName, engVal);
+              stage6ToolRuns.push({
+                tool: `swarm:${engName}`,
+                status: (engVal && engVal.status) || 'ok',
+                findings: engF,
+                error: (engVal && engVal.error) || null,
+              });
+            }
+          }
+
           const mergedStage6 = mergeToolFindingsNonNegating(stage6ToolRuns);
           const totalFindingsCount = mergedStage6.merged_findings.length;
           this._logVerbose(
@@ -3667,8 +3767,8 @@ class DirectorDaemon {
             tools_executed: allExecNames,
             tools_executed_count: toolsExecutedCount,
             tools_executed_names: allExecNames,
-            stdout_tail: ensRes.stdout.slice(-3000),
-            stderr_tail: ensRes.stderr.slice(-1500),
+            stdout_tail: String(ensRes.stdout || '').slice(-3000),
+            stderr_tail: String(ensRes.stderr || '').slice(-1500),
           };
 
           summary.program_profile = toolSelection.profile;
@@ -3681,11 +3781,12 @@ class DirectorDaemon {
           this.state.tools_executed = toolsExecutedCount;
           this.state.tools_executed_names = allExecNames;
 
-          stageRec.status = ensRes.status === 0 ? (dryRun ? 'dry_run' : 'ok') : 'error';
+          const swarmStateLabel = ensRes.status === 0 ? 'ok' : (swarmTimedOut ? 'timeout' : `exit_${ensRes.status}`);
+          stageRec.status = (ensRes.status === 0 || mcpOkCount > 0) ? (dryRun ? 'dry_run' : 'ok') : 'error';
           if (dryRun) {
-            stageRec.key_output = `swarm=${stageRec.status}, profile=${toolSelection.profile}, installed=${installedToolsCount}, planned_mcp_tools=${plannedMcpToolNames.length}, proxy=${proxy}`;
+            stageRec.key_output = `swarm=${ensRes.status === 0 ? 'dry_run' : swarmStateLabel}, profile=${toolSelection.profile}, installed=${installedToolsCount}, planned_mcp_tools=${plannedMcpToolNames.length}, proxy=${proxy}`;
           } else {
-            stageRec.key_output = `swarm=${ensRes.status === 0 ? 'ok' : `exit_${ensRes.status}`}, profile=${toolSelection.profile}, installed=${installedToolsCount}, mcp_tools=${mcpOkCount}/${plannedToolSpecs.length}, merged_findings=${totalFindingsCount}, proxy=${proxy}`;
+            stageRec.key_output = `swarm=${swarmStateLabel}, profile=${toolSelection.profile}, installed=${installedToolsCount}, mcp_tools=${mcpOkCount}/${plannedToolSpecs.length}, merged_findings=${totalFindingsCount}, proxy=${proxy}`;
           }
           summary.audit_status = `ensemble=${stageRec.status} (profile=${toolSelection.profile}, installed=${installedToolsCount}, tools=${toolsExecutedCount}, findings=${totalFindingsCount})`;
           stageRec.details = ensembleOutput;
@@ -3728,7 +3829,8 @@ class DirectorDaemon {
               .concat(Array.isArray(oodaOutput.top_candidates) ? oodaOutput.top_candidates : [])
               .concat(Array.isArray(oodaOutput.stage3_results) ? oodaOutput.stage3_results : [])
               .concat(Array.isArray(oodaOutput.clusters) ? oodaOutput.clusters : [])
-              .concat(oodaOutput.stage1 && Array.isArray(oodaOutput.stage1.findings) ? oodaOutput.stage1.findings : []);
+              .concat(oodaOutput.stage1 && Array.isArray(oodaOutput.stage1.findings) ? oodaOutput.stage1.findings : [])
+              .map((item) => normalizeCandidateFinding(item, 'bb_run_fast_ooda'));
             allToolRuns.push({
               tool: 'bb_run_fast_ooda',
               status: oodaOutput.error ? 'error' : 'ok',
@@ -3955,7 +4057,11 @@ class DirectorDaemon {
                   }
                 }
 
-                const candLabel = String(cand.title || cand.rule_id || 'candidate').slice(0, 64);
+                const candTitle = String(cand.title || cand.name || cand.summary || cand.rule_id || cand.category || cand.id || 'candidate').slice(0, 64);
+                const candFile = cand.file_path || cand.file || cand.path || '';
+                const candLine = cand.line != null && cand.line !== '' ? `:${cand.line}` : '';
+                const candLoc = candFile ? ` (${path.basename(String(candFile))}${candLine})` : '';
+                const candLabel = `${candTitle}${candLoc}`;
                 const evStatus = cand.evidence_verifier_result && (cand.evidence_verifier_result.status || cand.evidence_verifier_result.epistemic_status);
                 const z3Status = cand.proof_oracle_result && cand.proof_oracle_result.status;
                 if (evStatus || z3Status) {
@@ -4279,8 +4385,11 @@ class DirectorDaemon {
                   ? portalSyncResult.results
                   : [];
                 portalSavedCount = Number((portalSyncResult && portalSyncResult.saved_count) ?? 0) || 0;
-                portalSkippedNoiseCount = Number((portalSyncResult && portalSyncResult.skipped_noise_count) ?? 0) || 0;
-                portalSkippedDuplicateCount = Number((portalSyncResult && portalSyncResult.skipped_duplicate_count) ?? 0) || 0;
+                portalSkippedNoiseCount = Number((portalSyncResult && (portalSyncResult.skipped_noise_count ?? portalSyncResult.skipped_noise)) ?? 0) || 0;
+                portalSkippedDuplicateCount = Number((portalSyncResult && (portalSyncResult.skipped_duplicate_count ?? portalSyncResult.skipped_duplicate)) ?? 0) || 0;
+                const portalSkippedUnsubstantiatedCount = Number((portalSyncResult && (portalSyncResult.skipped_unsubstantiated_count ?? portalSyncResult.skipped_unsubstantiated)) ?? 0) || 0;
+                const portalSkippedIneligibleScopeCount = Number((portalSyncResult && (portalSyncResult.skipped_ineligible_scope_count ?? portalSyncResult.skipped_ineligible_scope)) ?? 0) || 0;
+                const portalSkippedLean4Count = Number((portalSyncResult && (portalSyncResult.skipped_lean4_count ?? portalSyncResult.skipped_lean4)) ?? 0) || 0;
                 if (portalSyncResult && portalSyncResult.portal_drafts_url) {
                   portalDraftsUrl = String(portalSyncResult.portal_drafts_url);
                 }
@@ -4325,9 +4434,30 @@ class DirectorDaemon {
                 const urlPreview = portalSavedDraftUrls.length > 0 ? portalSavedDraftUrls[0] : portalDraftsUrl;
                 this._logVerbose(
                   'qa_and_handoff',
-                  `Stage 7e bb_save_portal_drafts: ${portalSyncResult && portalSyncResult.error ? `warn=${portalSyncResult.error}, ` : ''}saved_count=${portalSavedCount}, portal_report_id=${idPreview}, portal_draft_url=${urlPreview}, skipped_noise_count=${portalSkippedNoiseCount}, skipped_duplicate_count=${portalSkippedDuplicateCount}, auto_submitted=false`,
+                  `Stage 7e bb_save_portal_drafts: ${portalSyncResult && portalSyncResult.error ? `warn=${portalSyncResult.error}, ` : ''}saved_count=${portalSavedCount}, portal_report_id=${idPreview}, portal_draft_url=${urlPreview}, skipped_noise=${portalSkippedNoiseCount}, skipped_unsubstantiated=${portalSkippedUnsubstantiatedCount}, skipped_duplicate=${portalSkippedDuplicateCount}, skipped_ineligible_scope=${portalSkippedIneligibleScopeCount}, skipped_lean4=${portalSkippedLean4Count}, auto_submitted=false`,
                   cycleOptions
                 );
+                for (const r of portalResultsArr.slice(0, 15)) {
+                  if (!r || typeof r !== 'object') continue;
+                  const srcLabel = String(r.source || r.origin || 'local').trim();
+                  const idLabel = String(r.id || r.candidate_id || r.portal_report_id || r.remote_report_id || r.title || 'item').slice(0, 48);
+                  const progLabel = String(r.program_handle || r.team_handle || '?');
+                  const statusLabel = String(r.status || (r.saved ? 'saved' : 'skipped'));
+                  const reasonText = String(r.reason || r.skip_reason || r.error || '').replace(/\r?\n+/g, ' ').trim();
+                  const reasonSuffix = reasonText ? ` (${reasonText.slice(0, 100)})` : '';
+                  this._logVerbose(
+                    'qa_and_handoff',
+                    `Portal sync [${srcLabel}] ${idLabel} (${progLabel}): ${statusLabel}${reasonSuffix}`,
+                    cycleOptions
+                  );
+                }
+                if (portalResultsArr.length > 15) {
+                  this._logVerbose(
+                    'qa_and_handoff',
+                    `Portal sync: ... and ${portalResultsArr.length - 15} more item(s)`,
+                    cycleOptions
+                  );
+                }
                 const advisory508128 = (portalSyncResult && (portalSyncResult.blocked_508128_advisory || portalSyncResult.advisory_508128 || portalSyncResult.intent_508128_advisory)) ||
                   ((Array.isArray(portalSyncResult && portalSyncResult.warnings) ? portalSyncResult.warnings : [])
                     .find((w) => String(w || '').includes('508128'))) ||
@@ -4791,6 +4921,7 @@ module.exports = {
   sendHttpControlRequest,
   inspectTargetCapabilities,
   selectToolsForProgramAndSurface,
+  normalizeCandidateFinding,
   mergeToolFindingsNonNegating,
   mapCandidateToProofOracleSpec,
   inferProgramFromRepoDir,
