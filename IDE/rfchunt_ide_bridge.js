@@ -763,9 +763,30 @@ function invokeRfcHuntMcpTool(serverKey, toolName, toolArgs = {}, options = {}) 
 /**
  * Async RFCHunt MCP call routed through the 2-lane persistent stdio pool (`query` vs `exec`).
  */
-function invokeRfcHuntMcpToolAsync(serverKey, toolName, toolArgs = {}, options = {}) {
+async function invokeRfcHuntMcpToolAsync(serverKey, toolName, toolArgs = {}, options = {}) {
   const pool = options.mcpClient instanceof RfcHuntMcpClient ? options.mcpClient : getSharedMcpPool(options);
-  return pool.invokeTool(serverKey, toolName, toolArgs, options);
+  const router = getBridgeLogRouter();
+  const lane = classifyMcpLane(toolName, options.lane);
+  const emitWireLog = Boolean(router && options.quietMcpLog !== true);
+  const startedAt = Date.now();
+  if (emitWireLog) {
+    router.info('director', 'mcp', `→ [${lane}] ${serverKey}.${toolName}`);
+  }
+  try {
+    const res = await pool.invokeTool(serverKey, toolName, toolArgs, options);
+    if (emitWireLog) {
+      const elapsedMs = Date.now() - startedAt;
+      router.info('director', 'mcp', `← [${lane}] ${serverKey}.${toolName} ok (${elapsedMs}ms)`);
+    }
+    return res;
+  } catch (err) {
+    if (emitWireLog) {
+      const elapsedMs = Date.now() - startedAt;
+      const errMsg = err && err.message ? err.message : String(err);
+      router.warn('director', 'mcp', `← [${lane}] ${serverKey}.${toolName} failed (${elapsedMs}ms): ${errMsg}`);
+    }
+    throw err;
+  }
 }
 
 function postLoopbackJson(pathname, payload, port = 5000, timeoutMs = 6000) {
@@ -2567,6 +2588,227 @@ function getDirectorStatus(options = {}) {
   };
 }
 
+function parseStrictBridgeBool(val, fieldName) {
+  if (val === undefined || val === null) return false;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 0) return false;
+    if (val === 1) return true;
+    throw new Error(`Invalid boolean number for ${fieldName}: ${val}`);
+  }
+  if (typeof val === 'string') {
+    const norm = val.trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(norm)) return true;
+    if (['false', '0', 'no', 'off', ''].includes(norm)) return false;
+  }
+  return Boolean(val);
+}
+
+function formatSavePortalDraftsMarkdown(resObj, optsSummary = {}) {
+  const data = resObj && typeof resObj === 'object' ? resObj : {};
+  const statusVal = data.error ? 'error' : String(data.status || 'completed');
+  const portalDraftsUrl = String(
+    data.portal_drafts_url || 'https://hackerone.com/bugs?view=draft&substates[]=editing'
+  );
+  const savedCount = Number(data.saved_count ?? 0) || 0;
+  const plannedCount = data.planned_count != null ? Number(data.planned_count) : null;
+  const skippedNoiseCount = Number(data.skipped_noise_count ?? 0) || 0;
+  const skippedDupCount = Number(data.skipped_duplicate_count ?? 0) || 0;
+  const skippedUnsubstantiated = Number(data.skipped_unsubstantiated_count ?? 0) || 0;
+  const skippedIneligible = Number(data.skipped_ineligible_scope_count ?? 0) || 0;
+  const hitlPaused = Boolean(data.hitl_paused === true || data.status === 'paused_hitl');
+  const dryRun = Boolean(data.dry_run ?? optsSummary.dry_run ?? false);
+  const advisory508128 = String(
+    data.blocked_508128_advisory || data.advisory_508128 || ''
+  ).trim();
+  const results = Array.isArray(data.results) ? data.results : [];
+
+  const lines = [
+    '### 🌐 HackerOne Web Portal Draft Sync (`More -> Draft` / Draft-Only HITL)',
+    '',
+    `- **Status:** \`${statusVal}\`${dryRun ? ' (`dry_run`)' : ''}${hitlPaused ? ' · ⏸️ **HITL PAUSED**' : ''}`,
+    `- **Portal Saved Drafts:** \`${savedCount}\`${plannedCount != null ? ` (planned: \`${plannedCount}\`)` : ''} · **More -> Draft:** ${portalDraftsUrl}`,
+    `- **Filtered:** noise=\`${skippedNoiseCount}\`, duplicates=\`${skippedDupCount}\`, unsubstantiated=\`${skippedUnsubstantiated}\`, ineligible_scope=\`${skippedIneligible}\``,
+    '- **Draft-Only HITL:** `auto_submitted: false` · `submission_allowed: false` · `auto_submit_forbidden: true` (never clicks Submit Report)',
+  ];
+
+  if (data.error) {
+    lines.push(`> ⚠️ **Portal Sync Error:** ${String(data.error).replace(/\r?\n+/g, ' ').trim()}`);
+  }
+  if (hitlPaused) {
+    const detail = data.hitl_gate_detail && typeof data.hitl_gate_detail === 'object'
+      ? (data.hitl_gate_detail.reason || data.hitl_gate_detail.challenge_type || '')
+      : '';
+    lines.push(
+      `> ⏸️ **HITL Gate Triggered:** ${detail || 'CAPTCHA, Turnstile, 2FA, or Login prompt detected — resolve manually in the browser, then re-run.'}`
+    );
+  }
+  if (advisory508128) {
+    lines.push(`> ⚠️ **#508128 Advisory:** ${advisory508128}`);
+  }
+
+  const savedOrPlanned = results.filter((r) => r && (r.saved || r.status === 'dry_run_would_save_portal_draft'));
+  if (savedOrPlanned.length > 0) {
+    lines.push('', '**Portal Draft Results:**');
+    for (const r of savedOrPlanned.slice(0, 10)) {
+      const idStr = r.portal_report_id || r.remote_report_id ? `#${r.portal_report_id || r.remote_report_id}` : r.candidate_id || 'draft';
+      const titleStr = String(r.title || 'Untitled').replace(/\r?\n+/g, ' ').trim();
+      const urlStr = r.portal_draft_url || r.target_url || portalDraftsUrl;
+      lines.push(`- \`${idStr}\` (\`${r.program_handle || '?'}\`): ${titleStr} — ${urlStr}`);
+    }
+    if (savedOrPlanned.length > 10) {
+      lines.push(`- _...and ${savedOrPlanned.length - 10} more draft(s)_`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+async function runSavePortalDraftsAsync(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawPrompt = String(opts.prompt || opts.goal || '').trim();
+  const cleanPrompt = rawPrompt.replace(/^\/?(?:save-portal-drafts|sync-drafts)\b/i, '').trim();
+
+  // Enforce Draft-Only HITL before any dispatch
+  if (
+    parseStrictBridgeBool(opts.auto_submit, 'auto_submit') ||
+    parseStrictBridgeBool(opts.autoSubmit, 'autoSubmit') ||
+    parseStrictBridgeBool(opts.confirm_submit, 'confirm_submit') ||
+    parseStrictBridgeBool(opts.confirmSubmit, 'confirmSubmit') ||
+    parseStrictBridgeBool(opts.submit_approved_draft, 'submit_approved_draft') ||
+    parseStrictBridgeBool(opts.submitApprovedDraft, 'submitApprovedDraft') ||
+    String(opts.action || '').trim().toLowerCase() === 'submit_approved_draft' ||
+    /--(?:auto-submit|confirm-submit|submit-approved-draft)\b/i.test(cleanPrompt)
+  ) {
+    throw new Error(
+      'Draft-Only HITL enforced: auto_submit, confirm_submit, and submit_approved_draft are permanently forbidden'
+    );
+  }
+
+  const rfchuntRoot = resolveRfcHuntRoot(opts.rfchuntRoot);
+  const pythonExe = opts.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+
+  const progM = cleanPrompt.match(/--program(?:=|\s+)([A-Za-z0-9_-]{1,64})/i);
+  const maxM = cleanPrompt.match(/--max-drafts(?:=|\s+)(\d+)/i);
+  const cdpM = cleanPrompt.match(/--cdp-port(?:=|\s+)(\d+)/i);
+  const draftM = cleanPrompt.match(/--(?:staged-draft|draft)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/i);
+
+  const dryRun = Boolean(
+    opts.dry_run !== undefined
+      ? parseStrictBridgeBool(opts.dry_run, 'dry_run')
+      : (opts.dryRun !== undefined
+        ? parseStrictBridgeBool(opts.dryRun, 'dryRun')
+        : /--dry-run\b/i.test(cleanPrompt))
+  );
+  const includeApiIntents = (
+    opts.include_api_intents !== undefined
+      ? opts.include_api_intents !== false
+      : (opts.includeApiIntents !== undefined ? opts.includeApiIntents !== false : !/--no-api-intents\b/i.test(cleanPrompt))
+  );
+  const verifyInPortal = (
+    opts.verify_in_portal !== undefined
+      ? opts.verify_in_portal !== false
+      : (opts.verifyInPortal !== undefined ? opts.verifyInPortal !== false : !/--no-verify\b/i.test(cleanPrompt))
+  );
+
+  const cdpPort = Number(opts.cdpPort || opts.cdp_port || (cdpM ? Number(cdpM[1]) : 9222));
+  const cdpUrl = String(opts.cdp_url || opts.cdpUrl || `http://127.0.0.1:${cdpPort}`).trim();
+  const reportsDir = String(opts.reports_dir || opts.reportsDir || path.join(rfchuntRoot, 'reports')).trim();
+
+  const rawMax = opts.max_drafts !== undefined
+    ? opts.max_drafts
+    : (opts.maxDrafts !== undefined ? opts.maxDrafts : (maxM ? Number(maxM[1]) : 5));
+  const maxDrafts = Math.max(1, Math.min(25, Number(rawMax) || 5));
+
+  const programHandle = String(
+    opts.program_handle || opts.programHandle || opts.program || (progM ? progM[1] : '') || ''
+  ).trim();
+  const parsedDraft = draftM ? (draftM[1] || draftM[2] || draftM[3] || '').trim() : '';
+  const stagedDraftPaths = Array.isArray(opts.staged_draft_paths)
+    ? opts.staged_draft_paths
+    : (Array.isArray(opts.stagedDraftPaths)
+      ? opts.stagedDraftPaths
+      : (parsedDraft ? [parsedDraft] : undefined));
+
+  const toolArgs = {
+    reports_dir: reportsDir,
+    cdp_url: cdpUrl,
+    include_api_intents: Boolean(includeApiIntents),
+    max_drafts: maxDrafts,
+    verify_in_portal: Boolean(verifyInPortal),
+    dry_run: Boolean(dryRun),
+  };
+  if (programHandle) {
+    toolArgs.program_handle = programHandle;
+  }
+  if (stagedDraftPaths && stagedDraftPaths.length > 0) {
+    toolArgs.staged_draft_paths = stagedDraftPaths.map((p) => String(p));
+  }
+
+  const invokeMcp = typeof opts.invokeMcpOverride === 'function'
+    ? opts.invokeMcpOverride
+    : invokeRfcHuntMcpToolAsync;
+  const invokeOpts = Object.assign({}, opts, {
+    rfchuntRoot,
+    pythonExecutable: pythonExe,
+    lane: 'exec',
+    timeoutMs: Number(opts.timeoutMs || 240000),
+  });
+
+  let data;
+  try {
+    data = await invokeMcp(
+      'rfchunt-bugbounty',
+      'bb_save_portal_drafts',
+      toolArgs,
+      invokeOpts
+    );
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    if (/(?:unknown|not\s+found|unsupported)\s+tool/i.test(msg)) {
+      data = await invokeMcp(
+        'rfchunt',
+        'save_portal_drafts',
+        toolArgs,
+        invokeOpts
+      );
+    } else {
+      throw err;
+    }
+  }
+
+  const resObj = data && typeof data === 'object' ? data : {};
+  const portalDraftsUrl = String(
+    resObj.portal_drafts_url || 'https://hackerone.com/bugs?view=draft&substates[]=editing'
+  );
+  const savedCount = Number(resObj.saved_count ?? 0) || 0;
+  const skippedNoiseCount = Number(resObj.skipped_noise_count ?? 0) || 0;
+  const skippedDuplicateCount = Number(resObj.skipped_duplicate_count ?? 0) || 0;
+  const hitlPaused = Boolean(resObj.hitl_paused === true || resObj.status === 'paused_hitl');
+  const blocked508128Advisory = String(
+    resObj.blocked_508128_advisory || resObj.advisory_508128 || ''
+  );
+  const results = Array.isArray(resObj.results) ? resObj.results : [];
+  const markdown = formatSavePortalDraftsMarkdown(resObj, toolArgs);
+
+  return {
+    status: resObj.error ? 'error' : String(resObj.status || 'completed'),
+    portal_drafts_url: portalDraftsUrl,
+    saved_count: savedCount,
+    skipped_noise_count: skippedNoiseCount,
+    skipped_duplicate_count: skippedDuplicateCount,
+    hitl_paused: hitlPaused,
+    blocked_508128_advisory: blocked508128Advisory,
+    auto_submitted: false,
+    submission_allowed: false,
+    auto_submit_forbidden: true,
+    draft_only_hitl_enforced: true,
+    results,
+    data: resObj,
+    markdown,
+  };
+}
+
 module.exports = {
   VALID_ACTIONS,
   HACKERONE_API_ACTIONS,
@@ -2592,6 +2834,7 @@ module.exports = {
   runHackerOneVisionUrlHunt,
   runHackerOneApiActionAsync,
   runPackagePocArchiveAsync,
+  runSavePortalDraftsAsync,
   getRfcHuntProvisionReport,
   runRfcHuntAutoProvision,
   runRfcHuntAutoProvisionAsync,

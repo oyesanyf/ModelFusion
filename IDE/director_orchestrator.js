@@ -23,6 +23,8 @@ const {
   createDirectorLogRouter,
   formatCompactDirectorChatMarkdown,
   redactSecrets,
+  StreamLineSplitter,
+  stripAnsi,
 } = require('./director_log_router');
 
 const VALID_LOOP_STATES = Object.freeze([
@@ -429,6 +431,10 @@ function inspectTargetCapabilities(targetDir) {
     hasDotnetArtifacts: false,
     hasHttpRfcOrProxyArtifacts: false,
     hasLean4Workspace: false,
+    hasHarFiles: false,
+    harFiles: [],
+    openApiPaths: [],
+    scopePaths: [],
   };
   if (!targetDir || !fs.existsSync(targetDir)) return caps;
   try {
@@ -472,16 +478,17 @@ function inspectTargetCapabilities(targetDir) {
       if (visited > 400) break;
       const name = ent.name || '';
       const lower = name.toLowerCase();
+      const fullPath = path.join(cur.dir, name);
       if (ent.isDirectory()) {
         if (skipDirs.has(lower) || lower.startsWith('.')) {
           if (lower === '.claude' && cur.depth < 2) {
-            queue.push({ dir: path.join(cur.dir, name), depth: cur.depth + 1 });
+            queue.push({ dir: fullPath, depth: cur.depth + 1 });
           }
           continue;
         }
         if (lower === 'skills') caps.hasSkillFiles = true;
         if (cur.depth < 3) {
-          queue.push({ dir: path.join(cur.dir, name), depth: cur.depth + 1 });
+          queue.push({ dir: fullPath, depth: cur.depth + 1 });
         }
       } else {
         if (lower.endsWith('.py')) caps.hasPythonFiles = true;
@@ -490,13 +497,24 @@ function inspectTargetCapabilities(targetDir) {
         if (/\.(?:js|mjs|cjs|jsx|ts|tsx)$/i.test(lower)) caps.hasJsFiles = true;
         if (lower === 'skill.md') caps.hasSkillFiles = true;
         if (/mcp/i.test(lower) && /\.(?:py|js|ts|json)$/i.test(lower)) caps.hasMcpFiles = true;
-        if (/^(?:openapi|swagger).*\.(?:ya?ml|json)$/i.test(lower) || /\.(?:graphql|gql)$/i.test(lower)) {
+        if (lower.endsWith('.har')) {
+          caps.hasHarFiles = true;
+          caps.harFiles.push(fullPath);
+        }
+        if (/^(?:openapi|swagger).*\.(?:ya?ml|json)$/i.test(lower)) {
           caps.hasOpenApiOrGraphql = true;
+          caps.openApiPaths.push(fullPath);
+        }
+        if (/\.(?:graphql|gql)$/i.test(lower)) {
+          caps.hasOpenApiOrGraphql = true;
+        }
+        if (/(?:^|[_-])scope(?:[_-].*)?\.(?:ya?ml|json)$/i.test(lower)) {
+          caps.scopePaths.push(fullPath);
         }
         if (lower === 'androidmanifest.xml' || /\.(?:apk|xapk|apks|aab)$/i.test(lower)) {
           caps.hasAndroidArtifacts = true;
         }
-        if (/\.(?:csproj|sln|dll)$/i.test(lower)) {
+        if (/\.(?:exe|dll|bin|pe|csproj|sln)$/i.test(lower)) {
           caps.hasDotnetArtifacts = true;
         }
         if (/^(?:nginx|openresty|haproxy).*\.conf$/i.test(lower) || /(?:http.*parser|rfc.*\d+)/i.test(lower)) {
@@ -505,6 +523,9 @@ function inspectTargetCapabilities(targetDir) {
       }
     }
   }
+  caps.harFiles.sort((a, b) => a.localeCompare(b));
+  caps.openApiPaths.sort((a, b) => a.localeCompare(b));
+  caps.scopePaths.sort((a, b) => a.localeCompare(b));
   return caps;
 }
 
@@ -513,6 +534,7 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
     ? { handle: programMeta }
     : (programMeta && typeof programMeta === 'object' ? programMeta : {});
   const handle = String(meta.handle || meta.program_handle || meta.name || 'generic').trim().toLowerCase() || 'generic';
+  const rfchuntRoot = String(meta.rfchuntRoot || '').trim() || path.resolve(__dirname, '..', '..', 'rfchunt');
   const aiInScope = Boolean(meta.ai_in_scope);
   const lane = String(meta.lane || '').trim().toLowerCase();
   const bountyMaxUsd = Number(meta.bounty_max_usd || 0) || 0;
@@ -674,6 +696,67 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       boosts: { web_api_js: 18, cloud_infra_go_rust: 16 },
       reason: 'Local passive/static Mantis ensemble scan',
     },
+    {
+      server: 'rfchunt',
+      tool: 'run_formal_verification',
+      args: { folder: targetPath, output_dir: 'reports' },
+      timeoutMs: 60000,
+      basePriority: 73,
+      boosts: { formal_crypto: 20, cloud_infra_go_rust: 16, ai_llm_mcp: 14, web_api_js: 12 },
+      reason: 'Z3 SMT + Lean 4 + formal-papers verification',
+    },
+    {
+      server: 'rfchunt-bugbounty',
+      tool: 'bb_lean_formal_verify',
+      args: { lean_dir: caps.hasLean4Workspace ? path.join(targetPath, 'formal', 'lean4') : path.join(rfchuntRoot, 'formal', 'lean4') },
+      timeoutMs: 45000,
+      basePriority: 72,
+      boosts: { formal_crypto: 22, cloud_infra_go_rust: 12 },
+      reason: 'Lean 4 formal security proof kernel verifier',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_preflight_discovery',
+      args: {
+        folder: targetPath,
+        target_path: targetPath,
+        live: false,
+        enable_pqc: true,
+        include_home_skills: false,
+        dry_run: false,
+      },
+      timeoutMs: 45000,
+      basePriority: 69,
+      boosts: { formal_crypto: 18, ai_llm_mcp: 16, web_api_js: 14, cloud_infra_go_rust: 14 },
+      reason: 'Offline pre-flight discovery, PQC & manifest surface scan',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_web_llm_security_audit',
+      args: { target_path: targetPath },
+      timeoutMs: 45000,
+      basePriority: 66,
+      boosts: { ai_llm_mcp: 25, web_api_js: 18 },
+      reason: 'OWASP LLM & PortSwigger Web LLM defensive security audit',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'raptor_describe_target',
+      args: { folder: targetPath, target_path: targetPath },
+      timeoutMs: 30000,
+      basePriority: 65,
+      boosts: { cloud_infra_go_rust: 12, web_api_js: 12, ai_llm_mcp: 12 },
+      reason: 'RAPTOR target language, framework & attack-surface characterization',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'rea_analyze_surface',
+      args: { folder: targetPath, target_path: targetPath, authorized: false, use_rea_cli: false },
+      timeoutMs: 45000,
+      basePriority: 64,
+      boosts: { web_api_js: 22, ai_llm_mcp: 16 },
+      reason: 'Passive JS/TS/Electron/source-map surface & secret analyzer (authorized=false)',
+    },
   ];
 
   if (isInstalled('raptor', true)) {
@@ -698,6 +781,64 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       reason: 'OpenAPI/Swagger/GraphQL schema authorization & introspection auditor',
     });
   }
+  if (caps.hasJsFiles || profile === 'web_api_js' || profile === 'ai_llm_mcp') {
+    candidateSpecs.push({
+      server: 'rfchunt-bugbounty',
+      tool: 'bb_monitor_js_bundle_delta',
+      args: { folder: targetPath, repo_path: targetPath, program_handle: handle, output_dir: 'reports' },
+      timeoutMs: 45000,
+      basePriority: caps.hasJsFiles ? 75 : 61,
+      boosts: { web_api_js: 18, ai_llm_mcp: 8 },
+      reason: 'JS/TS bundle endpoint & route delta monitor',
+    });
+  }
+  if (caps.hasSkillFiles || caps.hasMcpFiles || profile === 'ai_llm_mcp') {
+    candidateSpecs.push({
+      server: 'rfchunt',
+      tool: 'audit_agent_skill_package',
+      args: { folder: targetPath, skill_or_repo_path: targetPath },
+      timeoutMs: 45000,
+      basePriority: (caps.hasSkillFiles || caps.hasMcpFiles) ? 83 : 68,
+      boosts: { ai_llm_mcp: 12 },
+      reason: 'Agent skill package & MCP prompt-injection / exfil auditor',
+    });
+  }
+  if (caps.openApiPaths.length > 0 || caps.hasHarFiles || caps.scopePaths.length > 0) {
+    const openApiPath = caps.openApiPaths[0] || '';
+    const harPath = caps.harFiles[0] || '';
+    const scopePath = caps.scopePaths[0] || '';
+    candidateSpecs.push({
+      server: 'rfchunt',
+      tool: 'artex_import_surface',
+      args: {
+        folder: targetPath,
+        ...(openApiPath && { openapi_path: openApiPath }),
+        ...(harPath && { har_path: harPath }),
+        ...(scopePath && { scope_path: scopePath }),
+      },
+      timeoutMs: 45000,
+      basePriority: 81,
+      boosts: { web_api_js: 14, ai_llm_mcp: 8 },
+      reason: 'Offline ARTEX surface importer (OpenAPI/HAR/scope)',
+    });
+  }
+  if (caps.hasHarFiles && caps.harFiles.length > 0) {
+    candidateSpecs.push({
+      server: 'rfchunt',
+      tool: 'har_threat_hunt',
+      args: {
+        har_path: caps.harFiles[0],
+        enable_rea: true,
+        enable_llm: false,
+        scan_profile: 'hackerone',
+        write_reports: true,
+      },
+      timeoutMs: 60000,
+      basePriority: 85,
+      boosts: { web_api_js: 12, ai_llm_mcp: 8 },
+      reason: 'HAR 1.2 deterministic + REA threat hunter (enable_llm=false)',
+    });
+  }
   if (caps.hasAndroidArtifacts && isInstalled('droid_llm_hunter', true)) {
     candidateSpecs.push({
       server: 'rfchunt',
@@ -713,11 +854,11 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
     candidateSpecs.push({
       server: 'rfchunt',
       tool: 'run_pe_dotnet_audit',
-      args: { target_path: targetPath, workspace_root: targetPath, include_host_audit: false },
+      args: { target_path: targetPath, workspace_root: targetPath, include_host_audit: false, include_yara: true },
       timeoutMs: 45000,
-      basePriority: 90,
-      boosts: { dotnet_pe: 8 },
-      reason: 'PE/.NET Magika & code-integrity anomaly auditor',
+      basePriority: 85,
+      boosts: { dotnet_pe: 12 },
+      reason: 'PE/.NET Magika & YARA code-integrity anomaly auditor (include_host_audit=false)',
     });
   }
   if (caps.hasHttpRfcOrProxyArtifacts || profile === 'cloud_infra_go_rust') {
@@ -731,15 +872,24 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       reason: 'Reverse-proxy config & RFC 9112 CRLF/framing conformance auditor',
     });
   }
-  if (caps.hasLean4Workspace && isInstalled('lean4', true)) {
+  if (profile === 'ai_llm_mcp' || caps.hasMcpFiles || caps.hasSkillFiles || aiInScope) {
     candidateSpecs.push({
-      server: 'rfchunt-bugbounty',
-      tool: 'bb_lean_formal_verify',
-      args: { lean_dir: path.join(targetPath, 'formal', 'lean4') },
+      server: 'rfchunt',
+      tool: 'rogue_ai_evaluate_suite',
+      args: { offline: true, include_transcripts: false },
       timeoutMs: 45000,
-      basePriority: 90,
-      boosts: { formal_crypto: 8 },
-      reason: 'Lean 4 formal security proof kernel verifier',
+      basePriority: 79,
+      boosts: { ai_llm_mcp: 15 },
+      reason: 'ROGUE-AI Bench offline deterministic guardrail evaluation',
+    });
+    candidateSpecs.push({
+      server: 'rfchunt',
+      tool: 'run_replicator_harness',
+      args: { include_live_job_object: false },
+      timeoutMs: 45000,
+      basePriority: 78,
+      boosts: { ai_llm_mcp: 14 },
+      reason: '4-stage AI Replicator offline threat-exposure harness (include_live_job_object=false)',
     });
   }
   if (caps.hasGhaWorkflows) {
@@ -945,6 +1095,137 @@ function extractFindingsFromToolResult(toolName, res) {
   return out;
 }
 
+const PROOF_ORACLE_TEMPLATES = Object.freeze({
+  smt_string: new Set(['url_scheme_wildcard_bypass', 'sasl_gs2_encode', 'percent_decode_split']),
+  bmc_temporal: new Set(['oauth_rfc8707_resource_narrowing', 'bft_consensus_round_safety', 'toctou_check_use_window']),
+  non_interference: new Set(['integrity_trust_boundary', 'safe_buffer_byte_mutation', 'confidentiality_secret_leak']),
+  diff_equivalence: new Set(['duplicate_query_param_first_vs_last', 'http_connection_ows_split', 'cdn_wildcard_vs_origin_guard']),
+  bitvec_bounds: new Set(['c_buffer_concat_overrun', 'wasi_alloc_mul_wraparound', 'slice_uninit_or_overlap']),
+  dolev_yao: new Set(['default', 'android_selinux_netlink_reachability', 'parser_downstream_sink_reachability']),
+});
+
+const PROOF_ORACLE_TEMPLATE_PARAM_KEYS = Object.freeze({
+  url_scheme_wildcard_bypass: ['domain_suffix', 'checks_http_scheme', 'desired_scheme'],
+  sasl_gs2_encode: ['encoder_applied', 'rejects_crlf', 'sink_target', 'max_len'],
+  percent_decode_split: ['decodes_after_guard', 'guard_blocks_percent'],
+  oauth_rfc8707_resource_narrowing: ['collapse_empty_to_undefined', 'skip_subset_check_if_undefined'],
+  bft_consensus_round_safety: ['allow_undecided_wal_entry', 'enforce_lock_rule', 'steps'],
+  toctou_check_use_window: ['fd_pinned'],
+  integrity_trust_boundary: ['untrusted_influences_sink', 'sanitizer_strips_privileged_keys'],
+  safe_buffer_byte_mutation: ['mutation_clears_html_safe'],
+  confidentiality_secret_leak: ['secret_leaks_to_output'],
+  duplicate_query_param_first_vs_last: ['reject_duplicate_keys', 'signed_value', 'param_name'],
+  http_connection_ows_split: ['uses_rfc9110_strip'],
+  cdn_wildcard_vs_origin_guard: ['cdn_normalizes_before_match'],
+  c_buffer_concat_overrun: ['dst_cap', 'max_a', 'max_b', 'bounds_checked'],
+  wasi_alloc_mul_wraparound: ['elem_size', 'limit_bytes', 'checked_mul'],
+  slice_uninit_or_overlap: ['struct_size', 'initialized_bytes', 'zero_initialized'],
+  android_selinux_netlink_reachability: ['selinux_enforcing', 'uses_netlink_generic', 'driver_requires_cap_net_admin', 'has_verified_binder_bridge', 'attacker_is_untrusted_app'],
+  parser_downstream_sink_reachability: ['parser_preserves_ctl', 'has_downstream_sink', 'downstream_sink_sanitizes_ctl', 'grants_capability_beyond_api_design', 'sink_crosses_trust_boundary'],
+  default: ['tls_enabled', 'tls_hostname_verified', 'cookie_httponly', 'appends_cookie_to_redirect_url', 'redirect_origin_validated', 'has_nested_callback', 'nested_callback_validated', 'auth_mechanism', 'secret_sent_on_wire'],
+});
+
+function mapCandidateToProofOracleSpec(cand) {
+  if (!cand || typeof cand !== 'object') return null;
+
+  const rawTech = String(cand.proof_oracle_technique || '').trim().toLowerCase();
+  const rawTmpl = String(cand.proof_oracle_template || '').trim().toLowerCase();
+  const ruleId = String(cand.rule_id || cand.id || '').trim().toLowerCase();
+  const cweNorm = String(cand.weakness_cwe || cand.cwe || cand.cwe_family || '').trim().toUpperCase();
+
+  let technique = '';
+  let template = '';
+
+  if (rawTech && rawTmpl && PROOF_ORACLE_TEMPLATES[rawTech] && PROOF_ORACLE_TEMPLATES[rawTech].has(rawTmpl)) {
+    technique = rawTech;
+    template = rawTmpl;
+  } else {
+    const ruleText = `${ruleId} ${rawTmpl}`;
+    const ruleMappings = [
+      ['url_scheme_wildcard', 'smt_string', 'url_scheme_wildcard_bypass'],
+      ['sasl_gs2', 'smt_string', 'sasl_gs2_encode'],
+      ['percent_decode_split', 'smt_string', 'percent_decode_split'],
+      ['oauth_rfc8707', 'bmc_temporal', 'oauth_rfc8707_resource_narrowing'],
+      ['bft_consensus', 'bmc_temporal', 'bft_consensus_round_safety'],
+      ['toctou', 'bmc_temporal', 'toctou_check_use_window'],
+      ['integrity_trust_boundary', 'non_interference', 'integrity_trust_boundary'],
+      ['safe_buffer', 'non_interference', 'safe_buffer_byte_mutation'],
+      ['confidentiality_secret_leak', 'non_interference', 'confidentiality_secret_leak'],
+      ['duplicate_query_param', 'diff_equivalence', 'duplicate_query_param_first_vs_last'],
+      ['http_connection_ows', 'diff_equivalence', 'http_connection_ows_split'],
+      ['cdn_wildcard', 'diff_equivalence', 'cdn_wildcard_vs_origin_guard'],
+      ['c_buffer_concat', 'bitvec_bounds', 'c_buffer_concat_overrun'],
+      ['wasi_alloc_mul', 'bitvec_bounds', 'wasi_alloc_mul_wraparound'],
+      ['slice_uninit', 'bitvec_bounds', 'slice_uninit_or_overlap'],
+      ['android_selinux_netlink', 'dolev_yao', 'android_selinux_netlink_reachability'],
+      ['parser_downstream_sink', 'dolev_yao', 'parser_downstream_sink_reachability'],
+    ];
+    for (const [needle, tTech, tTmpl] of ruleMappings) {
+      if (ruleText.includes(needle)) {
+        technique = tTech;
+        template = tTmpl;
+        break;
+      }
+    }
+    if (!technique && cweNorm) {
+      const cweMappings = {
+        'CWE-22': ['smt_string', 'percent_decode_split'],
+        'CWE-23': ['smt_string', 'percent_decode_split'],
+        'CWE-601': ['smt_string', 'url_scheme_wildcard_bypass'],
+        'CWE-367': ['bmc_temporal', 'toctou_check_use_window'],
+        'CWE-200': ['non_interference', 'confidentiality_secret_leak'],
+        'CWE-120': ['bitvec_bounds', 'c_buffer_concat_overrun'],
+        'CWE-787': ['bitvec_bounds', 'c_buffer_concat_overrun'],
+        'CWE-190': ['bitvec_bounds', 'wasi_alloc_mul_wraparound'],
+        'CWE-119': ['bitvec_bounds', 'slice_uninit_or_overlap'],
+        'CWE-908': ['bitvec_bounds', 'slice_uninit_or_overlap'],
+        'CWE-444': ['diff_equivalence', 'http_connection_ows_split'],
+      };
+      const cweMatch = cweMappings[cweNorm];
+      if (cweMatch) {
+        technique = cweMatch[0];
+        template = cweMatch[1];
+      }
+    }
+  }
+
+  if (!technique || !template || !PROOF_ORACLE_TEMPLATES[technique] || !PROOF_ORACLE_TEMPLATES[technique].has(template)) {
+    return null;
+  }
+
+  let params = {};
+  if (cand.proof_oracle_params && typeof cand.proof_oracle_params === 'object' && !Array.isArray(cand.proof_oracle_params)) {
+    for (const [k, v] of Object.entries(cand.proof_oracle_params)) {
+      if (v !== undefined && v !== null && v !== '') {
+        params[k] = v;
+      }
+    }
+  }
+  const allowedKeys = PROOF_ORACLE_TEMPLATE_PARAM_KEYS[template] || [];
+  if (Object.keys(params).length === 0 && allowedKeys.length > 0) {
+    const candidateSources = [cand, cand.evidence, cand.metadata, cand.details].filter((x) => x && typeof x === 'object');
+    for (const src of candidateSources) {
+      for (const k of allowedKeys) {
+        if (src[k] !== undefined && src[k] !== null && src[k] !== '') {
+          params[k] = src[k];
+        }
+      }
+    }
+  }
+
+  // Never call ProofOracleSuite with empty params={} or synthetic defaults
+  if (Object.keys(params).length === 0) {
+    return null;
+  }
+
+  return {
+    technique,
+    template,
+    params,
+    fromCandidateParams: true,
+  };
+}
+
 function scanEventsForRoeWarning(events = [], extraWarnings = []) {
   const roeRegex = /\b(?:rules?\s+of\s+engagement|roe\s+violation|account\s+(?:warning|strike|suspension|suspended|banned|restricted)|policy\s+violation|automated\s+scanning\s+(?:prohibited|violation)|formal\s+warning)\b/i;
   const items = [];
@@ -986,6 +1267,7 @@ class DirectorDaemon {
       includeVdp: Boolean(options.includeVdp !== undefined ? options.includeVdp : options.include_vdp),
       createVerificationZip: (options.createVerificationZip !== undefined ? options.createVerificationZip : options.create_verification_zip) !== false,
       runSandboxVerification: (options.runSandboxVerification !== undefined ? options.runSandboxVerification : options.run_sandbox_verification) !== false,
+      verbose: options.verbose !== false,
       rfchuntRoot: options.rfchuntRoot || null,
       onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
     };
@@ -997,6 +1279,14 @@ class DirectorDaemon {
     this._ownsLogRouter = !options.logRouter;
 
     this._bridgeOverride = options.bridge || null;
+    if (this._ownsLogRouter) {
+      try {
+        const bridge = this._getBridge();
+        if (bridge && typeof bridge.setBridgeLogRouter === 'function' && (typeof bridge.getBridgeLogRouter !== 'function' || !bridge.getBridgeLogRouter())) {
+          bridge.setBridgeLogRouter(this.logRouter);
+        }
+      } catch (_) {}
+    }
     this._controlToken = crypto.randomBytes(32).toString('hex');
     this._controlServer = null;
     this._controlPort = null;
@@ -1009,6 +1299,7 @@ class DirectorDaemon {
     this._activeChildren = new Set();
     this._activeLoopPromise = null;
     this._activeCyclePromise = null;
+    this._currentCycleVerbose = undefined;
     this._disposed = false;
 
     this.state = this._loadInitialState();
@@ -1061,6 +1352,11 @@ class DirectorDaemon {
       verification_zip_count: 0,
       verification_zip_paths: [],
       uploaded_attachments_count: 0,
+      portal_saved_count: 0,
+      portal_skipped_noise_count: 0,
+      portal_skipped_duplicate_count: 0,
+      portal_drafts_url: 'https://hackerone.com/bugs?view=draft&substates[]=editing',
+      portal_saved_draft_urls: [],
       installed_tools_count: '',
       tools_executed: 0,
       tools_executed_names: [],
@@ -1361,6 +1657,9 @@ class DirectorDaemon {
         action,
         ...params,
       });
+      if (resp.statusCode >= 400) {
+        throw new Error((resp.data && resp.data.error) || `Director IPC error HTTP ${resp.statusCode}`);
+      }
       return Object.assign({ proxied: true, owner_pid: h.pid }, resp.data);
     }
     return null; // We are the owner
@@ -1426,6 +1725,18 @@ class DirectorDaemon {
 
   async runOnce(params = {}) {
     const dryRun = Boolean(params.dryRun !== undefined ? params.dryRun : params.dry_run);
+    const bridge = this._getBridge();
+    if (params.stages !== undefined) bridge.parseDirectorStages(params.stages);
+    if (params.proxy !== undefined) bridge.validateProxyArg(params.proxy);
+    if (params.hackeroneUrl || params.hackerone_url) {
+      bridge.validateHackerOneUrl(params.hackeroneUrl || params.hackerone_url);
+    }
+    if (params.target !== undefined && params.target !== null) {
+      const tStr = String(params.target).trim();
+      if (tStr && (tStr.startsWith('-') || /[\x00-\x1f\x7f]/.test(tStr))) {
+        throw new Error(`Rejected target '${tStr}'`);
+      }
+    }
     if (!(this._lockHeld && this._controlServer)) {
       const proxied = await this._runWithLockOrProxy(dryRun ? 'plan' : 'run_once', params);
       if (proxied) return proxied;
@@ -1438,8 +1749,8 @@ class DirectorDaemon {
       });
     }
 
-    this._applyRunParams(params);
     if (!dryRun) {
+      this._applyRunParams(params);
       this.state.started_at = this.state.started_at || new Date().toISOString();
       this.state.hitl_pause_reason = null;
       this._transitionState('preflight_provision', { current_stage: 'preflight' });
@@ -1620,11 +1931,52 @@ class DirectorDaemon {
     if (rawAutoLaunch !== undefined) this.defaultConfig.autoLaunchBrowser = Boolean(rawAutoLaunch);
     if (typeof params.onProgress === 'function') this.defaultConfig.onProgress = params.onProgress;
     if (typeof params.onHitlPause === 'function') this.options.onHitlPause = params.onHitlPause;
+    if (params.verbose !== undefined) {
+      this.defaultConfig.verbose = Boolean(params.verbose);
+    } else if (params.quiet !== undefined) {
+      this.defaultConfig.verbose = !Boolean(params.quiet);
+    }
     this.state.interval_minutes = this.intervalMinutes;
     this.state.max_cycles = this.maxCycles;
     this.state.active_program = this.defaultConfig.program || this.state.active_program;
     if (this.defaultConfig.target) {
       this.state.active_target = this.defaultConfig.target;
+    }
+  }
+
+  _isVerbose(cycleOptions = {}) {
+    if (cycleOptions && cycleOptions.quiet === true) return false;
+    if (cycleOptions && cycleOptions.verbose !== undefined) {
+      return Boolean(cycleOptions.verbose);
+    }
+    return this.defaultConfig.verbose !== false;
+  }
+
+  _logVerbose(stage, message, cycleOptions = {}) {
+    if (!this._isVerbose(cycleOptions)) return;
+    this.logRouter.info('director', stage, message);
+  }
+
+  async _withHeartbeat(stage, label, fn, cycleOptions = {}, intervalMs = 20000) {
+    if (!this._isVerbose(cycleOptions)) {
+      return await fn();
+    }
+    const rawInterval = (cycleOptions && cycleOptions.heartbeatIntervalMs != null)
+      ? cycleOptions.heartbeatIntervalMs
+      : (this.options && this.options.heartbeatIntervalMs != null ? this.options.heartbeatIntervalMs : intervalMs);
+    const effectiveMs = Math.max(5, Number(rawInterval) || intervalMs);
+    const startMs = Date.now();
+    const timer = setInterval(() => {
+      const elapsedSec = Math.round((Date.now() - startMs) / 1000);
+      this._logVerbose(stage, `[${stage}] ⏳ ${label} still running (${elapsedSec}s elapsed)...`, cycleOptions);
+    }, effectiveMs);
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    try {
+      return await fn();
+    } finally {
+      clearInterval(timer);
     }
   }
 
@@ -1689,6 +2041,10 @@ class DirectorDaemon {
           current_stage: null,
           next_tick_at: nextTickIso,
         });
+        this._logVerbose(
+          'loop',
+          `⏳ Cycle #${this.state.cycle_number} complete — entering cooldown_wait for ${Math.round(waitMs / 60000)}m (next cycle at ${nextTickIso}).`
+        );
 
         await this._sleepInterruptible(waitMs);
         if (['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state) || this._disposed) {
@@ -1816,6 +2172,26 @@ class DirectorDaemon {
       this._activeChildren.add(child);
       const detachLogs = this.logRouter.attachChildProcess(channelKey, child, label);
 
+      const mirrorToDirector = channelKey === 'rfchunt'
+        && label === 'ensemble_audit'
+        && (this._currentCycleVerbose !== undefined ? Boolean(this._currentCycleVerbose) : (this.defaultConfig.verbose !== false));
+      let mirroredLines = 0;
+      const MAX_MIRRORED_LINES = 250;
+      const handleMirrorLine = (rawLine) => {
+        if (!mirrorToDirector || mirroredLines >= MAX_MIRRORED_LINES) return;
+        const clean = stripAnsi(String(rawLine || '')).trim();
+        if (!clean) return;
+        if (/^[\{\}\[\"]/.test(clean)) return;
+        mirroredLines++;
+        this.logRouter.info('director', 'swarm', clean.slice(0, 220));
+      };
+      const mirrorStdoutSplitter = mirrorToDirector ? new StreamLineSplitter(handleMirrorLine) : null;
+      const mirrorStderrSplitter = mirrorToDirector ? new StreamLineSplitter(handleMirrorLine) : null;
+      const flushMirrorSplitters = () => {
+        if (mirrorStdoutSplitter) mirrorStdoutSplitter.flush();
+        if (mirrorStderrSplitter) mirrorStderrSplitter.flush();
+      };
+
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -1823,6 +2199,7 @@ class DirectorDaemon {
       if (child.stdout) {
         child.stdout.setEncoding('utf8');
         child.stdout.on('data', (c) => {
+          if (mirrorStdoutSplitter) mirrorStdoutSplitter.push(c);
           stdout += c;
           if (stdout.length > 400000) stdout = stdout.slice(-400000);
         });
@@ -1830,6 +2207,7 @@ class DirectorDaemon {
       if (child.stderr) {
         child.stderr.setEncoding('utf8');
         child.stderr.on('data', (c) => {
+          if (mirrorStderrSplitter) mirrorStderrSplitter.push(c);
           stderr += c;
           if (stderr.length > 150000) stderr = stderr.slice(-150000);
         });
@@ -1847,6 +2225,7 @@ class DirectorDaemon {
           settled = true;
           killChildTree(child);
           this._activeChildren.delete(child);
+          flushMirrorSplitters();
           detachLogs();
           if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
           reject(new Error(`${label} timed out after ${timeoutMs}ms`));
@@ -1856,6 +2235,7 @@ class DirectorDaemon {
       child.on('error', (err) => {
         clearTimeout(timer);
         this._activeChildren.delete(child);
+        flushMirrorSplitters();
         detachLogs();
         if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
         if (!settled) {
@@ -1867,6 +2247,7 @@ class DirectorDaemon {
       child.on('close', (code) => {
         clearTimeout(timer);
         this._activeChildren.delete(child);
+        flushMirrorSplitters();
         detachLogs();
         if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
         if (!settled) {
@@ -1960,6 +2341,11 @@ class DirectorDaemon {
       verification_zip_count: 0,
       verification_zip_paths: [],
       uploaded_attachments_count: 0,
+      portal_saved_count: 0,
+      portal_skipped_noise_count: 0,
+      portal_skipped_duplicate_count: 0,
+      portal_drafts_url: 'https://hackerone.com/bugs?view=draft&substates[]=editing',
+      portal_saved_draft_urls: [],
       ready_md_exists: false,
       ready_md_preview: '',
     };
@@ -1976,7 +2362,18 @@ class DirectorDaemon {
       : (typeof this.defaultConfig.onProgress === 'function' ? this.defaultConfig.onProgress : null);
 
     const paths = bridge.getHunt247StatePaths(rfchuntRoot);
+    const verbose = this._isVerbose(cycleOptions);
+    const prevCycleVerbose = this._currentCycleVerbose;
+    this._currentCycleVerbose = verbose;
+    const mcpQuiet = !verbose;
 
+    this._logVerbose(
+      'cycle',
+      `=== Cycle #${this.state.cycle_number} started (program=${activeProgram}, target=${path.basename(activeTarget)}, dryRun=${dryRun}, verbose=${verbose}) ===`,
+      cycleOptions
+    );
+
+    try {
     for (let stIdx = 0; stIdx < selectedStages.length; stIdx++) {
       const stage = selectedStages[stIdx];
       const stageNum = stIdx + 1;
@@ -2007,15 +2404,59 @@ class DirectorDaemon {
 
       try {
         if (stage === 'preflight') {
-          let [mfHealth, ollamaTags, autoStatusRes] = await Promise.all([
+          this._logVerbose(
+            'preflight',
+            `Checking ModelFusion :${this.serverPort}, Ollama :11434, Violation Breaker, tools report, and .env.local...`,
+            cycleOptions
+          );
+          let [
+            mfHealth,
+            ollamaTags,
+            autoStatusRes,
+            replicatorPostureRes,
+            artRlStatusRes,
+            raptorStatusRes,
+            dbStatsRes,
+            androidStudioStatusRes,
+          ] = await Promise.all([
             getLoopbackJson('/health', this.serverPort, 3000),
             getLoopbackJson('/api/tags', 11434, 3000),
             bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'autonomous_24x7_status',
               { output_dir: 'reports' },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e) })),
+            bridge.invokeRfcHuntMcpToolAsync(
+              'rfchunt',
+              'get_replicator_containment_posture',
+              {},
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+            ).catch((e) => ({ error: e.message || String(e), non_fatal: true })),
+            bridge.invokeRfcHuntMcpToolAsync(
+              'rfchunt',
+              'art_rl_status',
+              { probe_endpoints: false },
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+            ).catch((e) => ({ error: e.message || String(e), non_fatal: true })),
+            bridge.invokeRfcHuntMcpToolAsync(
+              'rfchunt',
+              'raptor_status',
+              {},
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+            ).catch((e) => ({ error: e.message || String(e), non_fatal: true })),
+            bridge.invokeRfcHuntMcpToolAsync(
+              'rfchunt',
+              'get_database_stats',
+              {},
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+            ).catch((e) => ({ error: e.message || String(e), non_fatal: true })),
+            bridge.invokeRfcHuntMcpToolAsync(
+              'rfchunt',
+              'android_studio_status',
+              { include_adb_devices: false },
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+            ).catch((e) => ({ error: e.message || String(e), non_fatal: true })),
           ]);
           let serverAutoWoke = false;
           let serverWakeResult = null;
@@ -2048,7 +2489,7 @@ class DirectorDaemon {
               'rfchunt',
               'rfchunt_provision_tools',
               { install_missing: false },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
             );
           } catch (mcpErr) {
             provToolRes = { error: mcpErr.message || String(mcpErr) };
@@ -2126,10 +2567,57 @@ class DirectorDaemon {
             : [];
           const visionModels = ollamaModels.filter((n) => /moondream|llava|vision|qwen.*vl|minicpm-v/i.test(n));
 
+          this._logVerbose(
+            'preflight',
+            `ModelFusion :${this.serverPort}=${mfHealth.ok ? (serverAutoWoke ? 'online (auto_woke)' : 'online') : 'offline'}`,
+            cycleOptions
+          );
+          this._logVerbose(
+            'preflight',
+            `Ollama :11434=${ollamaTags.ok ? `${ollamaModels.length} models (vision: ${visionModels.length > 0 ? visionModels.join(', ') : 'none'})` : 'offline'}`,
+            cycleOptions
+          );
+          this._logVerbose(
+            'preflight',
+            `Violation Breaker=${anyViolationBreaker ? 'TRIPPED' : 'CLEAN'} (critical=${criticalViolations}${vbReason ? `, reason=${vbReason}` : ''})`,
+            cycleOptions
+          );
+          this._logVerbose('preflight', `Tools=${toolsReady} (ap=${autoProvNote})`, cycleOptions);
+          this._logVerbose(
+            'preflight',
+            `HackerOne .env.local: username=${h1Env.username_configured ? 'configured' : 'missing'}, token=${h1Env.token_configured ? 'configured' : 'missing'}`,
+            cycleOptions
+          );
+          const repPostureStr = replicatorPostureRes && replicatorPostureRes.error
+            ? `warn(${replicatorPostureRes.error})`
+            : (replicatorPostureRes && (replicatorPostureRes.status || (replicatorPostureRes.job_object_kill_on_close_active ? 'armed' : 'ok'))) || 'ok';
+          const artTierStr = artRlStatusRes && artRlStatusRes.error
+            ? `warn(${artRlStatusRes.error})`
+            : (artRlStatusRes && (artRlStatusRes.training_tier || artRlStatusRes.tier || artRlStatusRes.status)) || 'ok';
+          const raptorStr = raptorStatusRes && raptorStatusRes.error
+            ? `warn(${raptorStatusRes.error})`
+            : (raptorStatusRes && (raptorStatusRes.available === true || raptorStatusRes.installed === true || raptorStatusRes.ready === true ? 'ready' : (raptorStatusRes.status || 'checked'))) || 'checked';
+          const dbStatsStr = dbStatsRes && dbStatsRes.error
+            ? `warn(${dbStatsRes.error})`
+            : `rfcs=${dbStatsRes && dbStatsRes.rfcs_ingested != null ? dbStatsRes.rfcs_ingested : '?'}, probes=${dbStatsRes && dbStatsRes.probes_generated != null ? dbStatsRes.probes_generated : '?'}`;
+          const androidStr = androidStudioStatusRes && androidStudioStatusRes.error
+            ? `warn(${androidStudioStatusRes.error})`
+            : (androidStudioStatusRes && androidStudioStatusRes.toolchain && (androidStudioStatusRes.toolchain.has_adb || androidStudioStatusRes.toolchain.android_studio_found) ? 'sdk_ready' : 'not_installed');
+          this._logVerbose(
+            'preflight',
+            `Diagnostics: replicator=${repPostureStr}, art_rl=${artTierStr}, raptor=${raptorStr}, db=(${dbStatsStr}), android_studio=${androidStr}`,
+            cycleOptions
+          );
+
           stageRec.details = {
             provision: report,
             mcp_provision_tools: provToolRes,
             autonomous_24x7_status: autoStatusRes,
+            replicator_containment_posture: replicatorPostureRes,
+            art_rl_status: artRlStatusRes,
+            raptor_status: raptorStatusRes,
+            database_stats: dbStatsRes,
+            android_studio_status: androidStudioStatusRes,
             violation_breaker_tripped: anyViolationBreaker,
             critical_violations: criticalViolations,
             autoprovision_status: autoProvNote,
@@ -2165,12 +2653,17 @@ class DirectorDaemon {
           let lbData = null;
           let gmailSyncSource = 'mcp';
           const gmailQuery = 'from:hackerone.com OR from:github.com';
+          this._logVerbose(
+            'gmail_rl_sync',
+            `Syncing read-only Gmail & HackerOne Triage RL (query="${gmailQuery}", dryRun=${dryRun})...`,
+            cycleOptions
+          );
           try {
             sr = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'art_sync_gmail_hackerone_rl',
               { query: gmailQuery, max_messages: 50, dry_run: dryRun },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000, quietMcpLog: mcpQuiet }
             );
           } catch (mcpErr) {
             this.logRouter.warn('director', 'gmail_rl_sync', `MCP art_sync_gmail_hackerone_rl failed (${mcpErr.message}); trying loopback /api/rfchunt/gmail-sync`);
@@ -2248,7 +2741,7 @@ class DirectorDaemon {
                   'rfchunt-bugbounty',
                   'bb_hackerone_api',
                   apiArgs,
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 25000 }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 25000, quietMcpLog: mcpQuiet }
                 );
               } catch (apiErr) {
                 return { error: apiErr.message || String(apiErr) };
@@ -2376,6 +2869,31 @@ class DirectorDaemon {
           const ingested = sr ? Number(sr.new_events_ingested || 0) : 0;
           summary.private_invites_count = invites;
           summary.triage_events_parsed = events;
+
+          this._logVerbose(
+            'gmail_rl_sync',
+            `Gmail MCP sync: source=${gmailSyncSource}, parsed=${events}, invites=${invites}, ingested=${ingested}`,
+            cycleOptions
+          );
+          if (!dryRun) {
+            const openInvArr = (h1ApiInvitations && (h1ApiInvitations.invitations || h1ApiInvitations.items || h1ApiInvitations.data)) || [];
+            const openInvCount = Array.isArray(openInvArr) ? openInvArr.length : 0;
+            const needsIds = (summary.needs_action_reports || []).map((r) => `#${r.id || '?'}`).filter(Boolean);
+            const queuedHandles = allInvites
+              .map((inv) => (typeof inv === 'string' ? inv : (inv && (inv.program_handle || inv.handle || inv.program)) || ''))
+              .filter(Boolean)
+              .slice(0, 5);
+            this._logVerbose(
+              'gmail_rl_sync',
+              `HackerOne API live inbox: open_invitations=${openInvCount}, unread_notifications=${summary.unread_notifications_count}, needs_action_reports=${summary.needs_action_reports_count}${needsIds.length ? ` [${needsIds.join(', ')}]` : ''}, queued_invites=[${queuedHandles.join(', ') || 'none'}]`,
+              cycleOptions
+            );
+          }
+          this._logVerbose(
+            'gmail_rl_sync',
+            `RoE/strike check=${roeWarningReason ? `PAUSED (${roeWarningReason})` : 'CLEAN'}, signal_score=${liveSignalScore != null ? liveSignalScore : 'n/a'}${liveSignalDropped ? ' (DROPPED)' : ''}`,
+            cycleOptions
+          );
           stageRec.details = {
             source: gmailSyncSource,
             sync_result: sr,
@@ -2413,6 +2931,11 @@ class DirectorDaemon {
           const useVision = cycleOptions.useVision !== undefined
             ? Boolean(cycleOptions.useVision)
             : (this.defaultConfig.useVision !== false);
+          this._logVerbose(
+            'hackerone_vision_cdp',
+            `Probing live Chrome CDP :${this.cdpPort} + moondream vision on ${hackeroneUrl}...`,
+            cycleOptions
+          );
           if (dryRun) {
             stageRec.status = 'dry_run';
             stageRec.key_output = `Planned CDP :${this.cdpPort} + moondream check on ${hackeroneUrl}`;
@@ -2445,6 +2968,19 @@ class DirectorDaemon {
             );
             const challengeText = `${(live && live.challenge_type) || ''} ${(live && live.pause_reason) || ''} ${(va && va.visual_challenge_reason) || ''}`;
             const explicitChallenge = /(?:turnstile|captcha|2fa|two[- ]?factor|otp|login|sign\s*in)/i.test(challengeText);
+
+            const cdpPageTitle = (live && live.page_title) ? String(live.page_title).trim() : 'n/a';
+            const cdpVaSnippet = (va && va.page_summary)
+              ? String(va.page_summary).replace(/\r?\n+/g, ' ').trim().slice(0, 120)
+              : 'none';
+            const cdpHitlVerdict = (hitlPaused || explicitChallenge)
+              ? `PAUSED (${(live && live.pause_reason) || (va && va.visual_challenge_reason) || (live && live.challenge_type) || 'challenge'})`
+              : 'CHALLENGE_VISIBLE: NO';
+            this._logVerbose(
+              'hackerone_vision_cdp',
+              `CDP :${this.cdpPort} status=${resp.statusCode} | title="${cdpPageTitle}" | vision="${cdpVaSnippet}" | HITL=${cdpHitlVerdict}`,
+              cycleOptions
+            );
 
             if (hitlPaused || explicitChallenge) {
               hitlTriggered = true;
@@ -2519,67 +3055,144 @@ class DirectorDaemon {
                 'pick_signal_recovery_tickets',
                 'replenish_hunt_queue',
                 'bb_freshness_watch',
+                'bb_score_fresh_commits',
               ],
               explicit_target: explicitTarget,
               preview_target: previewTarget,
               preview_target_source: previewSource,
             };
           } else {
+            this._logVerbose('program_rank', '▶ Running bb_sync_public_directory...', cycleOptions);
             const syncRes = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt-bugbounty',
               'bb_sync_public_directory',
               {},
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e) }));
+            this._logVerbose(
+              'program_rank',
+              `bb_sync_public_directory done (${syncRes && syncRes.error ? `warn=${syncRes.error}` : 'ok'})`,
+              cycleOptions
+            );
 
+            this._logVerbose('program_rank', '▶ Running bb_rank_programs (capacity=10)...', cycleOptions);
             const rankRes = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt-bugbounty',
               'bb_rank_programs',
               { capacity: 10 },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
             );
             const rawRanked = Array.isArray(rankRes && rankRes.ranked_programs) ? rankRes.ranked_programs : [];
             const ranked = rawRanked.filter((p) => p && p.roe_automated_prohibited !== true && p.automated_prohibited !== true);
+            const top5RankStr = ranked.slice(0, 5).map((p) => {
+              const h = p.handle || p.program_handle || p.name || '?';
+              const tier = classifyProgramBountyTier(h, ranked).toUpperCase();
+              const maxBounty = p.max_bounty ?? p.bounty_max ?? p.max_payout ?? p.max_reward ?? '';
+              return `${h}[${tier}${maxBounty !== '' && maxBounty !== null ? `:$${maxBounty}` : ''}]`;
+            }).join(', ');
+            this._logVerbose(
+              'program_rank',
+              `bb_rank_programs done: ${ranked.length} eligible (${rawRanked.length - ranked.length} RoE-filtered) | top 5: ${top5RankStr || 'none'}`,
+              cycleOptions
+            );
 
             const quantArgs = { signal_dropped: liveSignalDropped };
             if (liveSignalScore != null) quantArgs.signal_score = liveSignalScore;
+            this._logVerbose('program_rank', '▶ Running compute_quant_bounty_economics...', cycleOptions);
             const quantRes = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'compute_quant_bounty_economics',
               quantArgs,
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e) }));
+            this._logVerbose(
+              'program_rank',
+              `compute_quant_bounty_economics done (${quantRes && quantRes.error ? `warn=${quantRes.error}` : 'ok'})`,
+              cycleOptions
+            );
 
             const sigRecArgs = { output_dir: 'reports' };
             if (liveSignalScore != null) sigRecArgs.signal_score = liveSignalScore;
+            this._logVerbose('program_rank', '▶ Running pick_signal_recovery_tickets...', cycleOptions);
             const sigRecRes = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'pick_signal_recovery_tickets',
               sigRecArgs,
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e) }));
+            this._logVerbose(
+              'program_rank',
+              `pick_signal_recovery_tickets done (${sigRecRes && sigRecRes.error ? `warn=${sigRecRes.error}` : 'ok'})`,
+              cycleOptions
+            );
 
             const huntOutDir = path.join(rfchuntRoot, 'out', 'autonomous_hunt');
             const repArgs = { out_dir: huntOutDir, max_replenish: 2, dry_run: dryRun };
             if (liveSignalScore != null) repArgs.signal_score = liveSignalScore;
+            this._logVerbose('program_rank', '▶ Running replenish_hunt_queue (max_replenish=2)...', cycleOptions);
             const replenishRes = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'replenish_hunt_queue',
               repArgs,
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e) }));
+            const repLogTargets = Array.isArray(replenishRes && replenishRes.replenished_targets)
+              ? replenishRes.replenished_targets
+              : [];
+            const repLogNames = repLogTargets
+              .map((r) => path.basename(String((r && (r.local_path || r.repo_path || r.path || r.repo)) || '?')))
+              .slice(0, 5);
+            this._logVerbose(
+              'program_rank',
+              `replenish_hunt_queue done: count=${repLogTargets.length} [${repLogNames.join(', ') || 'none'}]${replenishRes && replenishRes.error ? ` (warn=${replenishRes.error})` : ''}`,
+              cycleOptions
+            );
 
+            this._logVerbose('program_rank', '▶ Running bb_freshness_watch (72h)...', cycleOptions);
             const freshnessRes = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt-bugbounty',
               'bb_freshness_watch',
               { freshness_hours: 72 },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+            this._logVerbose(
+              'program_rank',
+              `bb_freshness_watch done (${freshnessRes && freshnessRes.error ? `warn=${freshnessRes.error}` : 'ok'})`,
+              cycleOptions
+            );
+
+            let freshCommitsScoreRes = null;
+            if (Array.isArray(freshnessRes && freshnessRes.candidates) && freshnessRes.candidates.length > 0) {
+              this._logVerbose(
+                'program_rank',
+                `▶ Running bb_score_fresh_commits (candidates=${freshnessRes.candidates.length})...`,
+                cycleOptions
+              );
+              freshCommitsScoreRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt-bugbounty',
+                'bb_score_fresh_commits',
+                { candidates: freshnessRes.candidates },
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+              const scoredCnt = Array.isArray(freshCommitsScoreRes && freshCommitsScoreRes.scored)
+                ? freshCommitsScoreRes.scored.length
+                : (freshCommitsScoreRes && freshCommitsScoreRes.scored_count != null ? freshCommitsScoreRes.scored_count : freshnessRes.candidates.length);
+              this._logVerbose(
+                'program_rank',
+                `bb_score_fresh_commits done (${freshCommitsScoreRes && freshCommitsScoreRes.error ? `warn=${freshCommitsScoreRes.error}` : `scored=${scoredCnt}`})`,
+                cycleOptions
+              );
+            }
 
             // Smart real-target auto-selection with Paid Cash BBP preference & rotation across recently_audited_targets when explicitTarget === false
             const includeVdp = Boolean(cycleOptions.includeVdp || this.defaultConfig.includeVdp);
             let targetSource = explicitTarget ? 'explicit' : 'workspace_fallback';
             let chosenCand = null;
+            let poolTotal = 0;
+            let bbpCount = 0;
+            const recentSnapshot = Array.isArray(this.state.recently_audited_targets)
+              ? this.state.recently_audited_targets.map((x) => String(x || '').trim()).filter(Boolean)
+              : [];
             if (!explicitTarget) {
               const repTargets = Array.isArray(replenishRes && replenishRes.replenished_targets)
                 ? replenishRes.replenished_targets
@@ -2610,6 +3223,8 @@ class DirectorDaemon {
                 c.inferredProgram = c.programHint || inferProgramFromRepoDir(c.basename, ranked) || '';
                 c.bountyTier = classifyProgramBountyTier(c.inferredProgram, ranked);
               }
+              poolTotal = candidatePool.length;
+              bbpCount = candidatePool.filter((c) => c.bountyTier === 'bbp').length;
 
               let preferredPool = candidatePool;
               const explicitProgramMatches = activeProgram !== 'generic'
@@ -2693,7 +3308,7 @@ class DirectorDaemon {
                     'rfchunt-bugbounty',
                     'bb_hackerone_api',
                     apiArgs,
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 20000 }
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 20000, quietMcpLog: mcpQuiet }
                   );
                 } catch (apiErr) {
                   return { error: apiErr.message || String(apiErr) };
@@ -2758,11 +3373,25 @@ class DirectorDaemon {
                 : [];
               summary.hacktivity_samples = hackSamples;
               this.state.hacktivity_samples = hackSamples;
+
+              const offersBountiesLog = (pInfo && (pInfo.offers_bounties ?? pAttrs.offers_bounties)) !== undefined
+                ? Boolean(pInfo && (pInfo.offers_bounties ?? pAttrs.offers_bounties))
+                : 'n/a';
+              this._logVerbose(
+                'program_rank',
+                `HackerOne API compliance (${activeProgram}): offers_bounties=${offersBountiesLog}, gateway_vpn_required=${summary.gateway_vpn_required}, has_required_custom_fields=${summary.has_required_custom_fields}, scope_exclusions_count=${summary.scope_exclusions_count}, latest_policy_version_at=${summary.latest_policy_version_at || 'n/a'}, hacktivity_samples=${hackSamples.length}`,
+                cycleOptions
+              );
             }
 
             const selectedBountyTier = chosenCand
               ? chosenCand.bountyTier
               : (explicitTarget ? 'explicit' : classifyProgramBountyTier(activeProgram, ranked));
+            this._logVerbose(
+              'program_rank',
+              `Target selection pool: total=${poolTotal}, paid_bbp=${bbpCount}, recently_audited=[${recentSnapshot.slice(-4).join(', ')}] -> picked ${path.basename(activeTarget)} (program=${activeProgram}, tier=${selectedBountyTier}, source=${targetSource})`,
+              cycleOptions
+            );
             const topHandles = ranked.slice(0, 3).map((p) => p.handle || p.program_handle || p.name || '?').join(', ');
             stageRec.key_output = `ranked=${ranked.length}${topHandles ? ` (top: ${topHandles})` : ''}, target=${path.basename(activeTarget)} (${targetSource}), program=${activeProgram}, tier=${selectedBountyTier}${summary.gateway_vpn_required ? ', gateway_vpn=true' : ''}${summary.scope_exclusions_count ? `, exclusions=${summary.scope_exclusions_count}` : ''}`;
             stageRec.details = {
@@ -2773,6 +3402,7 @@ class DirectorDaemon {
               signal_recovery_tickets: sigRecRes,
               replenish_hunt_queue: replenishRes,
               freshness_watch: freshnessRes,
+              score_fresh_commits: freshCommitsScoreRes,
               hackerone_api_program_info: h1ProgInfo,
               hackerone_api_scope_exclusions: h1ScopeExcl,
               hackerone_api_policy_versions: h1PolicyVers,
@@ -2806,11 +3436,21 @@ class DirectorDaemon {
               trigger_browser: false,
             };
             if (liveSignalScore != null) oodaArgs.signal_score = liveSignalScore;
-            oodaOutput = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt-bugbounty',
+            this._logVerbose(
+              'fast_ooda',
+              `▶ Starting bb_run_fast_ooda on target=${path.basename(activeTarget)} (program=${activeProgram}, cpu_workers=${cpuWorkers})...`,
+              cycleOptions
+            );
+            oodaOutput = await this._withHeartbeat(
+              'fast_ooda',
               'bb_run_fast_ooda',
-              oodaArgs,
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 300000 }
+              () => bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt-bugbounty',
+                'bb_run_fast_ooda',
+                oodaArgs,
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 300000, quietMcpLog: mcpQuiet }
+              ),
+              cycleOptions
             );
             const topCands = Array.isArray(oodaOutput && oodaOutput.top_candidates) ? oodaOutput.top_candidates : [];
             const s3Res = Array.isArray(oodaOutput && oodaOutput.stage3_results) ? oodaOutput.stage3_results : [];
@@ -2828,11 +3468,46 @@ class DirectorDaemon {
                 : (clustersArr.length > 0
                   ? clustersArr.length
                   : (oodaOutput && oodaOutput.findings_count != null ? Number(oodaOutput.findings_count) : s1ProdCount)));
+            this._logVerbose(
+              'fast_ooda',
+              `bb_run_fast_ooda complete: s1_prod=${s1ProdCount}, clusters=${clustersArr.length}, facts=${factsArr.length}, candidates=${candCount}`,
+              cycleOptions
+            );
+            const previewCands = (topCands.length > 0 ? topCands : (s3Res.length > 0 ? s3Res : clustersArr)).slice(0, 5);
+            for (let ci = 0; ci < previewCands.length; ci++) {
+              const cand = previewCands[ci] || {};
+              const sev = String(cand.severity || cand.severity_rating || 'info').toLowerCase();
+              const title = String(cand.title || cand.name || cand.rule_id || 'Candidate').slice(0, 100);
+              const fileLoc = cand.file || cand.file_path || cand.path || '';
+              const lineLoc = cand.line || cand.start_line || '';
+              const locStr = fileLoc ? ` (${path.basename(String(fileLoc))}${lineLoc ? `:${lineLoc}` : ''})` : '';
+              this._logVerbose('fast_ooda', `Candidate ${ci + 1}/${previewCands.length}: [${sev}] ${title}${locStr}`, cycleOptions);
+            }
             stageRec.key_output = `program=${activeProgram}, target=${path.basename(activeTarget)}, candidates=${candCount}, s1_prod=${s1ProdCount}, clusters=${clustersArr.length}, facts=${factsArr.length}`;
             summary.audit_status = `fast_ooda=${candCount} (s1=${s1ProdCount}, clusters=${clustersArr.length})`;
             stageRec.details = oodaOutput;
           }
         } else if (stage === 'ensemble_audit') {
+          const provReport = bridge.getRfcHuntProvisionReport(rfchuntRoot);
+          const provSum = (provReport && provReport.summary) || {};
+          const installedToolsCount = provSum.installed_count != null
+            ? `${provSum.installed_count}/${provSum.total}`
+            : (summary.installed_tools_count || 'unknown');
+          const installedToolMap = (provSum && typeof provSum.tools === 'object' && provSum.tools) || {};
+
+          const toolSelection = selectToolsForProgramAndSurface(
+            Object.assign({ handle: activeProgram, rfchuntRoot }, activeProgramMeta || {}),
+            activeTarget,
+            installedToolMap
+          );
+          const plannedToolSpecs = toolSelection.orderedTools;
+          const plannedMcpToolNames = plannedToolSpecs.map((t) => `${t.server}.${t.tool}`);
+          this._logVerbose(
+            'ensemble_audit',
+            `Profile=${toolSelection.profile} (${toolSelection.rationale}); executing rfc_hunt_swarm + ${plannedToolSpecs.length} MCP tools: ${plannedMcpToolNames.join(', ') || 'none'}`,
+            cycleOptions
+          );
+
           const ensBuilt = bridge.buildRfcHuntEnsembleArgs({
             target: activeTarget,
             proxy,
@@ -2843,40 +3518,41 @@ class DirectorDaemon {
             cpuAware: true,
             swarmWorkers: 1,
           });
-          const ensRes = await this._spawnLoggedProcess(
-            'rfchunt',
-            ensBuilt.pythonExe,
-            ensBuilt.argv,
-            rfchuntRoot,
+          this._logVerbose(
             'ensemble_audit',
-            signal,
-            Number(cycleOptions.timeoutMs || 600000)
+            `▶ Starting rfc_hunt_swarm (target=${path.basename(activeTarget)}, proxy=${proxy}, dryRun=${dryRun})...`,
+            cycleOptions
+          );
+          const ensRes = await this._withHeartbeat(
+            'ensemble_audit',
+            'rfc_hunt_swarm',
+            () => this._spawnLoggedProcess(
+              'rfchunt',
+              ensBuilt.pythonExe,
+              ensBuilt.argv,
+              rfchuntRoot,
+              'ensemble_audit',
+              signal,
+              Number(cycleOptions.timeoutMs || 600000)
+            ),
+            cycleOptions
           );
           const parsedJson = parseSwarmJsonFromStdout(ensRes.stdout);
           if (/429|too many requests|rate limit/i.test(ensRes.stderr)) {
             rateLimitedOrTransient = true;
           }
 
-          const provReport = bridge.getRfcHuntProvisionReport(rfchuntRoot);
-          const provSum = (provReport && provReport.summary) || {};
-          const installedToolsCount = provSum.installed_count != null
-            ? `${provSum.installed_count}/${provSum.total}`
-            : (summary.installed_tools_count || 'unknown');
-          const installedToolMap = (provSum && typeof provSum.tools === 'object' && provSum.tools) || {};
-
-          const toolSelection = selectToolsForProgramAndSurface(
-            Object.assign({ handle: activeProgram }, activeProgramMeta || {}),
-            activeTarget,
-            installedToolMap
-          );
-          const plannedToolSpecs = toolSelection.orderedTools;
-          const plannedMcpToolNames = plannedToolSpecs.map((t) => `${t.server}.${t.tool}`);
           const mcpToolResults = {};
           const stage6ToolRuns = [];
           const toolsExecutedNames = [];
           let mcpOkCount = 0;
 
           const swarmFindings = (parsedJson && Array.isArray(parsedJson.findings)) ? parsedJson.findings : [];
+          this._logVerbose(
+            'ensemble_audit',
+            `${ensRes.status === 0 ? '✅' : '⚠️'} rfc_hunt_swarm exited (${ensRes.status}) -> findings=${swarmFindings.length}`,
+            cycleOptions
+          );
           stage6ToolRuns.push({
             tool: 'rfc_hunt_swarm',
             status: ensRes.status === 0 ? (dryRun ? 'dry_run' : 'ok') : 'error',
@@ -2896,17 +3572,30 @@ class DirectorDaemon {
           }
 
           if (!dryRun && fs.existsSync(activeTarget)) {
-            for (const spec of plannedToolSpecs) {
+            for (let ti = 0; ti < plannedToolSpecs.length; ti++) {
+              const spec = plannedToolSpecs[ti];
               if (signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
                 break;
               }
+              const toolOrdinal = `[${ti + 1}/${plannedToolSpecs.length}]`;
+              this._logVerbose(
+                'stage6',
+                `${toolOrdinal} ▶ Starting ${spec.server}.${spec.tool} (priority=${spec.priority}, timeout=${Math.round(spec.timeoutMs / 1000)}s) — ${spec.reason}`,
+                cycleOptions
+              );
               this.logRouter.info('rfchunt', 'stage6', `Invoking ${spec.server}.${spec.tool} on ${activeTarget} (profile=${toolSelection.profile}, priority=${spec.priority})`);
+              const toolStartMs = Date.now();
               try {
-                const tRes = await bridge.invokeRfcHuntMcpToolAsync(
-                  spec.server,
+                const tRes = await this._withHeartbeat(
+                  'stage6',
                   spec.tool,
-                  spec.args,
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: spec.timeoutMs }
+                  () => bridge.invokeRfcHuntMcpToolAsync(
+                    spec.server,
+                    spec.tool,
+                    spec.args,
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: spec.timeoutMs, quietMcpLog: mcpQuiet }
+                  ),
+                  cycleOptions
                 );
                 mcpToolResults[spec.tool] = tRes;
                 toolsExecutedNames.push(spec.tool);
@@ -2918,6 +3607,18 @@ class DirectorDaemon {
                   findings: extracted,
                   error: null,
                 });
+                const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
+                this._logVerbose('stage6', `${toolOrdinal} ✅ ${spec.tool} done in ${sec}s -> findings=${extracted.length}`, cycleOptions);
+                if (spec.tool === 'bb_lean_formal_verify' && tRes && typeof tRes === 'object') {
+                  const leanStatus = tRes.status || 'checked';
+                  const machineChecked = Boolean(tRes.machine_checked);
+                  const modCount = Array.isArray(tRes.modules) ? tRes.modules.length : 0;
+                  this._logVerbose(
+                    'stage6',
+                    `⚖️ bb_lean_formal_verify: status=${leanStatus}, machine_checked=${machineChecked}, modules=${modCount}`,
+                    cycleOptions
+                  );
+                }
                 this.logRouter.info('rfchunt', 'stage6', `${spec.tool} completed (findings=${extracted.length})`);
               } catch (toolErr) {
                 const errMsg = toolErr.message || String(toolErr);
@@ -2929,6 +3630,12 @@ class DirectorDaemon {
                   findings: [],
                   error: errMsg,
                 });
+                const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
+                this._logVerbose(
+                  'stage6',
+                  `${toolOrdinal} ⚠️ ${spec.tool} ${isTimeout ? 'timed out' : 'error'} after ${sec}s: ${errMsg}`,
+                  cycleOptions
+                );
                 this.logRouter.warn('rfchunt', 'stage6', `${spec.tool} non-fatal ${isTimeout ? 'timeout' : 'error'}: ${errMsg}`);
               }
             }
@@ -2936,6 +3643,11 @@ class DirectorDaemon {
 
           const mergedStage6 = mergeToolFindingsNonNegating(stage6ToolRuns);
           const totalFindingsCount = mergedStage6.merged_findings.length;
+          this._logVerbose(
+            'ensemble_audit',
+            `Non-negating merge: raw=${mergedStage6.total_raw_findings} -> unique_merged=${mergedStage6.total_merged_findings}, tools_with_findings=${mergedStage6.tools_with_findings}, clean=${mergedStage6.tools_clean}, errored=${mergedStage6.tools_errored}`,
+            cycleOptions
+          );
           const toolsExecutedCount = toolsExecutedNames.length + (ensRes.status === 0 ? 1 : 0);
           const allExecNames = (ensRes.status === 0 ? ['rfc_hunt_swarm'] : []).concat(toolsExecutedNames);
 
@@ -2979,6 +3691,13 @@ class DirectorDaemon {
           stageRec.details = ensembleOutput;
         } else if (stage === 'qa_and_handoff') {
           let pocVerifications = [];
+          let artexCoverageRes = null;
+          let preStagingVerification = {
+            candidates_inspected: 0,
+            verification_ladders_count: 0,
+            evidence_verifiers_count: 0,
+            proof_oracles_count: 0,
+          };
           let synthResult = null;
           let qaResult = null;
           let checkDraftsResult = null;
@@ -2991,6 +3710,12 @@ class DirectorDaemon {
           let apiDraftsPosted = 0;
           let existingPortalIntentsCount = 0;
           let draftUrls = [];
+          let portalSyncResult = null;
+          let portalSavedCount = 0;
+          let portalSkippedNoiseCount = 0;
+          let portalSkippedDuplicateCount = 0;
+          let portalDraftsUrl = 'https://hackerone.com/bugs?view=draft&substates[]=editing';
+          let portalSavedDraftUrls = [];
           let visionFillResult = null;
           let handoffSpec = null;
           let reclaimResult = null;
@@ -3023,6 +3748,79 @@ class DirectorDaemon {
           }
           const mergedAll = mergeToolFindingsNonNegating(allToolRuns);
           const candidates = mergedAll.merged_findings;
+          this._logVerbose(
+            'qa_and_handoff',
+            `Stage 5 + Stage 6 -> ${candidates.length} unique candidates`,
+            cycleOptions
+          );
+
+          const logSynthSummary = (res) => {
+            if (!res || typeof res !== 'object') return;
+            const draftsArr = Array.isArray(res.staged_drafts)
+              ? res.staged_drafts
+              : (Array.isArray(res.drafts) ? res.drafts : []);
+            const triagedCnt = Number(res.triaged_count ?? res.triaged ?? candidates.length) || 0;
+            const noiseCnt = Number(res.filtered_noise_count ?? res.noise_filtered_count ?? 0) || 0;
+            const qaCnt = Number(res.qa_passed_count ?? 0) || 0;
+            const stgCnt = Number(
+              res.staged_count != null
+                ? res.staged_count
+                : draftsArr.filter((d) => d && (d.staged === true || d.json_path || d.out_path || d.staged_path)).length
+            ) || 0;
+            const zipCnt = Array.isArray(res.verification_zip_paths)
+              ? res.verification_zip_paths.length
+              : draftsArr.filter((d) => d && (d.attachment_zip_path || d.verification_zip_path)).length;
+            this._logVerbose(
+              'qa_and_handoff',
+              `Synthesizer summary: input=${candidates.length}, triaged=${triagedCnt}, noise_filtered=${noiseCnt}, qa_passed=${qaCnt}, staged=${stgCnt}, poc_zips=${zipCnt}${res.error ? `, warn=${res.error}` : ''}`,
+              cycleOptions
+            );
+            for (const d of draftsArr) {
+              if (!d || typeof d !== 'object') continue;
+              const zipBase = path.basename(String(d.attachment_zip_path || d.verification_zip_path || '')) || 'none';
+              this._logVerbose(
+                'qa_and_handoff',
+                `📄 Staged [${d.severity || d.severity_rating || 'unknown'}] ${d.title || 'Untitled'} (${d.cwe || d.weakness_cwe || 'CWE-?'}) | qa=${d.qa_status || 'n/a'} | verify=${d.verification_backend || 'none'}/${d.verification_status || 'n/a'} | zip=${zipBase}`,
+                cycleOptions
+              );
+            }
+            if (Array.isArray(res.rejected_reasons) && res.rejected_reasons.length > 0) {
+              const rejPreview = res.rejected_reasons
+                .slice(0, 5)
+                .map((r) => (typeof r === 'string' ? r : JSON.stringify(r)))
+                .join(' | ');
+              this._logVerbose('qa_and_handoff', `Filtered/rejected samples: ${rejPreview}`, cycleOptions);
+            }
+          };
+
+          const logPostReadySummary = (res) => {
+            if (!res || typeof res !== 'object') return;
+            if (res.error) {
+              this._logVerbose('qa_and_handoff', `⚠️ post_ready_drafts error: ${res.error}`, cycleOptions);
+              return;
+            }
+            const results = Array.isArray(res.results) ? res.results : [];
+            if (results.length === 0) {
+              this._logVerbose(
+                'qa_and_handoff',
+                `post_ready_drafts done: staged=${res.staged_count || 0}, existing_intents=${res.existing_portal_intents_count ?? res.existing_intents_count ?? 0}, auto_submitted=false`,
+                cycleOptions
+              );
+              return;
+            }
+            for (const r of results) {
+              if (!r || typeof r !== 'object') continue;
+              const intentPart = r.report_intent_id ? `, intent=#${r.report_intent_id}` : '';
+              const attachPart = Array.isArray(r.uploaded_attachments) && r.uploaded_attachments.length
+                ? `, attachments=[${r.uploaded_attachments.join(', ')}]`
+                : '';
+              this._logVerbose(
+                'qa_and_handoff',
+                `🚀 Portal draft (${r.program_handle || activeProgram}): status=${r.status || 'unknown'}${intentPart}${attachPart}, auto_submitted=false`,
+                cycleOptions
+              );
+            }
+          };
 
           const createVerificationZip = cycleOptions.createVerificationZip !== undefined
             ? Boolean(cycleOptions.createVerificationZip)
@@ -3052,7 +3850,7 @@ class DirectorDaemon {
                       cmd: cand.poc_cmd,
                       timeout_sec: 120,
                     },
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 130000 }
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 130000, quietMcpLog: mcpQuiet }
                   );
                   const transcript = typeof pocRes === 'string'
                     ? pocRes
@@ -3067,32 +3865,169 @@ class DirectorDaemon {
                 }
               }
 
+              // 7a-bis. Pre-staging formal & epistemic verification (non-negating monotonic enrichment)
+              artexCoverageRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt',
+                'artex_coverage_report',
+                {},
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+
+              const topVerifyCandidates = candidates.slice(0, 5);
+              preStagingVerification.candidates_inspected = topVerifyCandidates.length;
+              const logLean4QualityGate = (gateObj, contextLabel = '') => {
+                if (!gateObj || typeof gateObj !== 'object') return;
+                const gate = (gateObj.lean4_quality_gate && typeof gateObj.lean4_quality_gate === 'object')
+                  ? gateObj.lean4_quality_gate
+                  : (gateObj.passed !== undefined || gateObj.kernel_checked !== undefined ? gateObj : null);
+                if (!gate) return;
+                const passed = Boolean(gate.passed);
+                const kernelChecked = Boolean(gate.kernel_checked);
+                const reasons = Array.isArray(gate.reasons) ? gate.reasons.map(String) : [];
+                const suffixParts = [];
+                if (gate.theorem) suffixParts.push(`theorem=${gate.theorem}`);
+                if (contextLabel) suffixParts.push(`target=${contextLabel}`);
+                const suffix = suffixParts.length > 0 ? ` (${suffixParts.join(', ')})` : '';
+                this._logVerbose(
+                  'qa_and_handoff',
+                  `[qa_and_handoff] ⚖️ Lean 4 / lake quality gate: ${passed ? 'APPROVED' : 'REJECTED'} (kernel_checked=${Boolean(kernelChecked)}, reasons=[${reasons.join(', ')}])${suffix}`,
+                  cycleOptions
+                );
+              };
+
+              const s6LeanRes = ensembleOutput && ensembleOutput.mcp_tool_results && ensembleOutput.mcp_tool_results.bb_lean_formal_verify;
+              if (s6LeanRes && typeof s6LeanRes === 'object' && s6LeanRes.lean4_quality_gate) {
+                logLean4QualityGate(s6LeanRes.lean4_quality_gate, 'bb_lean_formal_verify');
+              }
+
+              for (const cand of topVerifyCandidates) {
+                if (signal.aborted) break;
+                if (!cand || typeof cand !== 'object') continue;
+
+                const ladderRes = await bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt',
+                  'plan_language_verification_ladder',
+                  { finding: cand, repo_path: activeTarget },
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                if (ladderRes && !ladderRes.error) {
+                  cand.verification_ladder = ladderRes.plan || ladderRes;
+                  preStagingVerification.verification_ladders_count++;
+                }
+
+                const evRes = await bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt',
+                  'run_evidence_verifier',
+                  { finding: cand, repo_path: activeTarget },
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
+                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                if (evRes && !evRes.error) {
+                  cand.evidence_verifier_result = evRes.result || evRes;
+                  preStagingVerification.evidence_verifiers_count++;
+                  // Monotonically attach verifier metadata without downgrading or dropping candidate
+                  if (evRes.annotated_finding && typeof evRes.annotated_finding === 'object') {
+                    for (const enrichKey of ['evidence_verifier', 'independent_oracle_id', 'verifier_counterexample']) {
+                      if (evRes.annotated_finding[enrichKey] !== undefined && cand[enrichKey] === undefined) {
+                        cand[enrichKey] = evRes.annotated_finding[enrichKey];
+                      }
+                    }
+                  }
+                }
+
+                const oracleSpec = mapCandidateToProofOracleSpec(cand);
+                if (oracleSpec) {
+                  const oracleRes = await bridge.invokeRfcHuntMcpToolAsync(
+                    'rfchunt',
+                    'run_mathematical_proof_oracle',
+                    {
+                      technique: oracleSpec.technique,
+                      template: oracleSpec.template,
+                      params: oracleSpec.params,
+                    },
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+                  ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                  if (oracleRes && !oracleRes.error) {
+                    cand.proof_oracle_result = oracleRes.result || oracleRes;
+                    if (oracleSpec.fromCandidateParams) {
+                      cand.proof_oracle_from_candidate_params = true;
+                    }
+                    preStagingVerification.proof_oracles_count++;
+                  }
+                }
+
+                const candLabel = String(cand.title || cand.rule_id || 'candidate').slice(0, 64);
+                const evStatus = cand.evidence_verifier_result && (cand.evidence_verifier_result.status || cand.evidence_verifier_result.epistemic_status);
+                const z3Status = cand.proof_oracle_result && cand.proof_oracle_result.status;
+                if (evStatus || z3Status) {
+                  this._logVerbose(
+                    'qa_and_handoff',
+                    `Candidate verify (${candLabel}): evidence_verifier=${evStatus || 'n/a'}, z3_oracle=${z3Status || 'skipped'}`,
+                    cycleOptions
+                  );
+                }
+                if (cand.lean4_quality_gate) {
+                  logLean4QualityGate(cand.lean4_quality_gate, candLabel);
+                }
+              }
+              this._logVerbose(
+                'qa_and_handoff',
+                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
+                cycleOptions
+              );
+
               // 7b. Synthesize structured HackerOne drafts & stage locally via bb_synthesize_and_stage_drafts
               const h1OutDir = path.join(rfchuntRoot, 'reports', 'hackerone');
-              synthResult = await bridge.invokeRfcHuntMcpToolAsync(
-                'rfchunt-bugbounty',
+              this._logVerbose(
+                'qa_and_handoff',
+                `▶ Starting bb_synthesize_and_stage_drafts (candidates=${candidates.length}, program=${activeProgram}, dryRun=false)...`,
+                cycleOptions
+              );
+              synthResult = await this._withHeartbeat(
+                'qa_and_handoff',
                 'bb_synthesize_and_stage_drafts',
-                {
-                  findings: candidates,
-                  program_handle: activeProgram,
-                  repo_path: activeTarget,
-                  out_dir: h1OutDir,
-                  max_drafts: 3,
-                  create_verification_zip: createVerificationZip,
-                  run_sandbox_verification: runSandboxVerification,
-                  dry_run: false,
-                },
-                {
-                  rfchuntRoot,
-                  pythonExecutable: pythonExe,
-                  lane: runSandboxVerification ? 'exec' : 'query',
-                  timeoutMs: runSandboxVerification ? 120000 : 60000,
+                () => bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt-bugbounty',
+                  'bb_synthesize_and_stage_drafts',
+                  {
+                    findings: candidates,
+                    program_handle: activeProgram,
+                    repo_path: activeTarget,
+                    out_dir: h1OutDir,
+                    max_drafts: 3,
+                    create_verification_zip: createVerificationZip,
+                    run_sandbox_verification: runSandboxVerification,
+                    dry_run: false,
+                  },
+                  {
+                    rfchuntRoot,
+                    pythonExecutable: pythonExe,
+                    lane: runSandboxVerification ? 'exec' : 'query',
+                    timeoutMs: runSandboxVerification ? 120000 : 60000,
+                    quietMcpLog: mcpQuiet,
+                  }
+                ).catch((e) => ({ error: e.message || String(e) })),
+                cycleOptions
+              );
+              logSynthSummary(synthResult);
+              if (synthResult && typeof synthResult === 'object') {
+                if (synthResult.lean4_quality_gate) {
+                  logLean4QualityGate(synthResult.lean4_quality_gate, 'bb_synthesize_and_stage_drafts');
                 }
-              ).catch((e) => ({ error: e.message || String(e) }));
+                if (Array.isArray(synthResult.lean4_quality_gates)) {
+                  for (const g of synthResult.lean4_quality_gates) {
+                    logLean4QualityGate(g, (g && g.title) || 'bb_synthesize_and_stage_drafts');
+                  }
+                }
+              }
 
               const synthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
                 ? synthResult.staged_drafts
                 : ((synthResult && Array.isArray(synthResult.drafts)) ? synthResult.drafts : []);
+              for (const sd of synthDrafts) {
+                if (sd && typeof sd === 'object' && sd.lean4_quality_gate) {
+                  logLean4QualityGate(sd.lean4_quality_gate, String(sd.title || 'staged_draft').slice(0, 64));
+                }
+              }
               filteredNoiseCount = Number(
                 (synthResult && (synthResult.filtered_noise_count ?? synthResult.noise_filtered_count)) ?? 0
               ) || 0;
@@ -3158,21 +4093,21 @@ class DirectorDaemon {
                   'rfchunt-bugbounty',
                   'bb_qa_drafts',
                   { snapshots: fallbackSnapshots, program: activeProgram, verify_sources: true },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
                 );
               } else if (mdFile && fs.existsSync(mdFile)) {
                 qaResult = await bridge.invokeRfcHuntMcpToolAsync(
                   'rfchunt-bugbounty',
                   'bb_qa_drafts',
                   { markdown_file: mdFile, program: activeProgram, verify_sources: true },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
                 );
               } else if (mdBody) {
                 qaResult = await bridge.invokeRfcHuntMcpToolAsync(
                   'rfchunt-bugbounty',
                   'bb_qa_drafts',
                   { markdown_body: mdBody, program: activeProgram, verify_sources: true },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000 }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
                 );
               }
 
@@ -3183,13 +4118,23 @@ class DirectorDaemon {
                 ) || 0;
                 qaPassedCount = Math.max(qaPassedCount, passedFromQa);
               }
+              this._logVerbose(
+                'qa_and_handoff',
+                `bb_qa_drafts outcome: passed=${qaPassedCount}, reports=${Array.isArray(qaResult && qaResult.reports) ? qaResult.reports.length : 0}${qaResult && qaResult.error ? `, warn=${qaResult.error}` : ''}`,
+                cycleOptions
+              );
 
               checkDraftsResult = await bridge.invokeRfcHuntMcpToolAsync(
                 'rfchunt-bugbounty',
                 'bb_check_drafts',
                 {},
-                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
               ).catch((e) => ({ error: e.message || String(e) }));
+              this._logVerbose(
+                'qa_and_handoff',
+                `bb_check_drafts outcome: ${checkDraftsResult && checkDraftsResult.error ? `warn=${checkDraftsResult.error}` : `ok (ready=${checkDraftsResult && checkDraftsResult.ready_count != null ? checkDraftsResult.ready_count : (checkDraftsResult && Array.isArray(checkDraftsResult.drafts) ? checkDraftsResult.drafts.length : 'checked')})`}`,
+                cycleOptions
+              );
 
               // Fallback local staging via bb_stage_hackerone_draft if synthesizer didn't already stage verified PoC candidates
               if (!stagedDraftPath) {
@@ -3217,7 +4162,7 @@ class DirectorDaemon {
                       create_verification_zip: createVerificationZip,
                       out_path: outDraftPath,
                     },
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
                   );
                   stagedDraftResults.push(stRes);
                   stagedCount++;
@@ -3226,12 +4171,23 @@ class DirectorDaemon {
               }
 
               // 7d. Automatically post unsubmitted Drafts to HackerOne Portal via API (unconditionally api_draft, auto_submitted=false)
-              postReadyResult = await bridge.invokeRfcHuntMcpToolAsync(
-                'rfchunt',
+              this._logVerbose(
+                'qa_and_handoff',
+                '▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=5, dryRun=false, auto_submitted=false)...',
+                cycleOptions
+              );
+              postReadyResult = await this._withHeartbeat(
+                'qa_and_handoff',
                 'post_ready_drafts',
-                { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: false, output_dir: 'reports' },
-                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000 }
-              ).catch((e) => ({ error: e.message || String(e) }));
+                () => bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt',
+                  'post_ready_drafts',
+                  { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: false, output_dir: 'reports' },
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000, quietMcpLog: mcpQuiet }
+                ).catch((e) => ({ error: e.message || String(e) })),
+                cycleOptions
+              );
+              logPostReadySummary(postReadyResult);
 
               const postResults = (postReadyResult && Array.isArray(postReadyResult.results)) ? postReadyResult.results : [];
               const topDraftUrls = (postReadyResult && Array.isArray(postReadyResult.draft_urls)) ? postReadyResult.draft_urls : [];
@@ -3271,56 +4227,120 @@ class DirectorDaemon {
                   staged_draft_path: stagedDraftPath || undefined,
                   existing_draft_url: draftUrls[0] || hackeroneUrl,
                 },
-                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
               );
 
-              // 7e. Non-destructive Chrome draft pre-fill when CDP :9222 is live (NEVER clicks Submit)
-              if (stagedDraftPath || draftUrls.length > 0) {
-                const cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
-                if (cdpProbe.ok) {
-                  const targetDraftUrl = draftUrls[0]
-                    || (activeProgram !== 'generic' ? `https://hackerone.com/${encodeURIComponent(activeProgram)}/reports/new` : hackeroneUrl);
-                  try {
-                    const fillResp = await postLoopbackJson(
-                      '/api/rfchunt/hackerone-vision',
-                      {
-                        url: targetDraftUrl,
-                        action: 'stage_draft',
-                        staged_draft_path: stagedDraftPath || undefined,
-                        fill_draft_fields: true,
-                        use_vision: cycleOptions.useVision !== undefined ? Boolean(cycleOptions.useVision) : (this.defaultConfig.useVision !== false),
-                        live_cdp: true,
-                        cdp_port: this.cdpPort,
-                      },
-                      this.serverPort,
-                      60000
-                    );
-                    visionFillResult = fillResp.data || null;
-                    const liveFill = (visionFillResult && visionFillResult.live_cdp_result) || visionFillResult || {};
-                    const fillVa = (liveFill && liveFill.vision_analysis) || (visionFillResult && visionFillResult.vision_analysis) || null;
-                    const fillChallengeText = `${liveFill.challenge_type || ''} ${liveFill.pause_reason || ''} ${(fillVa && fillVa.visual_challenge_reason) || ''}`;
-                    if (
-                      liveFill.hitl_paused ||
-                      (visionFillResult && visionFillResult.hitl_paused) ||
-                      (fillVa && fillVa.visual_challenge_detected) ||
-                      /(?:turnstile|captcha|2fa|two[- ]?factor|otp|login|sign\s*in)/i.test(fillChallengeText)
-                    ) {
-                      hitlTriggered = true;
-                      const fillReason = liveFill.pause_reason || (fillVa && fillVa.visual_challenge_reason) || liveFill.challenge_type || 'CAPTCHA / Turnstile / 2FA / Login gate during Chrome draft pre-fill';
-                      this._transitionState('paused_hitl', {
-                        current_stage: 'qa_and_handoff',
-                        hitl_pause_reason: fillReason,
-                        next_tick_at: null,
-                      });
-                      this.logRouter.warn('director', 'hitl', `Director paused at Stage 7e browser draft fill gate: ${fillReason}`);
-                      if (typeof this.options.onHitlPause === 'function') {
-                        try { this.options.onHitlPause(fillReason, visionFillResult); } catch (_) {}
-                      }
-                    }
-                  } catch (fillErr) {
-                    visionFillResult = { error: fillErr.message || String(fillErr) };
+              // 7e. Portal-visible saved drafts sync via bb_save_portal_drafts when Chrome CDP is live (Draft-Only HITL, NEVER clicks Submit)
+              const cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
+              const stagedDraftPathsList = Array.from(new Set(
+                []
+                  .concat(stagedDraftPath ? [stagedDraftPath] : [])
+                  .concat(synthDrafts.map((d) => d && (d.json_path || d.out_path || d.staged_path)))
+                  .concat(stagedDraftResults.map((r) => r && (r.out_path || r.draft_path || r.json_path)))
+                  .filter(Boolean)
+                  .map((p) => String(p).trim())
+              ));
+
+              if (cdpProbe.ok) {
+                const savePortalArgs = {
+                  reports_dir: path.join(rfchuntRoot, 'reports'),
+                  cdp_url: `http://127.0.0.1:${this.cdpPort}`,
+                  include_api_intents: true,
+                  max_drafts: 5,
+                  verify_in_portal: true,
+                  dry_run: false,
+                };
+                if (activeProgram && activeProgram !== 'generic') {
+                  savePortalArgs.program_handle = activeProgram;
+                }
+                if (stagedDraftPathsList.length > 0) {
+                  savePortalArgs.staged_draft_paths = stagedDraftPathsList;
+                }
+
+                this._logVerbose(
+                  'qa_and_handoff',
+                  `▶ Starting Stage 7e bb_save_portal_drafts (cdp=http://127.0.0.1:${this.cdpPort}, local_staged=${stagedDraftPathsList.length}, include_api_intents=true, auto_submitted=false)...`,
+                  cycleOptions
+                );
+                portalSyncResult = await this._withHeartbeat(
+                  'qa_and_handoff',
+                  'bb_save_portal_drafts',
+                  () => bridge.invokeRfcHuntMcpToolAsync(
+                    'rfchunt-bugbounty',
+                    'bb_save_portal_drafts',
+                    savePortalArgs,
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 240000, quietMcpLog: mcpQuiet }
+                  ).catch((e) => ({ error: e.message || String(e), auto_submitted: false })),
+                  cycleOptions
+                );
+                visionFillResult = portalSyncResult;
+
+                const portalResultsArr = (portalSyncResult && Array.isArray(portalSyncResult.results))
+                  ? portalSyncResult.results
+                  : [];
+                portalSavedCount = Number((portalSyncResult && portalSyncResult.saved_count) ?? 0) || 0;
+                portalSkippedNoiseCount = Number((portalSyncResult && portalSyncResult.skipped_noise_count) ?? 0) || 0;
+                portalSkippedDuplicateCount = Number((portalSyncResult && portalSyncResult.skipped_duplicate_count) ?? 0) || 0;
+                if (portalSyncResult && portalSyncResult.portal_drafts_url) {
+                  portalDraftsUrl = String(portalSyncResult.portal_drafts_url);
+                }
+                const portalIds = Array.from(new Set(
+                  []
+                    .concat(portalSyncResult && (portalSyncResult.portal_report_id || portalSyncResult.remote_report_id) ? [portalSyncResult.portal_report_id || portalSyncResult.remote_report_id] : [])
+                    .concat(portalResultsArr.map((r) => r && (r.portal_report_id || r.remote_report_id)))
+                    .filter(Boolean)
+                    .map(String)
+                ));
+                portalSavedDraftUrls = Array.from(new Set(
+                  []
+                    .concat(portalSyncResult && portalSyncResult.portal_draft_url ? [portalSyncResult.portal_draft_url] : [])
+                    .concat(portalResultsArr.map((r) => r && r.portal_draft_url))
+                    .filter(Boolean)
+                    .map(String)
+                ));
+                draftUrls = Array.from(new Set(draftUrls.concat(portalSavedDraftUrls)));
+
+                if (
+                  portalSyncResult &&
+                  (portalSyncResult.hitl_paused === true || portalSyncResult.status === 'paused_hitl')
+                ) {
+                  hitlTriggered = true;
+                  const portalPauseReason = String(
+                    portalSyncResult.pause_reason ||
+                    portalSyncResult.challenge_type ||
+                    'CAPTCHA / Turnstile / 2FA / Login gate during Stage 7e portal draft save'
+                  );
+                  this._transitionState('paused_hitl', {
+                    current_stage: 'qa_and_handoff',
+                    hitl_pause_reason: portalPauseReason,
+                    next_tick_at: null,
+                  });
+                  this.logRouter.warn('director', 'hitl', `Director paused at Stage 7e portal draft save gate: ${portalPauseReason}`);
+                  if (typeof this.options.onHitlPause === 'function') {
+                    try { this.options.onHitlPause(portalPauseReason, portalSyncResult); } catch (_) {}
                   }
                 }
+
+                const idPreview = portalIds.length > 0 ? portalIds.join(',') : 'none';
+                const urlPreview = portalSavedDraftUrls.length > 0 ? portalSavedDraftUrls[0] : portalDraftsUrl;
+                this._logVerbose(
+                  'qa_and_handoff',
+                  `Stage 7e bb_save_portal_drafts: ${portalSyncResult && portalSyncResult.error ? `warn=${portalSyncResult.error}, ` : ''}saved_count=${portalSavedCount}, portal_report_id=${idPreview}, portal_draft_url=${urlPreview}, skipped_noise_count=${portalSkippedNoiseCount}, skipped_duplicate_count=${portalSkippedDuplicateCount}, auto_submitted=false`,
+                  cycleOptions
+                );
+                const advisory508128 = (portalSyncResult && (portalSyncResult.blocked_508128_advisory || portalSyncResult.advisory_508128 || portalSyncResult.intent_508128_advisory)) ||
+                  ((Array.isArray(portalSyncResult && portalSyncResult.warnings) ? portalSyncResult.warnings : [])
+                    .find((w) => String(w || '').includes('508128'))) ||
+                  '';
+                if (advisory508128) {
+                  this._logVerbose('qa_and_handoff', `⚠️ #508128 Advisory: ${advisory508128}`, cycleOptions);
+                }
+              } else {
+                this._logVerbose(
+                  'qa_and_handoff',
+                  `Chrome CDP :${this.cdpPort} offline — skipped Stage 7e bb_save_portal_drafts (API drafts & staged JSON preserved)`,
+                  cycleOptions
+                );
               }
 
               // 7f. Memory reclaim (best-effort)
@@ -3328,43 +4348,101 @@ class DirectorDaemon {
                 'rfchunt',
                 'reclaim_runtime_memory',
                 { entering_cooldown: true, dry_run: false, output_dir: 'reports' },
-                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
               ).catch((e) => ({ error: e.message || String(e) }));
+              this._logVerbose(
+                'qa_and_handoff',
+                `reclaim_runtime_memory: ${reclaimResult && reclaimResult.error ? `warn=${reclaimResult.error}` : (reclaimResult && reclaimResult.status ? reclaimResult.status : 'ok')}`,
+                cycleOptions
+              );
             } catch (hErr) {
               handoffErr = hErr.message || String(hErr);
             }
           } else {
             // dryRun: safely preview synthesis, post_ready_drafts & reclaim_runtime_memory with dry_run=true
-            synthResult = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt-bugbounty',
+            this._logVerbose(
+              'qa_and_handoff',
+              `▶ Starting bb_synthesize_and_stage_drafts (candidates=${candidates.length}, program=${activeProgram}, dryRun=true)...`,
+              cycleOptions
+            );
+            synthResult = await this._withHeartbeat(
+              'qa_and_handoff',
               'bb_synthesize_and_stage_drafts',
-              {
-                findings: candidates,
-                program_handle: activeProgram,
-                repo_path: activeTarget,
-                out_dir: path.join(rfchuntRoot, 'reports', 'hackerone'),
-                max_drafts: 3,
-                create_verification_zip: createVerificationZip,
-                run_sandbox_verification: runSandboxVerification,
-                dry_run: true,
-              },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000 }
-            ).catch((e) => ({ error: e.message || String(e) }));
-            postReadyResult = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt',
+              () => bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt-bugbounty',
+                'bb_synthesize_and_stage_drafts',
+                {
+                  findings: candidates,
+                  program_handle: activeProgram,
+                  repo_path: activeTarget,
+                  out_dir: path.join(rfchuntRoot, 'reports', 'hackerone'),
+                  max_drafts: 3,
+                  create_verification_zip: createVerificationZip,
+                  run_sandbox_verification: runSandboxVerification,
+                  dry_run: true,
+                },
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000, quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e) })),
+              cycleOptions
+            );
+            logSynthSummary(synthResult);
+            this._logVerbose(
+              'qa_and_handoff',
+              '▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=5, dryRun=true, auto_submitted=false)...',
+              cycleOptions
+            );
+            postReadyResult = await this._withHeartbeat(
+              'qa_and_handoff',
               'post_ready_drafts',
-              { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: true, output_dir: 'reports' },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000 }
-            ).catch((e) => ({ error: e.message || String(e) }));
+              () => bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt',
+                'post_ready_drafts',
+                { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: true, output_dir: 'reports' },
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000, quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e) })),
+              cycleOptions
+            );
+            logPostReadySummary(postReadyResult);
             existingPortalIntentsCount = Number(
               (postReadyResult && (postReadyResult.existing_portal_intents_count ?? postReadyResult.existing_intents_count)) ?? 0
             ) || 0;
+            portalSyncResult = await bridge.invokeRfcHuntMcpToolAsync(
+              'rfchunt-bugbounty',
+              'bb_save_portal_drafts',
+              Object.assign(
+                {
+                  reports_dir: path.join(rfchuntRoot, 'reports'),
+                  cdp_url: `http://127.0.0.1:${this.cdpPort}`,
+                  include_api_intents: true,
+                  max_drafts: 5,
+                  verify_in_portal: true,
+                  dry_run: true,
+                },
+                activeProgram && activeProgram !== 'generic' ? { program_handle: activeProgram } : {}
+              ),
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+            ).catch((e) => ({ error: e.message || String(e), auto_submitted: false }));
+            portalSkippedNoiseCount = Number((portalSyncResult && portalSyncResult.skipped_noise_count) ?? 0) || 0;
+            portalSkippedDuplicateCount = Number((portalSyncResult && portalSyncResult.skipped_duplicate_count) ?? 0) || 0;
+            if (portalSyncResult && portalSyncResult.portal_drafts_url) {
+              portalDraftsUrl = String(portalSyncResult.portal_drafts_url);
+            }
+            this._logVerbose(
+              'qa_and_handoff',
+              `Stage 7e preview (dryRun=true): cdp=http://127.0.0.1:${this.cdpPort}, skipped_noise_count=${portalSkippedNoiseCount}, skipped_duplicate_count=${portalSkippedDuplicateCount}, auto_submitted=false`,
+              cycleOptions
+            );
             reclaimResult = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'reclaim_runtime_memory',
               { entering_cooldown: true, dry_run: true, output_dir: 'reports' },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000 }
+              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e) }));
+            this._logVerbose(
+              'qa_and_handoff',
+              `reclaim_runtime_memory: ${reclaimResult && reclaimResult.error ? `warn=${reclaimResult.error}` : (reclaimResult && reclaimResult.status ? reclaimResult.status : 'ok')}`,
+              cycleOptions
+            );
           }
 
           const readyExists = fs.existsSync(paths.readyMd);
@@ -3406,6 +4484,11 @@ class DirectorDaemon {
           this.state.verification_zip_count = verificationZipPaths.length;
           this.state.verification_zip_paths = verificationZipPaths;
           this.state.uploaded_attachments_count = uploadedAttachmentsCount;
+          this.state.portal_saved_count = portalSavedCount;
+          this.state.portal_skipped_noise_count = portalSkippedNoiseCount;
+          this.state.portal_skipped_duplicate_count = portalSkippedDuplicateCount;
+          this.state.portal_drafts_url = portalDraftsUrl;
+          this.state.portal_saved_draft_urls = portalSavedDraftUrls;
           summary.ready_md_exists = readyExists;
           summary.ready_drafts_count = readyDraftsCount;
           summary.qa_passed_count = qaPassedCount;
@@ -3417,12 +4500,19 @@ class DirectorDaemon {
           summary.verification_zip_count = verificationZipPaths.length;
           summary.verification_zip_paths = verificationZipPaths;
           summary.uploaded_attachments_count = uploadedAttachmentsCount;
+          summary.portal_saved_count = portalSavedCount;
+          summary.portal_skipped_noise_count = portalSkippedNoiseCount;
+          summary.portal_skipped_duplicate_count = portalSkippedDuplicateCount;
+          summary.portal_drafts_url = portalDraftsUrl;
+          summary.portal_saved_draft_urls = portalSavedDraftUrls;
           summary.ready_md_preview = readyPreview;
 
           stageRec.status = hitlTriggered ? 'paused_hitl' : (handoffErr ? 'partial' : (dryRun ? 'dry_run' : 'ok'));
-          stageRec.key_output = `synthesized_qa_passed=${qaPassedCount}, staged=${stagedCount}, noise_filtered=${filteredNoiseCount}, api_drafts_posted=${apiDraftsPosted}, portal_intents=${existingPortalIntentsCount}, poc_zips=${verificationZipPaths.length}, api_attachments=${uploadedAttachmentsCount}, ready_drafts=${readyDraftsCount}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
+          stageRec.key_output = `synthesized_qa_passed=${qaPassedCount}, staged=${stagedCount}, noise_filtered=${filteredNoiseCount}, api_drafts_posted=${apiDraftsPosted}, portal_intents=${existingPortalIntentsCount}, portal_saved=${portalSavedCount}, poc_zips=${verificationZipPaths.length}, api_attachments=${uploadedAttachmentsCount}, ready_drafts=${readyDraftsCount}, READY_TO_CLICK_SUBMIT=${readyExists ? 'present' : 'absent'}${handoffErr ? `, warn=${handoffErr}` : ''}`;
           stageRec.details = {
             poc_verifications: pocVerifications,
+            artex_coverage_report: artexCoverageRes,
+            pre_staging_verification: preStagingVerification,
             synthesize_and_stage: synthResult,
             qa_passed_count: qaPassedCount,
             staged_count: stagedCount,
@@ -3438,6 +4528,12 @@ class DirectorDaemon {
             post_ready_drafts: postReadyResult,
             api_drafts_posted: apiDraftsPosted,
             existing_portal_intents_count: existingPortalIntentsCount,
+            portal_sync: portalSyncResult,
+            portal_saved_count: portalSavedCount,
+            portal_skipped_noise_count: portalSkippedNoiseCount,
+            portal_skipped_duplicate_count: portalSkippedDuplicateCount,
+            portal_drafts_url: portalDraftsUrl,
+            portal_saved_draft_urls: portalSavedDraftUrls,
             unread_notifications_count: summary.unread_notifications_count,
             needs_action_reports_count: summary.needs_action_reports_count,
             gateway_vpn_required: summary.gateway_vpn_required,
@@ -3485,6 +4581,9 @@ class DirectorDaemon {
       if (hitlTriggered) {
         break;
       }
+    }
+    } finally {
+      this._currentCycleVerbose = prevCycleVerbose;
     }
 
     if (this._activeAbortController === abortController) {
@@ -3557,6 +4656,12 @@ class DirectorDaemon {
     await this._stopControlServer();
     if (this._ownsLogRouter && this.logRouter) {
       this.logRouter.dispose();
+      try {
+        const bridge = this._getBridge();
+        if (bridge && typeof bridge.getBridgeLogRouter === 'function' && typeof bridge.setBridgeLogRouter === 'function' && bridge.getBridgeLogRouter() === this.logRouter) {
+          bridge.setBridgeLogRouter(null);
+        }
+      } catch (_) {}
     }
   }
 }
@@ -3608,6 +4713,7 @@ if (require.main === module) {
       runSandboxVerification: !args['no-sandbox'],
       useVision: !args['no-vision'],
       autoLaunchBrowser: Boolean(args['auto-launch'] || args['auto-launch-browser']),
+      verbose: args.quiet ? false : (args.verbose !== undefined ? Boolean(args.verbose) : true),
       stages: typeof args.stages === 'string' ? args.stages : undefined,
       hackeroneUrl: typeof args['hackerone-url'] === 'string' ? args['hackerone-url'] : undefined,
     };
@@ -3686,6 +4792,7 @@ module.exports = {
   inspectTargetCapabilities,
   selectToolsForProgramAndSurface,
   mergeToolFindingsNonNegating,
+  mapCandidateToProofOracleSpec,
   inferProgramFromRepoDir,
   classifyProgramBountyTier,
   DirectorDaemon,

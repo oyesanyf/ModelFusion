@@ -468,7 +468,7 @@ def submit_single_file(file_path: Path, args: argparse.Namespace) -> dict:
         return tier1_res
 
     # Tier 2: Browser Automation
-    tier2_res = try_tier2_browser_automation(payload, file_path, args.dry_run, args.quiet, args.headless)
+    tier2_res = try_tier2_browser_automation(payload, file_path, args.dry_run, args.quiet, headless=(args.headless or args.no_launch))
     if tier2_res:
         return tier2_res
 

@@ -4937,6 +4937,14 @@ struct Args {
     #[arg(long, help = "Auto-launch HugOS Browser with CDP in --rfchunt-director")]
     rfchunt_director_auto_launch: bool,
 
+    /// Suppress verbose live logging in ModelFusion Director (--quiet)
+    #[arg(long, help = "Suppress verbose live logging in ModelFusion Director (--quiet)")]
+    rfchunt_director_quiet: bool,
+
+    /// Enable verbose live logging in ModelFusion Director (--verbose, default)
+    #[arg(long, help = "Enable verbose live logging in ModelFusion Director (--verbose, default)")]
+    rfchunt_director_verbose: bool,
+
     #[arg(long, default_value = "hybrid", help = "Decision model mode: hybrid, local, cloud, or fast")]
     decision_mode: String,
 
@@ -6539,6 +6547,7 @@ pub fn validate_rfchunt_director_payload(
         ("run_sandbox_verification", "runSandboxVerification"),
         ("auto_launch_browser", "autoLaunchBrowser"),
         ("use_vision", "useVision"),
+        ("verbose", "verbose"),
     ] {
         if let Some(val) = payload.get(snake_key).or_else(|| payload.get(camel_key)) {
             if val.is_null() {
@@ -6557,6 +6566,27 @@ pub fn validate_rfchunt_director_payload(
                 }
             } else {
                 return Err((400, format!("Invalid {}: expected boolean", snake_key)));
+            }
+        }
+    }
+
+    if !out.contains_key("verbose") {
+        if let Some(q_val) = payload.get("quiet") {
+            if !q_val.is_null() {
+                if let Some(b) = q_val.as_bool() {
+                    out.insert("verbose".to_string(), serde_json::Value::Bool(!b));
+                } else if let Some(s) = q_val.as_str() {
+                    let low = s.trim().to_ascii_lowercase();
+                    if low == "true" || low == "1" {
+                        out.insert("verbose".to_string(), serde_json::Value::Bool(false));
+                    } else if low == "false" || low == "0" {
+                        out.insert("verbose".to_string(), serde_json::Value::Bool(true));
+                    } else {
+                        return Err((400, "Invalid quiet: expected boolean".to_string()));
+                    }
+                } else {
+                    return Err((400, "Invalid quiet: expected boolean".to_string()));
+                }
             }
         }
     }
@@ -6958,6 +6988,9 @@ pub async fn run_rfchunt_director_action_ex(
         }
         if normalized.get("auto_launch_browser").and_then(|v| v.as_bool()) == Some(true) {
             extra_args.push("--auto-launch".to_string());
+        }
+        if normalized.get("verbose").and_then(|v| v.as_bool()) == Some(false) {
+            extra_args.push("--quiet".to_string());
         }
         if let Some(stages_val) = normalized.get("stages") {
             if let Some(arr) = stages_val.as_array() {
@@ -8812,6 +8845,12 @@ where
                 } else if tok == "--auto-launch" || tok == "--auto-launch-browser" {
                     normalized.push("--rfchunt-director-auto-launch".to_string());
                     i += 1;
+                } else if tok == "--quiet" {
+                    normalized.push("--rfchunt-director-quiet".to_string());
+                    i += 1;
+                } else if tok == "--verbose" {
+                    normalized.push("--rfchunt-director-verbose".to_string());
+                    i += 1;
                 } else if tok == "--dry-run" {
                     normalized.push("--rfchunt-dry-run".to_string());
                     i += 1;
@@ -10610,6 +10649,11 @@ async fn run(args: Args) -> Result<()> {
             }
             if args.rfchunt_director_auto_launch {
                 obj.insert("auto_launch_browser".to_string(), serde_json::json!(true));
+            }
+            if args.rfchunt_director_quiet {
+                obj.insert("verbose".to_string(), serde_json::json!(false));
+            } else if args.rfchunt_director_verbose {
+                obj.insert("verbose".to_string(), serde_json::json!(true));
             }
         }
         match run_rfchunt_director_action_ex(payload, true).await {
@@ -31193,6 +31237,14 @@ public class Pr {
         assert!(p_dir.windows(2).any(|w| w == ["--rfchunt-target", "."]));
         assert!(p_dir.windows(2).any(|w| w == ["--rfchunt-proxy", "none"]));
         assert!(p_dir.windows(2).any(|w| w == ["--rfchunt-director-interval", "30"]));
+
+        let p_dir_quiet = super::preprocess_cli_args(vec![
+            "cli.exe".to_string(),
+            "@director".to_string(),
+            "start".to_string(),
+            "--quiet".to_string(),
+        ]);
+        assert!(p_dir_quiet.contains(&"--rfchunt-director-quiet".to_string()));
     }
 
     #[test]
@@ -31292,6 +31344,20 @@ public class Pr {
         assert_eq!(camel_valid["include_vdp"], false);
         assert_eq!(camel_valid["create_verification_zip"], true);
         assert_eq!(camel_valid["run_sandbox_verification"], true);
+
+        let verbose_valid = super::validate_rfchunt_director_payload(&serde_json::json!({
+            "action": "start_247",
+            "verbose": false
+        }))
+        .expect("verbose boolean must be preserved");
+        assert_eq!(verbose_valid["verbose"], false);
+
+        let quiet_valid = super::validate_rfchunt_director_payload(&serde_json::json!({
+            "action": "run_once",
+            "quiet": true
+        }))
+        .expect("quiet boolean must normalize to verbose=false");
+        assert_eq!(quiet_valid["verbose"], false);
 
         assert_eq!(
             super::validate_rfchunt_director_payload(&serde_json::json!({ "action": "submit_approved_draft" }))
