@@ -173,7 +173,7 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
             if x.get("id") == "hugos.director"
             for c in x.get("commands", [])
         }
-        expected_dir_cmds = {"run", "start", "pause", "resume", "stop", "plan", "status"}
+        expected_dir_cmds = {"run", "start", "pause", "resume", "stop", "plan", "status", "sync-drafts"}
         assert dir_cmds == expected_dir_cmds, f"Unexpected commands on hugos.director: {dir_cmds}"
         agent_cmds = {
             c["name"]
