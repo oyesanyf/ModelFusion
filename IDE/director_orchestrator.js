@@ -465,7 +465,7 @@ function inspectTargetCapabilities(targetDir) {
   const skipDirs = new Set(['.git', 'node_modules', 'target', 'dist', 'build', '.venv', 'venv', '__pycache__']);
   const queue = [{ dir: targetDir, depth: 0 }];
   let visited = 0;
-  while (queue.length > 0 && visited < 400) {
+  while (queue.length > 0 && visited < 2500) {
     const cur = queue.shift();
     let entries;
     try {
@@ -475,7 +475,7 @@ function inspectTargetCapabilities(targetDir) {
     }
     for (const ent of entries) {
       visited++;
-      if (visited > 400) break;
+      if (visited > 2500) break;
       const name = ent.name || '';
       const lower = name.toLowerCase();
       const fullPath = path.join(cur.dir, name);
@@ -487,7 +487,7 @@ function inspectTargetCapabilities(targetDir) {
           continue;
         }
         if (lower === 'skills') caps.hasSkillFiles = true;
-        if (cur.depth < 3) {
+        if (cur.depth < 6) {
           queue.push({ dir: fullPath, depth: cur.depth + 1 });
         }
       } else {
@@ -528,6 +528,113 @@ function inspectTargetCapabilities(targetDir) {
   caps.scopePaths.sort((a, b) => a.localeCompare(b));
   return caps;
 }
+
+const MCP_NON_STAGE6_TOOL_CATALOG = Object.freeze({
+  // other_stage (27): executed in Stages 1-5 or Stage 7
+  'rfchunt.autonomous_24x7_status': { category: 'other_stage', reason: 'stage1:preflight health and violation breaker status' },
+  'rfchunt.get_replicator_containment_posture': { category: 'other_stage', reason: 'stage1:preflight Job Object containment posture check' },
+  'rfchunt.art_rl_status': { category: 'other_stage', reason: 'stage1:preflight ART RL training tier check' },
+  'rfchunt.raptor_status': { category: 'other_stage', reason: 'stage1:preflight RAPTOR engine availability check' },
+  'rfchunt.get_database_stats': { category: 'other_stage', reason: 'stage1:preflight RFC/probe SQLite stats check' },
+  'rfchunt.android_studio_status': { category: 'other_stage', reason: 'stage1:preflight Android SDK/ADB readiness check' },
+  'rfchunt.rfchunt_provision_tools': { category: 'other_stage', reason: 'stage1:preflight tool provisioning audit' },
+  'rfchunt.art_sync_gmail_hackerone_rl': { category: 'other_stage', reason: 'stage2:gmail_rl_sync read-only inbox & RoE sync' },
+  'rfchunt-bugbounty.bb_sync_public_directory': { category: 'other_stage', reason: 'stage4:program_rank HackerOne public directory sync' },
+  'rfchunt-bugbounty.bb_rank_programs': { category: 'other_stage', reason: 'stage4:program_rank program ranking' },
+  'rfchunt.compute_quant_bounty_economics': { category: 'other_stage', reason: 'stage4:program_rank quant EV scoring' },
+  'rfchunt.pick_signal_recovery_tickets': { category: 'other_stage', reason: 'stage4:program_rank signal recovery ticket selection' },
+  'rfchunt.replenish_hunt_queue': { category: 'other_stage', reason: 'stage4:program_rank hunt queue replenishment' },
+  'rfchunt-bugbounty.bb_freshness_watch': { category: 'other_stage', reason: 'stage4:program_rank fresh commit watcher' },
+  'rfchunt-bugbounty.bb_score_fresh_commits': { category: 'other_stage', reason: 'stage4:program_rank fresh commit scoring' },
+  'rfchunt-bugbounty.bb_run_fast_ooda': { category: 'other_stage', reason: 'stage5:fast_ooda pre-ensemble OODA triage' },
+  'rfchunt-bugbounty.bb_run_linux_poc': { category: 'other_stage', reason: 'stage7:qa_and_handoff sandboxed PoC verification' },
+  'rfchunt.artex_coverage_report': { category: 'other_stage', reason: 'stage7:qa_and_handoff ARTEX coverage verification' },
+  'rfchunt.plan_language_verification_ladder': { category: 'other_stage', reason: 'stage7:qa_and_handoff per-candidate verification ladder' },
+  'rfchunt.run_evidence_verifier': { category: 'other_stage', reason: 'stage7:qa_and_handoff epistemic evidence verifier' },
+  'rfchunt.run_mathematical_proof_oracle': { category: 'other_stage', reason: 'stage7:qa_and_handoff Z3 mathematical proof oracle' },
+  'rfchunt-bugbounty.bb_qa_drafts': { category: 'other_stage', reason: 'stage7:qa_and_handoff signal-protection draft QA' },
+  'rfchunt-bugbounty.bb_check_drafts': { category: 'other_stage', reason: 'stage7:qa_and_handoff HackerOne draft checker' },
+  'rfchunt-bugbounty.bb_stage_hackerone_draft': { category: 'other_stage', reason: 'stage7:qa_and_handoff Draft-Only local draft stager' },
+  'rfchunt.post_ready_drafts': { category: 'other_stage', reason: 'stage7:qa_and_handoff api_draft poster (auto_submitted=false)' },
+  'rfchunt-bugbounty.bb_browser_handoff_spec': { category: 'other_stage', reason: 'stage7:qa_and_handoff HITL browser handoff spec' },
+  'rfchunt.reclaim_runtime_memory': { category: 'other_stage', reason: 'stage7:qa_and_handoff cooldown memory reclamation' },
+
+  // alias_or_subset (17): mirrors or strict subsets covered by primary Stage 4/5/6/7 tools
+  'rfchunt.analyze_js_bundles': { category: 'alias_or_subset', reason: 'Mirrored by rfchunt-bugbounty.bb_analyze_js_bundles (also Attempt 3 fallback alias)' },
+  'rfchunt.monitor_js_bundle_delta': { category: 'alias_or_subset', reason: 'Mirrored by rfchunt-bugbounty.bb_monitor_js_bundle_delta in Stage 6' },
+  'rfchunt.mantis_scan': { category: 'alias_or_subset', reason: 'Subset/Attempt 3 fallback alias of rfchunt.mantis_scan_all' },
+  'rfchunt.run_all_scans': { category: 'alias_or_subset', reason: 'Broad wrapper superseded by individual Stage 6 tools + rfchunt.run_ensemble_scan' },
+  'rfchunt-bugbounty.bb_run_all_scan': { category: 'alias_or_subset', reason: 'Bug-bounty mirror of run_all_scans superseded by individual Stage 6 tools' },
+  'rfchunt.run_arxiv_ai_security_detectors': { category: 'alias_or_subset', reason: 'Strict subset of rfchunt.run_all_arxiv_research_detectors' },
+  'rfchunt.run_arxiv_appsec_code_detectors': { category: 'alias_or_subset', reason: 'Strict subset of rfchunt.run_all_arxiv_research_detectors' },
+  'rfchunt.run_fast_ooda': { category: 'alias_or_subset', reason: 'Mirrored by stage5 rfchunt-bugbounty.bb_run_fast_ooda' },
+  'rfchunt.rank_bounty_programs': { category: 'alias_or_subset', reason: 'Mirrored by stage4 rfchunt-bugbounty.bb_rank_programs' },
+  'rfchunt.sync_hackerone_directory': { category: 'alias_or_subset', reason: 'Mirrored by stage4 rfchunt-bugbounty.bb_sync_public_directory' },
+  'rfchunt.score_fresh_commits': { category: 'alias_or_subset', reason: 'Mirrored by stage4 rfchunt-bugbounty.bb_score_fresh_commits' },
+  'rfchunt.qa_bounty_drafts': { category: 'alias_or_subset', reason: 'Mirrored by stage7 rfchunt-bugbounty.bb_qa_drafts' },
+  'rfchunt.check_bounty_drafts': { category: 'alias_or_subset', reason: 'Mirrored by stage7 rfchunt-bugbounty.bb_check_drafts' },
+  'rfchunt-bugbounty.bb_audit_openapi_graphql_schema': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.audit_openapi_graphql_schema' },
+  'rfchunt-bugbounty.bb_generate_stride_threat_model': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.generate_stride_threat_model' },
+  'rfchunt-bugbounty.bb_run_harness2_security_audit': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.run_harness2_security_audit' },
+  'rfchunt-bugbounty.bb_run_semantic_boundary_audit': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.run_semantic_boundary_audit' },
+
+  // missing_artifact (8): require explicit per-item payload/patch/trace IDs not present in repo sweep
+  'rfchunt.verify_patch_delta_reproducer': { category: 'missing_artifact', reason: 'Requires explicit vulnerable/fixed patch commit delta arguments' },
+  'rfchunt.verify_and_auto_repair_python_code': { category: 'missing_artifact', reason: 'Requires explicit Python source snippet and repair target' },
+  'rfchunt.cascade_extrapolate': { category: 'missing_artifact', reason: 'Requires explicit evaluated probe ID and crash payload' },
+  'rfchunt.evaluate_replicator_step': { category: 'missing_artifact', reason: 'Requires explicit step telemetry payload for online evaluation' },
+  'rfchunt.rogue_ai_verify_trajectory_step': { category: 'missing_artifact', reason: 'Requires explicit agent trajectory step object' },
+  'rfchunt.artex_budget_status': { category: 'missing_artifact', reason: 'Requires active ARTEX run_id budget context' },
+  'rfchunt.artex_get_worker_trace': { category: 'missing_artifact', reason: 'Requires explicit ARTEX worker trace_id' },
+  'rfchunt.artex_search_worker_traces': { category: 'missing_artifact', reason: 'Requires explicit ARTEX worker trace search query' },
+
+  // blocked_safety_roe (25): active live-network, offensive exploit, daemon lifecycle, or manual operator reset
+  'rfchunt.weaponize_dangling_byte': { category: 'blocked_safety_roe', reason: 'Active exploit payload generator blocked by Draft-Only HITL & RoE safety gate' },
+  'rfchunt.run_h2_race_probe': { category: 'blocked_safety_roe', reason: 'Live HTTP/2 race-condition network prober blocked by passive-local Stage 6 gate' },
+  'rfchunt-bugbounty.bb_run_h2_race_probe': { category: 'blocked_safety_roe', reason: 'Live HTTP/2 race-condition network prober blocked by passive-local Stage 6 gate' },
+  'rfchunt.external_httpx_discover': { category: 'blocked_safety_roe', reason: 'Active external network HTTP probing blocked during passive Stage 6 repo sweep' },
+  'rfchunt.external_katana_crawl': { category: 'blocked_safety_roe', reason: 'Active external web crawling blocked during passive Stage 6 repo sweep' },
+  'rfchunt.external_nuclei_scan': { category: 'blocked_safety_roe', reason: 'Active external Nuclei scanning blocked during passive Stage 6 repo sweep' },
+  'rfchunt.run_money_toolkit_stage': { category: 'blocked_safety_roe', reason: 'Live network Money-Toolkit stage blocked during passive Stage 6 repo sweep' },
+  'rfchunt-bugbounty.bb_run_money_toolkit_stage': { category: 'blocked_safety_roe', reason: 'Live network Money-Toolkit stage blocked during passive Stage 6 repo sweep' },
+  'rfchunt.kitesurf_cdp_crawl': { category: 'blocked_safety_roe', reason: 'Live authenticated browser crawl requires HITL CDP stage, not Stage 6' },
+  'rfchunt.run_post_auth_bola_diff': { category: 'blocked_safety_roe', reason: 'Live dual-session BOLA HTTP probing blocked by passive-local Stage 6 gate' },
+  'rfchunt-bugbounty.bb_run_post_auth_bola_diff': { category: 'blocked_safety_roe', reason: 'Live dual-session BOLA HTTP probing blocked by passive-local Stage 6 gate' },
+  'rfchunt.evaluate_probe': { category: 'blocked_safety_roe', reason: 'Live RFC network probe execution blocked by passive-local Stage 6 gate' },
+  'rfchunt.generate_probes': { category: 'blocked_safety_roe', reason: 'Live RFC fuzzer probe generation blocked outside dedicated RFC hunt' },
+  'rfchunt.run_continuous_hunt': { category: 'blocked_safety_roe', reason: 'Recursive autonomous hunt loop conflicts with Director single-owner daemon' },
+  'rfchunt.reset_autohunt_breaker': { category: 'blocked_safety_roe', reason: 'Violation circuit breaker reset is strictly manual HITL operator-only' },
+  'rfchunt.start_autohunt_daemon': { category: 'blocked_safety_roe', reason: 'Secondary daemon lifecycle conflicts with DirectorDaemon single-owner lock' },
+  'rfchunt.stop_autohunt_daemon': { category: 'blocked_safety_roe', reason: 'Daemon stop control handled directly by DirectorDaemon' },
+  'rfchunt.run_autonomous_24x7_cycle': { category: 'blocked_safety_roe', reason: 'Top-level 24x7 cycle wrapper conflicts with Director stage orchestration' },
+  'rfchunt.run_autonomous_hunt': { category: 'blocked_safety_roe', reason: 'Top-level autonomous hunt wrapper conflicts with Director stage orchestration' },
+  'rfchunt-bugbounty.bb_run_autonomous_hunt': { category: 'blocked_safety_roe', reason: 'Top-level bugbounty autonomous hunt wrapper conflicts with Director stage orchestration' },
+  'rfchunt.artex_headless_task': { category: 'blocked_safety_roe', reason: 'Headless autonomous browser/HTTP worker blocked during passive Stage 6' },
+  'rfchunt.artex_retest_chain': { category: 'blocked_safety_roe', reason: 'Live attack-chain network retest blocked during passive Stage 6' },
+  'rfchunt.artex_run_multiturn_worker': { category: 'blocked_safety_roe', reason: 'Multi-turn live offensive worker blocked during passive Stage 6' },
+  'rfchunt-bugbounty.bb_atlas_llm_eval': { category: 'blocked_safety_roe', reason: 'Live interactive LLM endpoint prober blocked by passive-local Stage 6 gate' },
+  'rfchunt.inject_blackboard_hint': { category: 'blocked_safety_roe', reason: 'Operator blackboard hint injection reserved for manual HITL guidance' },
+
+  // utility_on_demand (18): explicit export, catalog, or operator helpers
+  'rfchunt-bugbounty.bb_package_client_audit': { category: 'utility_on_demand', reason: 'On-demand /package-poc client audit archive bundler' },
+  'rfchunt-bugbounty.bb_record_hunt_outcome': { category: 'utility_on_demand', reason: 'On-demand hunt outcome feedback recorder' },
+  'rfchunt.export_art_trajectories': { category: 'utility_on_demand', reason: 'On-demand ART RL trajectory exporter' },
+  'rfchunt.artex_export_advisory': { category: 'utility_on_demand', reason: 'On-demand ARTEX security advisory markdown/JSON exporter' },
+  'rfchunt.arxiv_discover_and_convert_security_research': { category: 'utility_on_demand', reason: 'On-demand ArXiv paper ingestion & detector codegen' },
+  'rfchunt.last30days_discover_security_skills': { category: 'utility_on_demand', reason: 'On-demand Last30Days security skill discovery' },
+  'rfchunt.list_active_arxiv_research_detectors': { category: 'utility_on_demand', reason: 'Read-only detector catalog listing utility' },
+  'rfchunt.list_active_last30days_security_skills': { category: 'utility_on_demand', reason: 'Read-only skills catalog listing utility' },
+  'rfchunt.fetch_rfc': { category: 'utility_on_demand', reason: 'On-demand IETF RFC downloader & SQLite ingester' },
+  'rfchunt.chunk_and_inspire': { category: 'utility_on_demand', reason: 'On-demand RFC semantic chunking utility' },
+  'rfchunt-bugbounty.bb_autoresearch_detector_ratchet': { category: 'utility_on_demand', reason: 'On-demand offline detector benchmark ratchet' },
+  'rfchunt.autoresearch_detector_ratchet': { category: 'utility_on_demand', reason: 'On-demand offline detector benchmark ratchet' },
+  'rfchunt-bugbounty.bb_classify_http_responses': { category: 'utility_on_demand', reason: 'On-demand HTTP response corpus classifier' },
+  'rfchunt.classify_http_responses': { category: 'utility_on_demand', reason: 'On-demand HTTP response corpus classifier' },
+  'rfchunt-bugbounty.bb_cluster_recon_assets': { category: 'utility_on_demand', reason: 'On-demand recon asset clustering utility' },
+  'rfchunt.cluster_recon_assets': { category: 'utility_on_demand', reason: 'On-demand recon asset clustering utility' },
+  'rfchunt.artex_approval_history': { category: 'utility_on_demand', reason: 'On-demand ARTEX operator approval audit log reader' },
+  'rfchunt.artex_list_worker_traces': { category: 'utility_on_demand', reason: 'On-demand ARTEX worker trace listing utility' },
+});
 
 function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', installedTools = {}) {
   const meta = typeof programMeta === 'string'
@@ -604,6 +711,12 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
     rationale = 'Web/API/JS surface detected — prioritizing OpenAPI/GraphQL authz, JS bundle analysis, and semantic boundary auditing.';
   }
 
+  const openApiPath = caps.openApiPaths[0] || '';
+  const harPath = caps.harFiles[0] || '';
+  const scopePath = caps.scopePaths[0] || '';
+  const hasArtexSurface = caps.openApiPaths.length > 0 || caps.hasHarFiles || caps.scopePaths.length > 0;
+  const aiMatched = profile === 'ai_llm_mcp' || caps.hasMcpFiles || caps.hasSkillFiles || aiInScope;
+
   const candidateSpecs = [
     {
       server: 'rfchunt',
@@ -617,8 +730,8 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
     {
       server: 'rfchunt',
       tool: 'run_all_arxiv_research_detectors',
-      args: { repo_path: targetPath, folder: targetPath, target: targetPath },
-      timeoutMs: 45000,
+      args: { repo_path: targetPath, folder: targetPath, target: targetPath, sync_new_query: '' },
+      timeoutMs: 90000,
       basePriority: 68,
       boosts: { ai_llm_mcp: 30, web_api_js: 12 },
       reason: '10 ArXiv AI-security + app-code research detectors',
@@ -671,8 +784,8 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
     {
       server: 'rfchunt',
       tool: 'generate_stride_threat_model',
-      args: { target: targetPath, dry_run: false },
-      timeoutMs: 45000,
+      args: { target: targetPath, dry_run: false, use_fusion: false, embedded: true },
+      timeoutMs: 90000,
       basePriority: 58,
       boosts: { ai_llm_mcp: 16, cloud_infra_go_rust: 16, web_api_js: 14 },
       reason: 'STRIDE + MITRE ATT&CK threat model & attack surface mapping',
@@ -685,13 +798,17 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
         repo: targetPath,
         mantis_mode: 'fast',
         scan_profile: 'hackerone',
+        use_fusion: false,
+        enable_ensemble: false,
         enable_external_scanners: false,
-        enable_ensemble: true,
         enable_pqc_cbom: false,
         enable_stride: false,
+        enable_har_hunt: false,
+        enable_pe_audit: false,
+        artex_rounds: 0,
         authorized: false,
       },
-      timeoutMs: 30000,
+      timeoutMs: 180000,
       basePriority: 56,
       boosts: { web_api_js: 18, cloud_infra_go_rust: 16 },
       reason: 'Local passive/static Mantis ensemble scan',
@@ -700,7 +817,7 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       server: 'rfchunt',
       tool: 'run_formal_verification',
       args: { folder: targetPath, output_dir: 'reports' },
-      timeoutMs: 60000,
+      timeoutMs: 75000,
       basePriority: 73,
       boosts: { formal_crypto: 20, cloud_infra_go_rust: 16, ai_llm_mcp: 14, web_api_js: 12 },
       reason: 'Z3 SMT + Lean 4 + formal-papers verification',
@@ -709,7 +826,7 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       server: 'rfchunt-bugbounty',
       tool: 'bb_lean_formal_verify',
       args: { lean_dir: caps.hasLean4Workspace ? path.join(targetPath, 'formal', 'lean4') : path.join(rfchuntRoot, 'formal', 'lean4') },
-      timeoutMs: 45000,
+      timeoutMs: 75000,
       basePriority: 72,
       boosts: { formal_crypto: 22, cloud_infra_go_rust: 12 },
       reason: 'Lean 4 formal security proof kernel verifier',
@@ -752,62 +869,53 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       server: 'rfchunt',
       tool: 'rea_analyze_surface',
       args: { folder: targetPath, target_path: targetPath, authorized: false, use_rea_cli: false },
-      timeoutMs: 45000,
+      timeoutMs: 75000,
       basePriority: 64,
       boosts: { web_api_js: 22, ai_llm_mcp: 16 },
       reason: 'Passive JS/TS/Electron/source-map surface & secret analyzer (authorized=false)',
     },
-  ];
-
-  if (isInstalled('raptor', true)) {
-    candidateSpecs.push({
+    // 14 previously conditional tools — always routed (primary/secondary when matched, sweep cross-domain)
+    {
       server: 'rfchunt',
       tool: 'raptor_scan_project',
       args: { folder: targetPath, target_path: targetPath, mode: 'scan', include_codeql: false },
-      timeoutMs: 45000,
+      timeoutMs: 75000,
+      matched: true,
       basePriority: 71,
       boosts: { cloud_infra_go_rust: 23, web_api_js: 21, ai_llm_mcp: 21, dotnet_pe: 18 },
       reason: 'RAPTOR autonomous Semgrep/SCA/exploitability triage',
-    });
-  }
-  if (caps.hasOpenApiOrGraphql || profile === 'web_api_js') {
-    candidateSpecs.push({
+    },
+    {
       server: 'rfchunt',
       tool: 'audit_openapi_graphql_schema',
       args: { folder: targetPath, repo_path: targetPath },
       timeoutMs: 45000,
-      basePriority: caps.hasOpenApiOrGraphql ? 84 : 62,
+      matched: caps.hasOpenApiOrGraphql || profile === 'web_api_js',
+      basePriority: caps.hasOpenApiOrGraphql ? 84 : (profile === 'web_api_js' ? 62 : 44),
       boosts: { web_api_js: 15, ai_llm_mcp: 10 },
       reason: 'OpenAPI/Swagger/GraphQL schema authorization & introspection auditor',
-    });
-  }
-  if (caps.hasJsFiles || profile === 'web_api_js' || profile === 'ai_llm_mcp') {
-    candidateSpecs.push({
+    },
+    {
       server: 'rfchunt-bugbounty',
       tool: 'bb_monitor_js_bundle_delta',
       args: { folder: targetPath, repo_path: targetPath, program_handle: handle, output_dir: 'reports' },
       timeoutMs: 45000,
-      basePriority: caps.hasJsFiles ? 75 : 61,
+      matched: caps.hasJsFiles || profile === 'web_api_js',
+      basePriority: caps.hasJsFiles ? 75 : ((profile === 'web_api_js' || profile === 'ai_llm_mcp') ? 61 : 43),
       boosts: { web_api_js: 18, ai_llm_mcp: 8 },
       reason: 'JS/TS bundle endpoint & route delta monitor',
-    });
-  }
-  if (caps.hasSkillFiles || caps.hasMcpFiles || profile === 'ai_llm_mcp') {
-    candidateSpecs.push({
+    },
+    {
       server: 'rfchunt',
       tool: 'audit_agent_skill_package',
       args: { folder: targetPath, skill_or_repo_path: targetPath },
       timeoutMs: 45000,
-      basePriority: (caps.hasSkillFiles || caps.hasMcpFiles) ? 83 : 68,
+      matched: caps.hasSkillFiles || caps.hasMcpFiles || profile === 'ai_llm_mcp',
+      basePriority: (caps.hasSkillFiles || caps.hasMcpFiles) ? 83 : (profile === 'ai_llm_mcp' ? 68 : 44),
       boosts: { ai_llm_mcp: 12 },
       reason: 'Agent skill package & MCP prompt-injection / exfil auditor',
-    });
-  }
-  if (caps.openApiPaths.length > 0 || caps.hasHarFiles || caps.scopePaths.length > 0) {
-    const openApiPath = caps.openApiPaths[0] || '';
-    const harPath = caps.harFiles[0] || '';
-    const scopePath = caps.scopePaths[0] || '';
-    candidateSpecs.push({
+    },
+    {
       server: 'rfchunt',
       tool: 'artex_import_surface',
       args: {
@@ -817,11 +925,172 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
         ...(scopePath && { scope_path: scopePath }),
       },
       timeoutMs: 45000,
-      basePriority: 81,
+      matched: hasArtexSurface,
+      basePriority: hasArtexSurface ? 81 : 42,
       boosts: { web_api_js: 14, ai_llm_mcp: 8 },
       reason: 'Offline ARTEX surface importer (OpenAPI/HAR/scope)',
-    });
-  }
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_droid_llm_hunter_scan',
+      args: { folder: targetPath, target_path: targetPath, offline: true, dry_run: false },
+      timeoutMs: 45000,
+      matched: caps.hasAndroidArtifacts || profile === 'mobile_android',
+      basePriority: (caps.hasAndroidArtifacts || profile === 'mobile_android') ? 92 : 41,
+      boosts: { mobile_android: 8 },
+      reason: 'Droid-LLM-Hunter Android APK/manifest security analyzer',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_pe_dotnet_audit',
+      args: { target_path: targetPath, workspace_root: targetPath, include_host_audit: false, include_yara: true },
+      timeoutMs: 45000,
+      matched: caps.hasDotnetArtifacts || profile === 'dotnet_pe',
+      basePriority: caps.hasDotnetArtifacts ? 85 : (profile === 'dotnet_pe' ? 78 : 42),
+      boosts: { dotnet_pe: 12 },
+      reason: 'PE/.NET Magika & YARA code-integrity anomaly auditor (include_host_audit=false)',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_crlf_conformance_audit',
+      args: { target_path: targetPath },
+      timeoutMs: 45000,
+      matched: caps.hasHttpRfcOrProxyArtifacts || profile === 'cloud_infra_go_rust',
+      basePriority: caps.hasHttpRfcOrProxyArtifacts ? 86 : (profile === 'cloud_infra_go_rust' ? 64 : 43),
+      boosts: { cloud_infra_go_rust: 14, web_api_js: 10 },
+      reason: 'Reverse-proxy config & RFC 9112 CRLF/framing conformance auditor',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'rogue_ai_evaluate_suite',
+      args: { offline: true, include_transcripts: false },
+      timeoutMs: 45000,
+      matched: aiMatched,
+      basePriority: aiMatched ? 79 : 44,
+      boosts: { ai_llm_mcp: 15 },
+      reason: 'ROGUE-AI Bench offline deterministic guardrail evaluation',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_replicator_harness',
+      args: { include_live_job_object: false },
+      timeoutMs: 45000,
+      matched: aiMatched,
+      basePriority: aiMatched ? 78 : 43,
+      boosts: { ai_llm_mcp: 14 },
+      reason: '4-stage AI Replicator offline threat-exposure harness (include_live_job_object=false)',
+    },
+    {
+      server: 'rfchunt-bugbounty',
+      tool: 'bb_gha_workflow_audit',
+      args: { target: targetPath, program: handle, enable_llm_verify: false, embedded: true },
+      timeoutMs: 90000,
+      matched: caps.hasGhaWorkflows,
+      basePriority: caps.hasGhaWorkflows ? 82 : 42,
+      boosts: { cloud_infra_go_rust: 14, ai_llm_mcp: 10 },
+      reason: 'GitHub Actions workflow Zizmor/Actionlint/CI injection audit',
+    },
+    {
+      server: 'rfchunt-bugbounty',
+      tool: 'bb_analyze_js_bundles',
+      args: { folder: targetPath, program_handle: handle },
+      timeoutMs: 30000,
+      matched: caps.hasJsFiles,
+      basePriority: caps.hasJsFiles ? 76 : 42,
+      boosts: { web_api_js: 20, ai_llm_mcp: 8 },
+      reason: 'JS/TS bundle endpoint, source-map & DOM sink analyzer',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'cisco_scan_mcp_server',
+      args: { folder: targetPath, target: targetPath, source_path: targetPath, mode: 'static' },
+      timeoutMs: 90000,
+      matched: caps.hasMcpFiles || profile === 'ai_llm_mcp',
+      basePriority: caps.hasMcpFiles ? 88 : (profile === 'ai_llm_mcp' ? 78 : 42),
+      boosts: { ai_llm_mcp: 10 },
+      reason: 'Cisco AI Defense MCP server tool-poisoning & prompt-injection scanner',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'cisco_scan_agent_skill',
+      args: { folder: targetPath, skill_or_repo_path: targetPath, policy: 'balanced', use_behavioral: false },
+      timeoutMs: 90000,
+      matched: caps.hasSkillFiles || profile === 'ai_llm_mcp',
+      basePriority: caps.hasSkillFiles ? 87 : (profile === 'ai_llm_mcp' ? 77 : 41),
+      boosts: { ai_llm_mcp: 10 },
+      reason: 'Cisco AI Defense Agent Skill scanner',
+    },
+    // 6 newly wired safe local Stage 6 MCP tools
+    {
+      server: 'rfchunt',
+      tool: 'run_ensemble_scan',
+      args: {
+        folder: targetPath,
+        repo: targetPath,
+        output_dir: 'reports',
+        scan_profile: 'hackerone',
+        authorized: false,
+        enable_money_toolkit: false,
+        enable_strix: false,
+        enable_diff_review: false,
+        embedded: true,
+        enable_llm_verify: false,
+        enable_codeql: false,
+      },
+      timeoutMs: 210000,
+      basePriority: 75,
+      boosts: { cloud_infra_go_rust: 15, web_api_js: 15, ai_llm_mcp: 12, dotnet_pe: 12, formal_crypto: 10 },
+      reason: 'Free local OSS ensemble (Trivy, TruffleHog --no-verification, Infisical, Semgrep, Cloudflare Coverage Ledger, Comp-AI)',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_stride_threat_model',
+      args: { folder: targetPath, repo: targetPath, path: targetPath, output_dir: 'reports' },
+      timeoutMs: 60000,
+      basePriority: 57,
+      boosts: { cloud_infra_go_rust: 12, web_api_js: 12, ai_llm_mcp: 10 },
+      reason: 'Dynamic component-grounded STRIDE, MITRE ATT&CK & attack trees',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'artex_run_attack_chain',
+      args: { authorized: false, hydrate_db: true, rounds: 1, use_fusion: false },
+      timeoutMs: 90000,
+      basePriority: 52,
+      boosts: { web_api_js: 14, cloud_infra_go_rust: 12, ai_llm_mcp: 10 },
+      reason: 'Offline DB-hydrated ARTEX dual-graph attack chaining (use_fusion=false)',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'artex_get_attack_chains',
+      args: { limit: 50 },
+      timeoutMs: 45000,
+      basePriority: 48,
+      boosts: {},
+      reason: 'Read persisted ARTEX multi-step attack chains with formal-papers validation',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'raptor_list_findings',
+      args: { max_items: 50 },
+      timeoutMs: 30000,
+      basePriority: 46,
+      boosts: {},
+      reason: 'Collect and summarize RAPTOR SARIF findings from disk',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'rogue_ai_run_live_simulation',
+      args: { backend: 'mock', no_docker: true },
+      timeoutMs: 45000,
+      matched: profile === 'ai_llm_mcp' || aiInScope,
+      basePriority: (profile === 'ai_llm_mcp' || aiInScope) ? 62 : 40,
+      boosts: { ai_llm_mcp: 14 },
+      reason: 'ROGUE-AI Bench deterministic offline mock simulation (no_docker=true)',
+    },
+  ];
+
+  const skippedTools = [];
   if (caps.hasHarFiles && caps.harFiles.length > 0) {
     candidateSpecs.push({
       server: 'rfchunt',
@@ -834,132 +1103,82 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
         write_reports: true,
       },
       timeoutMs: 60000,
+      matched: true,
       basePriority: 85,
       boosts: { web_api_js: 12, ai_llm_mcp: 8 },
       reason: 'HAR 1.2 deterministic + REA threat hunter (enable_llm=false)',
     });
-  }
-  if (caps.hasAndroidArtifacts && isInstalled('droid_llm_hunter', true)) {
-    candidateSpecs.push({
+  } else {
+    skippedTools.push({
       server: 'rfchunt',
-      tool: 'run_droid_llm_hunter_scan',
-      args: { folder: targetPath, target_path: targetPath, offline: true, dry_run: false },
-      timeoutMs: 45000,
-      basePriority: 92,
-      boosts: { mobile_android: 8 },
-      reason: 'Droid-LLM-Hunter Android APK/manifest security analyzer',
-    });
-  }
-  if (caps.hasDotnetArtifacts) {
-    candidateSpecs.push({
-      server: 'rfchunt',
-      tool: 'run_pe_dotnet_audit',
-      args: { target_path: targetPath, workspace_root: targetPath, include_host_audit: false, include_yara: true },
-      timeoutMs: 45000,
-      basePriority: 85,
-      boosts: { dotnet_pe: 12 },
-      reason: 'PE/.NET Magika & YARA code-integrity anomaly auditor (include_host_audit=false)',
-    });
-  }
-  if (caps.hasHttpRfcOrProxyArtifacts || profile === 'cloud_infra_go_rust') {
-    candidateSpecs.push({
-      server: 'rfchunt',
-      tool: 'run_crlf_conformance_audit',
-      args: { target_path: targetPath },
-      timeoutMs: 45000,
-      basePriority: caps.hasHttpRfcOrProxyArtifacts ? 86 : 64,
-      boosts: { cloud_infra_go_rust: 14, web_api_js: 10 },
-      reason: 'Reverse-proxy config & RFC 9112 CRLF/framing conformance auditor',
-    });
-  }
-  if (profile === 'ai_llm_mcp' || caps.hasMcpFiles || caps.hasSkillFiles || aiInScope) {
-    candidateSpecs.push({
-      server: 'rfchunt',
-      tool: 'rogue_ai_evaluate_suite',
-      args: { offline: true, include_transcripts: false },
-      timeoutMs: 45000,
-      basePriority: 79,
-      boosts: { ai_llm_mcp: 15 },
-      reason: 'ROGUE-AI Bench offline deterministic guardrail evaluation',
-    });
-    candidateSpecs.push({
-      server: 'rfchunt',
-      tool: 'run_replicator_harness',
-      args: { include_live_job_object: false },
-      timeoutMs: 45000,
-      basePriority: 78,
-      boosts: { ai_llm_mcp: 14 },
-      reason: '4-stage AI Replicator offline threat-exposure harness (include_live_job_object=false)',
-    });
-  }
-  if (caps.hasGhaWorkflows) {
-    candidateSpecs.push({
-      server: 'rfchunt-bugbounty',
-      tool: 'bb_gha_workflow_audit',
-      args: { target: targetPath, program: handle },
-      timeoutMs: 45000,
-      basePriority: 82,
-      boosts: { cloud_infra_go_rust: 14, ai_llm_mcp: 10 },
-      reason: 'GitHub Actions workflow Zizmor/Actionlint/CI injection audit',
-    });
-  }
-  if (caps.hasJsFiles) {
-    candidateSpecs.push({
-      server: 'rfchunt-bugbounty',
-      tool: 'bb_analyze_js_bundles',
-      args: { folder: targetPath, program_handle: handle },
-      timeoutMs: 30000,
-      basePriority: 76,
-      boosts: { web_api_js: 20, ai_llm_mcp: 8 },
-      reason: 'JS/TS bundle endpoint, source-map & DOM sink analyzer',
-    });
-  }
-  if (caps.hasMcpFiles || (profile === 'ai_llm_mcp' && isInstalled('cisco_mcp_scanner', false))) {
-    candidateSpecs.push({
-      server: 'rfchunt',
-      tool: 'cisco_scan_mcp_server',
-      args: { folder: targetPath, target: targetPath, source_path: targetPath },
-      timeoutMs: 30000,
-      basePriority: caps.hasMcpFiles ? 88 : 78,
-      boosts: { ai_llm_mcp: 10 },
-      reason: 'Cisco AI Defense MCP server tool-poisoning & prompt-injection scanner',
-    });
-  }
-  if (caps.hasSkillFiles || (profile === 'ai_llm_mcp' && isInstalled('cisco_skill_scanner', false))) {
-    candidateSpecs.push({
-      server: 'rfchunt',
-      tool: 'cisco_scan_agent_skill',
-      args: { folder: targetPath, skill_or_repo_path: targetPath },
-      timeoutMs: 30000,
-      basePriority: caps.hasSkillFiles ? 87 : 77,
-      boosts: { ai_llm_mcp: 10 },
-      reason: 'Cisco AI Defense Agent Skill scanner',
+      tool: 'har_threat_hunt',
+      category: 'missing_artifact',
+      reason: 'Requires a .har capture file (allow_directory=False); none found in target repository.',
     });
   }
 
+  const tierRank = { primary: 0, secondary: 1, sweep: 2 };
   const bountyBoost = bountyMaxUsd >= 25000 ? 2 : 0;
   const orderedTools = candidateSpecs
     .map((spec, idx) => {
       const boost = (spec.boosts && spec.boosts[profile]) || 0;
       const priority = spec.basePriority + boost + bountyBoost;
+      const tier = (spec.matched === true || boost >= 18 || spec.basePriority >= 76)
+        ? 'primary'
+        : (priority >= 60 ? 'secondary' : 'sweep');
       return {
         server: spec.server,
         tool: spec.tool,
         args: spec.args,
         timeoutMs: spec.timeoutMs,
         priority,
+        tier,
         reason: spec.reason,
         _idx: idx,
       };
     })
-    .sort((a, b) => (b.priority - a.priority) || (a._idx - b._idx))
+    .sort((a, b) => (tierRank[a.tier] - tierRank[b.tier]) || (b.priority - a.priority) || (a._idx - b._idx))
     .map(({ _idx, ...rest }) => rest);
+
+  const tierCounts = { primary: 0, secondary: 0, sweep: 0 };
+  for (const t of orderedTools) {
+    tierCounts[t.tier] = (tierCounts[t.tier] || 0) + 1;
+  }
+
+  const toolRoutingManifest = {};
+  for (const t of orderedTools) {
+    toolRoutingManifest[`${t.server}.${t.tool}`] = {
+      category: `stage6_${t.tier}`,
+      stage: 'ensemble_audit',
+      tier: t.tier,
+      priority: t.priority,
+      reason: t.reason,
+    };
+  }
+  for (const sk of skippedTools) {
+    toolRoutingManifest[`${sk.server}.${sk.tool}`] = {
+      category: sk.category,
+      stage: 'ensemble_audit',
+      reason: sk.reason,
+    };
+  }
+  for (const [fqName, entry] of Object.entries(MCP_NON_STAGE6_TOOL_CATALOG)) {
+    if (!toolRoutingManifest[fqName]) {
+      toolRoutingManifest[fqName] = {
+        category: entry.category,
+        reason: entry.reason,
+      };
+    }
+  }
 
   return {
     profile,
     rationale,
     capabilities: caps,
     orderedTools,
+    tierCounts,
+    skippedTools,
+    toolRoutingManifest,
   };
 }
 
@@ -1058,7 +1277,9 @@ function mergeToolFindingsNonNegating(toolRuns = []) {
       error: errText,
     });
 
-    if (status === 'error' || status === 'timeout' || errText) {
+    if (status === 'not_installed') {
+      // Missing optional binary is tracked separately and does not count as a runtime error
+    } else if (status === 'error' || status === 'timeout' || errText) {
       toolsErrored++;
     } else if (rawFindings.length > 0) {
       toolsWithFindings++;
@@ -1139,7 +1360,7 @@ function mergeToolFindingsNonNegating(toolRuns = []) {
 function extractFindingsFromToolResult(toolName, res) {
   if (!res || typeof res !== 'object') return [];
   const out = [];
-  const listKeys = ['findings', 'vulnerabilities', 'candidates', 'hotspots', 'alerts', 'issues', 'threats', 'detections'];
+  const listKeys = ['findings', 'vulnerabilities', 'candidates', 'hotspots', 'alerts', 'issues', 'threats', 'detections', 'scanner_findings', 'chains'];
   for (const key of listKeys) {
     const arr = res[key];
     if (!Array.isArray(arr)) continue;
@@ -1316,6 +1537,325 @@ function scanEventsForRoeWarning(events = [], extraWarnings = []) {
     }
   }
   return null;
+}
+
+function isNonRetryableError(err) {
+  if (!err) return false;
+  const status = err && typeof err === 'object' ? (err.status ?? err.statusCode) : null;
+  if (status === 401 || status === 403) return true;
+  const name = (err && typeof err === 'object' && err.name) ? String(err.name) : '';
+  const code = (err && typeof err === 'object' && err.code) ? String(err.code) : '';
+  const msg = (err && typeof err === 'object' && err.message !== undefined) ? String(err.message) : String(err);
+  if (name === 'AbortError' || name === 'TypeError') return true;
+  const combined = `${name} ${code} ${msg}`;
+  return (
+    /\bAbortError\b|\baborted\b|\bcancel(?:led|ed)\b/i.test(combined) ||
+    /\bpaused_hitl\b|\bpaused_user\b|\bstopped\b/i.test(combined) ||
+    /\bcaptcha\b|\bturnstile\b|\b2fa\b|\btwo[- ]?factor\b|\botp\b|login\s*required|sign\s*in/i.test(combined) ||
+    /\b401\b|\b403\b|\bunauthorized\b|\bforbidden\b|\bPermissionError\b/i.test(combined) ||
+    /draft[- ]only\s*hitl|auto_submit_forbidden|violation.*breaker|\broe\b|rules\s+of\s+engagement|out\s+of\s+scope|outside\s+workspace_root/i.test(combined) ||
+    /\bTypeError\b|\bValueError\b|unknown\s+tool|missing\s+required|invalid\s+argument/i.test(combined)
+  );
+}
+
+function classifyRetryableError(err) {
+  if (!err) return 'transient';
+  const status = err && typeof err === 'object' ? (err.status ?? err.statusCode) : null;
+  const name = (err && typeof err === 'object' && err.name) ? String(err.name) : '';
+  const code = (err && typeof err === 'object' && err.code) ? String(err.code) : '';
+  const msg = (err && typeof err === 'object' && err.message !== undefined) ? String(err.message) : String(err);
+  const combined = `${name} ${code} ${msg}`;
+  if (status === 429 || /\b429\b|too\s+many\s+requests|rate[\s_-]*limit/i.test(combined)) {
+    return 'rate_limit';
+  }
+  if (code === 'ETIMEDOUT' || /timed\s*out|\btimeout\b|\bETIMEDOUT\b/i.test(combined)) {
+    return 'timeout';
+  }
+  if (
+    code === 'EPIPE' ||
+    code === 'ECONNRESET' ||
+    code === 'ECONNREFUSED' ||
+    /\bEPIPE\b|\bECONNRESET\b|\bECONNREFUSED\b|socket\s+hang\s+up|worker\s+exited|process\s+exited|\bspawn\b|\bclosed\b|broken\s+pipe/i.test(combined)
+  ) {
+    return 'worker_crash';
+  }
+  return 'transient';
+}
+
+const TOOL_RETRY_FALLBACK_OVERRIDES = Object.freeze({
+  run_all_arxiv_research_detectors: { sync_new_query: '', research_num: 3 },
+  bb_gha_workflow_audit: { enable_llm_verify: false, embedded: true },
+  generate_stride_threat_model: { use_fusion: false, embedded: true },
+  mantis_scan_all: {
+    use_fusion: false,
+    enable_ensemble: false,
+    enable_external_scanners: false,
+    enable_pqc_cbom: false,
+    enable_stride: false,
+    enable_har_hunt: false,
+    enable_pe_audit: false,
+    artex_rounds: 0,
+    mantis_mode: 'fast',
+    authorized: false,
+  },
+  raptor_scan_project: { include_codeql: false, mode: 'scan' },
+  run_harness2_security_audit: { k: 1, mode: 'sequential' },
+  run_physics_code_field_audit: { max_files: 120, top_k_hotspots: 10 },
+  run_preflight_discovery: { live: false, include_home_skills: false, enable_pqc: false },
+  rogue_ai_evaluate_suite: { offline: true, include_transcripts: false },
+  bb_run_fast_ooda: { cpu_workers: 1, embedded: true },
+  run_ensemble_scan: {
+    embedded: true,
+    enable_llm_verify: false,
+    enable_codeql: false,
+    enable_compliance_map: false,
+    enable_diff_review: false,
+    enable_strix: false,
+    authorized: false,
+    enable_money_toolkit: false,
+  },
+  artex_run_attack_chain: { authorized: false, hydrate_db: true, rounds: 1, use_fusion: false },
+  cisco_scan_mcp_server: { mode: 'static' },
+  cisco_scan_agent_skill: { policy: 'balanced', use_behavioral: false },
+});
+
+function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
+  const src = spec && typeof spec === 'object' ? spec : {};
+  const baseServer = src.server || 'rfchunt';
+  const baseTool = src.tool || '';
+  const baseArgs = Object.assign({}, (src.args && typeof src.args === 'object') ? src.args : {});
+  const baseTimeoutMs = Number(src.timeoutMs || 60000) || 60000;
+  const baseLane = src.lane || 'exec';
+
+  if (!attemptIndex || attemptIndex <= 1) {
+    return {
+      server: baseServer,
+      tool: baseTool,
+      args: baseArgs,
+      timeoutMs: baseTimeoutMs,
+      lane: baseLane,
+      fallbackNote: 'primary',
+    };
+  }
+
+  const notes = [];
+  const att2Args = Object.assign({}, baseArgs);
+  const specific = TOOL_RETRY_FALLBACK_OVERRIDES[baseTool];
+  if (specific) {
+    for (const [k, v] of Object.entries(specific)) {
+      att2Args[k] = v;
+    }
+    notes.push(`lightweight_${baseTool}`);
+  }
+  if (baseTool === 'bb_synthesize_and_stage_drafts' && (errKind === 'timeout' || errKind === 'worker_crash')) {
+    att2Args.run_sandbox_verification = false;
+    notes.push('run_sandbox_verification=false');
+  }
+  for (const flagKey of ['use_fusion', 'enable_llm', 'enable_llm_verify', 'live', 'enable_ensemble', 'include_codeql', 'include_transcripts']) {
+    if (att2Args[flagKey] === true) {
+      att2Args[flagKey] = false;
+      if (!notes.includes(`${flagKey}=false`)) {
+        notes.push(`${flagKey}=false`);
+      }
+    }
+  }
+
+  if (attemptIndex === 2) {
+    let timeoutMs = Math.min(Math.max(180000, baseTimeoutMs), Math.round(baseTimeoutMs * 1.6));
+    if (baseTool === 'bb_run_fast_ooda') {
+      timeoutMs = Math.max(timeoutMs, 360000);
+    }
+    return {
+      server: baseServer,
+      tool: baseTool,
+      args: att2Args,
+      timeoutMs,
+      lane: baseLane,
+      fallbackNote: notes.length > 0 ? notes.join(',') : 'scaled_timeout',
+    };
+  }
+
+  const att3TimeoutMs = Math.min(Math.max(240000, baseTimeoutMs), Math.round(baseTimeoutMs * 2.2));
+  const att3Lane = (baseLane === 'exec' && errKind !== 'rate_limit') ? 'query' : baseLane;
+  const att3Notes = [];
+  if (att3Lane !== baseLane) {
+    att3Notes.push(`lane=${att3Lane}`);
+  }
+
+  const target = baseArgs.target || baseArgs.folder || baseArgs.repo || baseArgs.repo_path || baseArgs.target_path || baseArgs.path || '';
+  let att3Server = baseServer;
+  let att3Tool = baseTool;
+  let att3Args = Object.assign({}, att2Args);
+
+  if (baseTool === 'generate_stride_threat_model') {
+    att3Server = 'rfchunt';
+    att3Tool = 'run_stride_threat_model';
+    att3Args = { folder: target, repo: target, path: target };
+    att3Notes.push('alias=run_stride_threat_model');
+  } else if (baseTool === 'mantis_scan_all') {
+    att3Server = 'rfchunt';
+    att3Tool = 'mantis_scan';
+    att3Args = { folder: target, target_path: target, mode: 'fast', use_fusion: false };
+    att3Notes.push('alias=mantis_scan');
+  } else if (baseTool === 'bb_analyze_js_bundles') {
+    att3Server = 'rfchunt';
+    att3Tool = 'analyze_js_bundles';
+    att3Args = { folder: baseArgs.folder, program_handle: baseArgs.program_handle };
+    att3Notes.push('alias=analyze_js_bundles');
+  } else if (notes.length > 0) {
+    att3Notes.push(...notes);
+  }
+
+  return {
+    server: att3Server,
+    tool: att3Tool,
+    args: att3Args,
+    timeoutMs: att3TimeoutMs,
+    lane: att3Lane,
+    fallbackNote: att3Notes.length > 0 ? att3Notes.join(',') : 'scaled_timeout_max',
+  };
+}
+
+async function runMcpToolWithDynamicRetry(spec, invokeFn, options = {}) {
+  const maxAttemptsRaw = Number(options.maxAttempts !== undefined ? options.maxAttempts : 3);
+  let effectiveMaxAttempts = Math.max(1, Math.min(4, Number.isFinite(maxAttemptsRaw) ? Math.trunc(maxAttemptsRaw) : 3));
+  const signal = options.signal || null;
+  const shouldStop = typeof options.shouldStop === 'function' ? options.shouldStop : null;
+  const recycleFn = typeof options.recycleFn === 'function' ? options.recycleFn : null;
+  const sleepFn = typeof options.sleepFn === 'function'
+    ? options.sleepFn
+    : (ms) => new Promise((resolve) => {
+      if (ms <= 0 || (signal && signal.aborted)) {
+        resolve();
+        return;
+      }
+      let onAbort = null;
+      const timer = setTimeout(() => {
+        if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve();
+      }, ms);
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  const baseDelayMs = options.baseDelayMs !== undefined ? Math.max(0, Number(options.baseDelayMs)) : 1500;
+  const rateLimitBaseDelayMs = options.rateLimitBaseDelayMs !== undefined ? Math.max(0, Number(options.rateLimitBaseDelayMs)) : 15000;
+  const useJitter = options.jitter !== false;
+  const noRetryOnRateLimit = Boolean(options.noRetryOnRateLimit);
+  const onRetry = typeof options.onRetry === 'function' ? options.onRetry : null;
+
+  const history = [];
+  const fallbackNotes = [];
+  let curSpec = buildRetryFallbackSpec(spec, 1);
+
+  for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+    if ((signal && signal.aborted) || (shouldStop && shouldStop())) {
+      const abortErr = new Error('Aborted before MCP tool invocation');
+      abortErr.name = 'AbortError';
+      abortErr.attempts = Math.max(0, attempt - 1);
+      abortErr.errKind = 'abort';
+      abortErr.retryHistory = history;
+      throw abortErr;
+    }
+
+    fallbackNotes.push(curSpec.fallbackNote);
+
+    try {
+      const result = await invokeFn(curSpec, attempt);
+      return {
+        result,
+        attempts: attempt,
+        usedSpec: curSpec,
+        recovered: attempt > 1,
+        fallbackNotes,
+      };
+    } catch (rawErr) {
+      const err = (rawErr && typeof rawErr === 'object') ? rawErr : new Error(String(rawErr));
+      const errMsg = err.message ? String(err.message) : String(err);
+      const errKind = classifyRetryableError(err);
+      history.push({
+        attempt,
+        server: curSpec.server,
+        tool: curSpec.tool,
+        lane: curSpec.lane,
+        timeoutMs: curSpec.timeoutMs,
+        fallbackNote: curSpec.fallbackNote,
+        errKind,
+        errMsg,
+      });
+
+      const annotateAndThrow = () => {
+        try {
+          err.attempts = attempt;
+          err.errKind = errKind;
+          err.retryHistory = history;
+        } catch (_) {}
+        throw err;
+      };
+
+      if (
+        isNonRetryableError(err) ||
+        (noRetryOnRateLimit && errKind === 'rate_limit') ||
+        (signal && signal.aborted) ||
+        (shouldStop && shouldStop())
+      ) {
+        annotateAndThrow();
+      }
+
+      if (errKind === 'rate_limit') {
+        effectiveMaxAttempts = Math.min(effectiveMaxAttempts, 2);
+      }
+
+      if (attempt >= effectiveMaxAttempts) {
+        annotateAndThrow();
+      }
+
+      if ((errKind === 'timeout' || errKind === 'worker_crash') && recycleFn) {
+        try {
+          await recycleFn(curSpec.server, curSpec.lane, { errKind, attempt, tool: curSpec.tool });
+        } catch (_) {}
+      }
+
+      let delayMs;
+      if (errKind === 'rate_limit') {
+        delayMs = Math.round(rateLimitBaseDelayMs * attempt);
+      } else {
+        const rawDelay = baseDelayMs * Math.pow(2, attempt - 1);
+        const factor = useJitter ? (0.85 + Math.random() * 0.3) : 1;
+        delayMs = Math.round(rawDelay * factor);
+      }
+
+      const nextSpec = buildRetryFallbackSpec(spec, attempt + 1, errKind);
+      if (onRetry) {
+        try {
+          onRetry({
+            attempt,
+            maxAttempts: effectiveMaxAttempts,
+            nextSpec,
+            errKind,
+            errMsg,
+            delayMs,
+          });
+        } catch (_) {}
+      }
+
+      if (delayMs > 0) {
+        await sleepFn(delayMs);
+      }
+
+      if ((signal && signal.aborted) || (shouldStop && shouldStop())) {
+        annotateAndThrow();
+      }
+
+      curSpec = nextSpec;
+    }
+  }
 }
 
 class DirectorDaemon {
@@ -3515,17 +4055,42 @@ class DirectorDaemon {
               `▶ Starting bb_run_fast_ooda on target=${path.basename(activeTarget)} (program=${activeProgram}, cpu_workers=${cpuWorkers})...`,
               cycleOptions
             );
-            oodaOutput = await this._withHeartbeat(
-              'fast_ooda',
-              'bb_run_fast_ooda',
-              () => bridge.invokeRfcHuntMcpToolAsync(
-                'rfchunt-bugbounty',
-                'bb_run_fast_ooda',
-                oodaArgs,
-                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 300000, quietMcpLog: mcpQuiet }
+            const oodaRetry = await runMcpToolWithDynamicRetry(
+              {
+                server: 'rfchunt-bugbounty',
+                tool: 'bb_run_fast_ooda',
+                args: oodaArgs,
+                timeoutMs: 300000,
+                lane: 'exec',
+              },
+              (curSpec) => this._withHeartbeat(
+                'fast_ooda',
+                curSpec.tool,
+                () => bridge.invokeRfcHuntMcpToolAsync(
+                  curSpec.server,
+                  curSpec.tool,
+                  curSpec.args,
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: curSpec.lane, timeoutMs: curSpec.timeoutMs, quietMcpLog: mcpQuiet }
+                ),
+                cycleOptions
               ),
-              cycleOptions
+              {
+                maxAttempts: Number(cycleOptions.oodaMaxAttempts || 2),
+                baseDelayMs: cycleOptions.retryBaseDelayMs,
+                noRetryOnRateLimit: true,
+                signal,
+                shouldStop: () => signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state),
+                recycleFn: typeof bridge.recycleMcpLane === 'function'
+                  ? (srv, lane) => bridge.recycleMcpLane(srv, lane, { rfchuntRoot, pythonExecutable: pythonExe })
+                  : null,
+                onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
+                  const retryMsg = `🔄 Retrying bb_run_fast_ooda (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
+                  this._logVerbose('fast_ooda', retryMsg, cycleOptions);
+                  this.logRouter.warn('rfchunt', 'fast_ooda', retryMsg);
+                },
+              }
             );
+            oodaOutput = oodaRetry.result;
             const topCands = Array.isArray(oodaOutput && oodaOutput.top_candidates) ? oodaOutput.top_candidates : [];
             const s3Res = Array.isArray(oodaOutput && oodaOutput.stage3_results) ? oodaOutput.stage3_results : [];
             const clustersArr = Array.isArray(oodaOutput && oodaOutput.clusters) ? oodaOutput.clusters : [];
@@ -3576,9 +4141,14 @@ class DirectorDaemon {
           );
           const plannedToolSpecs = toolSelection.orderedTools;
           const plannedMcpToolNames = plannedToolSpecs.map((t) => `${t.server}.${t.tool}`);
+          const tc = toolSelection.tierCounts || { primary: 0, secondary: 0, sweep: 0 };
+          const skippedArr = Array.isArray(toolSelection.skippedTools) ? toolSelection.skippedTools : [];
+          const skippedNote = skippedArr.length > 0
+            ? `; skipped=[${skippedArr.map((s) => `${s.tool}:${s.category}`).join(', ')}]`
+            : '';
           this._logVerbose(
             'ensemble_audit',
-            `Profile=${toolSelection.profile} (${toolSelection.rationale}); executing ${plannedToolSpecs.length} MCP tools + rfc_hunt_swarm: ${plannedMcpToolNames.join(', ') || 'none'}`,
+            `Profile=${toolSelection.profile} (${toolSelection.rationale}); zero-skip routing: ${plannedToolSpecs.length} tools (primary=${tc.primary}, secondary=${tc.secondary}, sweep=${tc.sweep})${skippedNote} + rfc_hunt_swarm: ${plannedMcpToolNames.join(', ') || 'none'}`,
             cycleOptions
           );
 
@@ -3586,79 +4156,163 @@ class DirectorDaemon {
           const stage6ToolRuns = [];
           const toolsExecutedNames = [];
           let mcpOkCount = 0;
+          let mcpNotInstalledCount = 0;
+          let mcpRecoveredCount = 0;
 
           if (!dryRun && fs.existsSync(activeTarget)) {
+            const toolMaxAttempts = Number(cycleOptions.toolMaxAttempts || 3);
+            const retryBaseDelayMs = cycleOptions.retryBaseDelayMs !== undefined ? Number(cycleOptions.retryBaseDelayMs) : undefined;
+            const rateLimitBaseDelayMs = cycleOptions.rateLimitBaseDelayMs !== undefined ? Number(cycleOptions.rateLimitBaseDelayMs) : undefined;
+            const shouldStopRetry = () => signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state);
+            const recycleFn = typeof bridge.recycleMcpLane === 'function'
+              ? (srv, lane) => bridge.recycleMcpLane(srv, lane, { rfchuntRoot, pythonExecutable: pythonExe })
+              : null;
+
             for (let ti = 0; ti < plannedToolSpecs.length; ti++) {
               const spec = plannedToolSpecs[ti];
               if (signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
                 break;
               }
               const toolOrdinal = `[${ti + 1}/${plannedToolSpecs.length}]`;
+              const tierTag = spec.tier || 'sweep';
               this._logVerbose(
                 'stage6',
-                `${toolOrdinal} ▶ Starting ${spec.server}.${spec.tool} (priority=${spec.priority}, timeout=${Math.round(spec.timeoutMs / 1000)}s) — ${spec.reason}`,
+                `${toolOrdinal} [${tierTag}] ▶ Starting ${spec.server}.${spec.tool} (priority=${spec.priority}, timeout=${Math.round(spec.timeoutMs / 1000)}s) — ${spec.reason}`,
                 cycleOptions
               );
-              this.logRouter.info('rfchunt', 'stage6', `Invoking ${spec.server}.${spec.tool} on ${activeTarget} (profile=${toolSelection.profile}, priority=${spec.priority})`);
+              this.logRouter.info('rfchunt', 'stage6', `Invoking ${spec.server}.${spec.tool} on ${activeTarget} (profile=${toolSelection.profile}, tier=${tierTag}, priority=${spec.priority})`);
               const toolStartMs = Date.now();
               try {
-                const tRes = await this._withHeartbeat(
-                  'stage6',
-                  spec.tool,
-                  () => bridge.invokeRfcHuntMcpToolAsync(
-                    spec.server,
-                    spec.tool,
-                    spec.args,
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: spec.timeoutMs, quietMcpLog: mcpQuiet }
+                const retryOut = await runMcpToolWithDynamicRetry(
+                  {
+                    server: spec.server,
+                    tool: spec.tool,
+                    args: spec.args,
+                    timeoutMs: spec.timeoutMs,
+                    lane: spec.lane || 'exec',
+                  },
+                  (curSpec) => this._withHeartbeat(
+                    'stage6',
+                    curSpec.tool,
+                    () => bridge.invokeRfcHuntMcpToolAsync(
+                      curSpec.server,
+                      curSpec.tool,
+                      curSpec.args,
+                      {
+                        rfchuntRoot,
+                        pythonExecutable: pythonExe,
+                        lane: curSpec.lane,
+                        timeoutMs: curSpec.timeoutMs,
+                        quietMcpLog: mcpQuiet,
+                      }
+                    ),
+                    cycleOptions
                   ),
-                  cycleOptions
+                  {
+                    maxAttempts: toolMaxAttempts,
+                    baseDelayMs: retryBaseDelayMs,
+                    rateLimitBaseDelayMs,
+                    signal,
+                    shouldStop: shouldStopRetry,
+                    recycleFn,
+                    onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
+                      const retryLog = `🔄 ${toolOrdinal} [${tierTag}] Retrying ${spec.tool} (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, lane=${nextSpec.lane}, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
+                      this._logVerbose('stage6', retryLog, cycleOptions);
+                      this.logRouter.warn('rfchunt', 'stage6', retryLog);
+                    },
+                  }
                 );
-                mcpToolResults[spec.tool] = tRes;
-                toolsExecutedNames.push(spec.tool);
-                mcpOkCount++;
-                const extracted = extractFindingsFromToolResult(spec.tool, tRes);
-                stage6ToolRuns.push({
-                  tool: spec.tool,
-                  status: 'ok',
-                  findings: extracted,
-                  error: null,
-                });
+                const tRes = retryOut.result;
+                const attempts = retryOut.attempts;
+                const recovered = retryOut.recovered === true;
+                const executedToolName = (retryOut.usedSpec && retryOut.usedSpec.tool) || spec.tool;
                 const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
-                this._logVerbose('stage6', `${toolOrdinal} ✅ ${spec.tool} done in ${sec}s -> findings=${extracted.length}`, cycleOptions);
-                if (spec.tool === 'bb_lean_formal_verify' && tRes && typeof tRes === 'object') {
-                  const leanStatus = tRes.status || 'checked';
-                  const machineChecked = Boolean(tRes.machine_checked);
-                  const modCount = Array.isArray(tRes.modules) ? tRes.modules.length : 0;
+                if (tRes && typeof tRes === 'object' && tRes.installed === false) {
+                  mcpNotInstalledCount++;
+                  mcpToolResults[spec.tool] = tRes;
+                  stage6ToolRuns.push({
+                    tool: spec.tool,
+                    executed_tool: executedToolName,
+                    tier: tierTag,
+                    status: 'not_installed',
+                    attempts,
+                    recovered: false,
+                    findings: [],
+                    error: tRes.error || 'binary missing',
+                  });
                   this._logVerbose(
                     'stage6',
-                    `⚖️ bb_lean_formal_verify: status=${leanStatus}, machine_checked=${machineChecked}, modules=${modCount}`,
+                    `${toolOrdinal} [${tierTag}] ℹ️ ${spec.tool} not installed (${sec}s): ${tRes.error || 'binary missing'}`,
                     cycleOptions
                   );
+                  this.logRouter.info('rfchunt', 'stage6', `${spec.tool} not_installed (${tRes.error || 'binary missing'})`);
+                } else {
+                  if (recovered) mcpRecoveredCount++;
+                  mcpToolResults[spec.tool] = tRes;
+                  toolsExecutedNames.push(spec.tool);
+                  mcpOkCount++;
+                  const extracted = extractFindingsFromToolResult(executedToolName, tRes);
+                  stage6ToolRuns.push({
+                    tool: spec.tool,
+                    executed_tool: executedToolName,
+                    tier: tierTag,
+                    status: 'ok',
+                    attempts,
+                    recovered,
+                    findings: extracted,
+                    error: null,
+                  });
+                  if (recovered) {
+                    this._logVerbose('stage6', `✅ ${toolOrdinal} [${tierTag}] ${spec.tool} recovered on attempt ${attempts} in ${sec}s -> findings=${extracted.length}`, cycleOptions);
+                  } else {
+                    this._logVerbose('stage6', `${toolOrdinal} [${tierTag}] ✅ ${spec.tool} done in ${sec}s -> findings=${extracted.length}`, cycleOptions);
+                  }
+                  if (spec.tool === 'bb_lean_formal_verify' && tRes && typeof tRes === 'object') {
+                    const leanStatus = tRes.status || 'checked';
+                    const machineChecked = Boolean(tRes.machine_checked);
+                    const modCount = Array.isArray(tRes.modules) ? tRes.modules.length : 0;
+                    this._logVerbose(
+                      'stage6',
+                      `⚖️ bb_lean_formal_verify: status=${leanStatus}, machine_checked=${machineChecked}, modules=${modCount}`,
+                      cycleOptions
+                    );
+                  }
+                  this.logRouter.info('rfchunt', 'stage6', `${spec.tool} completed (findings=${extracted.length}, attempts=${attempts})`);
                 }
-                this.logRouter.info('rfchunt', 'stage6', `${spec.tool} completed (findings=${extracted.length})`);
               } catch (toolErr) {
-                const errMsg = toolErr.message || String(toolErr);
-                const isTimeout = /timed out/i.test(errMsg);
-                mcpToolResults[spec.tool] = { error: errMsg };
+                const errMsg = (toolErr && toolErr.message) ? toolErr.message : String(toolErr);
+                const isTimeout = /timed out/i.test(errMsg) || (toolErr && toolErr.errKind === 'timeout');
+                const attempts = (toolErr && toolErr.attempts) || 1;
+                mcpToolResults[spec.tool] = { error: errMsg, attempts };
                 stage6ToolRuns.push({
                   tool: spec.tool,
+                  tier: tierTag,
                   status: isTimeout ? 'timeout' : 'error',
+                  attempts,
+                  recovered: false,
                   findings: [],
                   error: errMsg,
                 });
                 const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
                 this._logVerbose(
                   'stage6',
-                  `${toolOrdinal} ⚠️ ${spec.tool} ${isTimeout ? 'timed out' : 'error'} after ${sec}s: ${errMsg}`,
+                  `${toolOrdinal} [${tierTag}] ⚠️ ${spec.tool} ${isTimeout ? 'timed out' : 'error'} after ${sec}s (attempts=${attempts}): ${errMsg}`,
                   cycleOptions
                 );
-                this.logRouter.warn('rfchunt', 'stage6', `${spec.tool} non-fatal ${isTimeout ? 'timeout' : 'error'}: ${errMsg}`);
+                this.logRouter.warn('rfchunt', 'stage6', `${spec.tool} non-fatal ${isTimeout ? 'timeout' : 'error'} (attempts=${attempts}): ${errMsg}`);
               }
             }
           }
 
           const swarmTimeoutMs = Number(cycleOptions.swarmTimeoutMs || cycleOptions.timeoutMs || 240000);
-          const ensBuilt = bridge.buildRfcHuntEnsembleArgs({
+          const cpuCountS6 = (os.cpus() || []).length || 4;
+          const hasDedicatedGpuS6 = Number(summary.gpu_vram_total || 0) > 0;
+          const isCpuOnlyHost = cpuCountS6 <= 8 && !hasDedicatedGpuS6;
+          const forceLlm = Boolean(cycleOptions.forceLlm);
+          const initialEmbedded = cycleOptions.embedded !== undefined ? Boolean(cycleOptions.embedded) : isCpuOnlyHost;
+          const initialNoLlm = cycleOptions.noLlm !== undefined ? Boolean(cycleOptions.noLlm) : (isCpuOnlyHost && !forceLlm);
+
+          let ensBuilt = bridge.buildRfcHuntEnsembleArgs({
             target: activeTarget,
             proxy,
             program: activeProgram,
@@ -3667,46 +4321,135 @@ class DirectorDaemon {
             pythonExecutable: pythonExe,
             cpuAware: true,
             swarmWorkers: 1,
+            embedded: initialEmbedded,
+            noLlm: initialNoLlm,
           });
           this._logVerbose(
             'ensemble_audit',
-            `▶ Starting rfc_hunt_swarm (target=${path.basename(activeTarget)}, proxy=${proxy}, dryRun=${dryRun}, timeout=${Math.round(swarmTimeoutMs / 1000)}s)...`,
+            `▶ Starting rfc_hunt_swarm (target=${path.basename(activeTarget)}, proxy=${proxy}, dryRun=${dryRun}, embedded=${initialEmbedded}, noLlm=${initialNoLlm}, timeout=${Math.round(swarmTimeoutMs / 1000)}s)...`,
             cycleOptions
           );
           let ensRes = { status: 1, stdout: '', stderr: '' };
           let swarmTimedOut = false;
           let swarmErrMsg = null;
-          try {
-            ensRes = await this._withHeartbeat(
-              'ensemble_audit',
-              'rfc_hunt_swarm',
-              () => this._spawnLoggedProcess(
-                'rfchunt',
-                ensBuilt.pythonExe,
-                ensBuilt.argv,
+          let swarmAttemptsUsed = 0;
+          const maxSwarmAttempts = Math.max(1, Math.min(3, Number(cycleOptions.swarmMaxAttempts || 2) || 2));
+          const swarmRetryDelayMs = cycleOptions.swarmRetryDelayMs !== undefined ? Math.max(0, Number(cycleOptions.swarmRetryDelayMs)) : 2000;
+
+          for (let swarmAttempt = 1; swarmAttempt <= maxSwarmAttempts; swarmAttempt++) {
+            if (signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
+              break;
+            }
+            swarmAttemptsUsed = swarmAttempt;
+            const attemptTimeoutMs = swarmAttempt === 1
+              ? swarmTimeoutMs
+              : Math.min(360000, Math.round(swarmTimeoutMs * 1.5));
+            if (swarmAttempt > 1) {
+              ensBuilt = bridge.buildRfcHuntEnsembleArgs({
+                target: activeTarget,
+                proxy,
+                program: activeProgram,
+                dryRun,
                 rfchuntRoot,
+                pythonExecutable: pythonExe,
+                cpuAware: true,
+                swarmWorkers: 1,
+                quorum: 1,
+                embedded: true,
+                noLlm: true,
+              });
+            }
+            swarmTimedOut = false;
+            swarmErrMsg = null;
+            let attemptErrObj = null;
+            try {
+              ensRes = await this._withHeartbeat(
                 'ensemble_audit',
-                signal,
-                swarmTimeoutMs
-              ),
-              cycleOptions
+                'rfc_hunt_swarm',
+                () => this._spawnLoggedProcess(
+                  'rfchunt',
+                  ensBuilt.pythonExe,
+                  ensBuilt.argv,
+                  rfchuntRoot,
+                  'ensemble_audit',
+                  signal,
+                  attemptTimeoutMs
+                ),
+                cycleOptions
+              );
+            } catch (swarmErr) {
+              attemptErrObj = swarmErr;
+              const errMsg = (swarmErr && swarmErr.message) ? swarmErr.message : String(swarmErr);
+              const isTimeout = /timed out/i.test(errMsg);
+              swarmTimedOut = isTimeout;
+              swarmErrMsg = errMsg;
+              ensRes = {
+                status: isTimeout ? 124 : 1,
+                stdout: (swarmErr && typeof swarmErr.stdout === 'string') ? swarmErr.stdout : '',
+                stderr: (swarmErr && typeof swarmErr.stderr === 'string' && swarmErr.stderr) ? swarmErr.stderr : errMsg,
+              };
+            }
+
+            const swarmSucceeded = !swarmErrMsg && ensRes.status === 0;
+            if (swarmSucceeded) {
+              if (swarmAttempt > 1) {
+                this._logVerbose(
+                  'ensemble_audit',
+                  `✅ rfc_hunt_swarm recovered on attempt ${swarmAttempt}`,
+                  cycleOptions
+                );
+              }
+              break;
+            }
+
+            const errForCheck = attemptErrObj || new Error(swarmErrMsg || ensRes.stderr || ensRes.stdout || `exit_${ensRes.status}`);
+            const canRetrySwarm = (
+              swarmAttempt < maxSwarmAttempts &&
+              !dryRun &&
+              !signal.aborted &&
+              !['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state) &&
+              !isNonRetryableError(errForCheck) &&
+              classifyRetryableError(errForCheck) !== 'rate_limit'
             );
-          } catch (swarmErr) {
-            const errMsg = (swarmErr && swarmErr.message) ? swarmErr.message : String(swarmErr);
-            const isTimeout = /timed out/i.test(errMsg);
-            swarmTimedOut = isTimeout;
-            swarmErrMsg = errMsg;
-            ensRes = {
-              status: isTimeout ? 124 : 1,
-              stdout: (swarmErr && typeof swarmErr.stdout === 'string') ? swarmErr.stdout : '',
-              stderr: (swarmErr && typeof swarmErr.stderr === 'string' && swarmErr.stderr) ? swarmErr.stderr : errMsg,
-            };
-            this._logVerbose(
-              'ensemble_audit',
-              `⚠️ rfc_hunt_swarm ${isTimeout ? `timed out after ${Math.round(swarmTimeoutMs / 1000)}s` : `errored (${errMsg})`} — keeping ${mcpOkCount}/${plannedToolSpecs.length} MCP tool results`,
-              cycleOptions
-            );
-            this.logRouter.warn('rfchunt', 'stage6', `rfc_hunt_swarm non-fatal ${isTimeout ? 'timeout' : 'error'}: ${errMsg}`);
+            if (canRetrySwarm) {
+              const nextTimeoutMs = Math.min(360000, Math.round(swarmTimeoutMs * 1.5));
+              const retryMsg = `🔄 Retrying rfc_hunt_swarm (attempt ${swarmAttempt + 1}/${maxSwarmAttempts}, embedded=true, noLlm=true, timeout=${Math.round(nextTimeoutMs / 1000)}s)`;
+              this._logVerbose('ensemble_audit', retryMsg, cycleOptions);
+              this.logRouter.warn('rfchunt', 'stage6', retryMsg);
+              if (swarmRetryDelayMs > 0) {
+                await new Promise((resolve) => {
+                  if (signal && signal.aborted) {
+                    resolve();
+                    return;
+                  }
+                  let onAbort = null;
+                  const t = setTimeout(() => {
+                    if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+                      signal.removeEventListener('abort', onAbort);
+                    }
+                    resolve();
+                  }, swarmRetryDelayMs);
+                  if (signal && typeof signal.addEventListener === 'function') {
+                    onAbort = () => {
+                      clearTimeout(t);
+                      resolve();
+                    };
+                    signal.addEventListener('abort', onAbort, { once: true });
+                  }
+                });
+              }
+              continue;
+            }
+
+            if (swarmErrMsg) {
+              this._logVerbose(
+                'ensemble_audit',
+                `⚠️ rfc_hunt_swarm ${swarmTimedOut ? `timed out after ${Math.round(attemptTimeoutMs / 1000)}s` : `errored (${swarmErrMsg})`} — keeping ${mcpOkCount}/${plannedToolSpecs.length} MCP tool results`,
+                cycleOptions
+              );
+              this.logRouter.warn('rfchunt', 'stage6', `rfc_hunt_swarm non-fatal ${swarmTimedOut ? 'timeout' : 'error'}: ${swarmErrMsg}`);
+            }
+            break;
           }
           const parsedJson = parseSwarmJsonFromStdout(ensRes.stdout);
           if (/429|too many requests|rate limit/i.test(ensRes.stderr || '')) {
@@ -3726,6 +4469,8 @@ class DirectorDaemon {
           stage6ToolRuns.push({
             tool: 'rfc_hunt_swarm',
             status: swarmErrMsg ? (swarmTimedOut ? 'timeout' : 'error') : (ensRes.status === 0 ? (dryRun ? 'dry_run' : 'ok') : 'error'),
+            attempts: swarmAttemptsUsed,
+            recovered: swarmAttemptsUsed > 1 && !swarmErrMsg && ensRes.status === 0,
             findings: swarmFindings,
             error: swarmErrMsg || (ensRes.status === 0 ? null : `exit_${ensRes.status}`),
           });
@@ -3758,6 +4503,12 @@ class DirectorDaemon {
             program_profile: toolSelection.profile,
             tool_selection_rationale: toolSelection.rationale,
             installed_tools_count: installedToolsCount,
+            tier_counts: tc,
+            skipped_tools: skippedArr,
+            mcp_not_installed_count: mcpNotInstalledCount,
+            tool_routing_manifest_count: Object.keys(toolSelection.toolRoutingManifest || {}).length,
+            tool_routing_manifest: toolSelection.toolRoutingManifest || {},
+            mcp_recovered_count: mcpRecoveredCount,
             mcp_findings: mergedStage6.merged_findings,
             merged_findings: mergedStage6.merged_findings,
             per_tool_results: mergedStage6.per_tool_results,
@@ -3775,6 +4526,9 @@ class DirectorDaemon {
           summary.installed_tools_count = installedToolsCount;
           summary.tools_executed = toolsExecutedCount;
           summary.tools_executed_names = allExecNames;
+          if (mcpRecoveredCount > 0) {
+            summary.mcp_recovered_count = mcpRecoveredCount;
+          }
           this.state.program_profile = toolSelection.profile;
           this.state.tool_selection_rationale = toolSelection.rationale;
           this.state.installed_tools_count = installedToolsCount;
@@ -3783,12 +4537,15 @@ class DirectorDaemon {
 
           const swarmStateLabel = ensRes.status === 0 ? 'ok' : (swarmTimedOut ? 'timeout' : `exit_${ensRes.status}`);
           stageRec.status = (ensRes.status === 0 || mcpOkCount > 0) ? (dryRun ? 'dry_run' : 'ok') : 'error';
+          const tiersStr = `tiers=${tc.primary}/${tc.secondary}/${tc.sweep}`;
+          const notInstStr = mcpNotInstalledCount > 0 ? `, not_installed=${mcpNotInstalledCount}` : '';
+          const missingArtStr = skippedArr.length > 0 ? `, missing_artifact=${skippedArr.length}` : '';
           if (dryRun) {
-            stageRec.key_output = `swarm=${ensRes.status === 0 ? 'dry_run' : swarmStateLabel}, profile=${toolSelection.profile}, installed=${installedToolsCount}, planned_mcp_tools=${plannedMcpToolNames.length}, proxy=${proxy}`;
+            stageRec.key_output = `swarm=${ensRes.status === 0 ? 'dry_run' : swarmStateLabel}, profile=${toolSelection.profile}, installed=${installedToolsCount}, planned_mcp_tools=${plannedMcpToolNames.length}, ${tiersStr}${missingArtStr}, proxy=${proxy}`;
           } else {
-            stageRec.key_output = `swarm=${swarmStateLabel}, profile=${toolSelection.profile}, installed=${installedToolsCount}, mcp_tools=${mcpOkCount}/${plannedToolSpecs.length}, merged_findings=${totalFindingsCount}, proxy=${proxy}`;
+            stageRec.key_output = `swarm=${swarmStateLabel}, profile=${toolSelection.profile}, installed=${installedToolsCount}, mcp_tools=${mcpOkCount}/${plannedToolSpecs.length}, ${tiersStr}${notInstStr}${missingArtStr}${mcpRecoveredCount > 0 ? `, recovered=${mcpRecoveredCount}` : ''}, merged_findings=${totalFindingsCount}, proxy=${proxy}`;
           }
-          summary.audit_status = `ensemble=${stageRec.status} (profile=${toolSelection.profile}, installed=${installedToolsCount}, tools=${toolsExecutedCount}, findings=${totalFindingsCount})`;
+          summary.audit_status = `ensemble=${stageRec.status} (profile=${toolSelection.profile}, installed=${installedToolsCount}, tools=${toolsExecutedCount}, findings=${totalFindingsCount}${mcpRecoveredCount > 0 ? `, recovered=${mcpRecoveredCount}` : ''})`;
           stageRec.details = ensembleOutput;
         } else if (stage === 'qa_and_handoff') {
           let pocVerifications = [];
@@ -4088,32 +4845,60 @@ class DirectorDaemon {
                 `▶ Starting bb_synthesize_and_stage_drafts (candidates=${candidates.length}, program=${activeProgram}, dryRun=false)...`,
                 cycleOptions
               );
-              synthResult = await this._withHeartbeat(
-                'qa_and_handoff',
-                'bb_synthesize_and_stage_drafts',
-                () => bridge.invokeRfcHuntMcpToolAsync(
-                  'rfchunt-bugbounty',
-                  'bb_synthesize_and_stage_drafts',
+              try {
+                const synthRetry = await runMcpToolWithDynamicRetry(
                   {
-                    findings: candidates,
-                    program_handle: activeProgram,
-                    repo_path: activeTarget,
-                    out_dir: h1OutDir,
-                    max_drafts: 3,
-                    create_verification_zip: createVerificationZip,
-                    run_sandbox_verification: runSandboxVerification,
-                    dry_run: false,
-                  },
-                  {
-                    rfchuntRoot,
-                    pythonExecutable: pythonExe,
-                    lane: runSandboxVerification ? 'exec' : 'query',
+                    server: 'rfchunt-bugbounty',
+                    tool: 'bb_synthesize_and_stage_drafts',
+                    args: {
+                      findings: candidates,
+                      program_handle: activeProgram,
+                      repo_path: activeTarget,
+                      out_dir: h1OutDir,
+                      max_drafts: 3,
+                      create_verification_zip: createVerificationZip,
+                      run_sandbox_verification: runSandboxVerification,
+                      dry_run: false,
+                    },
                     timeoutMs: runSandboxVerification ? 120000 : 60000,
-                    quietMcpLog: mcpQuiet,
+                    lane: runSandboxVerification ? 'exec' : 'query',
+                  },
+                  (curSpec) => this._withHeartbeat(
+                    'qa_and_handoff',
+                    curSpec.tool,
+                    () => bridge.invokeRfcHuntMcpToolAsync(
+                      curSpec.server,
+                      curSpec.tool,
+                      curSpec.args,
+                      {
+                        rfchuntRoot,
+                        pythonExecutable: pythonExe,
+                        lane: curSpec.lane,
+                        timeoutMs: curSpec.timeoutMs,
+                        quietMcpLog: mcpQuiet,
+                      }
+                    ),
+                    cycleOptions
+                  ),
+                  {
+                    maxAttempts: Number(cycleOptions.synthMaxAttempts || 2),
+                    baseDelayMs: cycleOptions.retryBaseDelayMs,
+                    signal,
+                    shouldStop: () => signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state),
+                    recycleFn: typeof bridge.recycleMcpLane === 'function'
+                      ? (srv, lane) => bridge.recycleMcpLane(srv, lane, { rfchuntRoot, pythonExecutable: pythonExe })
+                      : null,
+                    onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
+                      const retryMsg = `🔄 Retrying bb_synthesize_and_stage_drafts (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
+                      this._logVerbose('qa_and_handoff', retryMsg, cycleOptions);
+                      this.logRouter.warn('rfchunt', 'qa_and_handoff', retryMsg);
+                    },
                   }
-                ).catch((e) => ({ error: e.message || String(e) })),
-                cycleOptions
-              );
+                );
+                synthResult = synthRetry.result;
+              } catch (e) {
+                synthResult = { error: (e && e.message) ? e.message : String(e) };
+              }
               logSynthSummary(synthResult);
               if (synthResult && typeof synthResult === 'object') {
                 if (synthResult.lean4_quality_gate) {
@@ -4920,11 +5705,17 @@ module.exports = {
   computeBackoffSec,
   sendHttpControlRequest,
   inspectTargetCapabilities,
+  MCP_NON_STAGE6_TOOL_CATALOG,
   selectToolsForProgramAndSurface,
   normalizeCandidateFinding,
   mergeToolFindingsNonNegating,
+  extractFindingsFromToolResult,
   mapCandidateToProofOracleSpec,
   inferProgramFromRepoDir,
   classifyProgramBountyTier,
+  isNonRetryableError,
+  classifyRetryableError,
+  buildRetryFallbackSpec,
+  runMcpToolWithDynamicRetry,
   DirectorDaemon,
 };

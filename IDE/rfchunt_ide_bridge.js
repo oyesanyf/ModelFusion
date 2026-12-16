@@ -617,6 +617,31 @@ class McpLaneWorker {
     }
   }
 
+  recycle(reason = 'manual_recycle') {
+    if (this.disposed) return false;
+    const hadChild = Boolean(this.child);
+    if (this.child) {
+      const ch = this.child;
+      ch.__recycledOnTimeout = true;
+      if (this.child === ch) {
+        this.child = null;
+      }
+      this.initialized = false;
+      this.initializingPromise = null;
+      for (const [id, pending] of this.inFlight.entries()) {
+        clearTimeout(pending.timer);
+        this.inFlight.delete(id);
+        pending.reject(new Error(`RFCHunt MCP worker '${this.serverKey}-${this.lane}' recycled (${reason})`));
+      }
+      this._setStreamRefState(false);
+      this._killChildTree(ch);
+    }
+    this.initialized = false;
+    this.crashCount = 0;
+    this.backoffUntil = 0;
+    return hadChild;
+  }
+
   dispose() {
     this.disposed = true;
     while (this.queue.length > 0) {
@@ -661,6 +686,29 @@ class RfcHuntMcpClient {
     return worker.callTool(toolName, toolArgs, timeoutMs);
   }
 
+  recycleLane(serverKey, lane = 'exec', options = {}) {
+    const targetPrefix = `${serverKey}::${lane}::`;
+    let recycled = false;
+    if (options.rfchuntRoot || options.pythonExecutable) {
+      const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot || this.options.rfchuntRoot);
+      const pythonExe = options.pythonExecutable || this.options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+      const exactKey = `${serverKey}::${lane}::${rfchuntRoot}::${pythonExe}`;
+      const w = this.lanes.get(exactKey);
+      if (w) {
+        w.recycle('explicit_lane_recycle');
+        recycled = true;
+      }
+      return recycled;
+    }
+    for (const [k, w] of this.lanes.entries()) {
+      if (k.startsWith(targetPrefix)) {
+        w.recycle('explicit_lane_recycle');
+        recycled = true;
+      }
+    }
+    return recycled;
+  }
+
   dispose() {
     for (const w of this.lanes.values()) {
       w.dispose();
@@ -681,6 +729,11 @@ function disposeMcpPool() {
     _sharedMcpClient.dispose();
     _sharedMcpClient = null;
   }
+}
+function recycleMcpLane(serverKey, lane = 'exec', options = {}) {
+  const pool = options.mcpClient instanceof RfcHuntMcpClient ? options.mcpClient : _sharedMcpClient;
+  if (!pool || typeof pool.recycleLane !== 'function') return false;
+  return pool.recycleLane(serverKey, lane, options);
 }
 
 /**
@@ -2817,6 +2870,7 @@ module.exports = {
   RfcHuntMcpClient,
   getSharedMcpPool,
   disposeMcpPool,
+  recycleMcpLane,
   setBridgeLogRouter,
   getBridgeLogRouter,
   acquireAutoProvisionLock,
