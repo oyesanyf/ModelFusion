@@ -23,7 +23,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const {
@@ -31,8 +31,10 @@ const {
   acquireDirectorLock,
   releaseDirectorLock,
   sendHttpControlRequest,
+  inspectTargetCapabilities,
   selectToolsForProgramAndSurface,
   mergeToolFindingsNonNegating,
+  mapCandidateToProofOracleSpec,
   inferProgramFromRepoDir,
   classifyProgramBountyTier,
 } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
@@ -2296,16 +2298,956 @@ async function main() {
     }
   });
 
+  await runTest('R6.19: Verbose logging enabled by default on DirectorDaemon streams per-stage/tool/draft/intent/heartbeat lines (secrets redacted) and --quiet suppresses chatter', async () => {
+    const tmpDir = makeTempDir('director-r6-verbose-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const repoStripe = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'stripe__stripe-node');
+    fs.mkdirSync(repoStripe, { recursive: true });
+    fs.writeFileSync(path.join(repoStripe, 'index.js'), 'const express = require("express");\n', 'utf8');
+    fs.writeFileSync(path.join(repoStripe, 'package.json'), '{"name":"stripe-node"}\n', 'utf8');
+
+    const logDirVerbose = path.join(tmpDir, 'logs-verbose');
+    const logDirQuiet = path.join(tmpDir, 'logs-quiet');
+    const mockSrv = await startMockLoopbackServer({ hitlChallenge: false });
+
+    const swarmScript = path.join(tmpDir, 'mock_swarm.js');
+    fs.writeFileSync(
+      swarmScript,
+      [
+        'console.log("Scanning target routes with ensemble engines...");',
+        'console.log("HACKERONE_API_TOKEN=supersecret_token_999");',
+        'console.log(JSON.stringify({ findings: [{ title: "Swarm SSRF", severity: "high", file: "index.js", line: 1 }] }));',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const buildVerboseMockBridge = () => {
+      const b = createMockBridge(tmpRfc);
+      b.buildRfcHuntEnsembleArgs = () => ({
+        pythonExe: process.execPath,
+        argv: [swarmScript],
+      });
+      b.invokeRfcHuntMcpToolAsync = async (_srv, toolName) => {
+        if (toolName === 'autonomous_24x7_status') {
+          return { status: 'ok', violation_breaker_tripped: false, critical_violations: 0 };
+        }
+        if (toolName === 'rfchunt_provision_tools') {
+          return { status: 'ok', installed_count: 10, total: 10 };
+        }
+        if (toolName === 'art_sync_gmail_hackerone_rl') {
+          return {
+            status: 'ok',
+            events_parsed: 3,
+            new_events_ingested: 1,
+            private_invitations_count: 1,
+            new_private_invitations: [{ program_handle: 'stripe', invitation_url: 'https://hackerone.com/stripe' }],
+            signal_score: 7.5,
+          };
+        }
+        if (toolName === 'bb_hackerone_api') {
+          return {
+            status: 'ok',
+            invitations: [{ program_handle: 'stripe', invitation_url: 'https://hackerone.com/stripe' }],
+            notifications: [],
+            needs_action_reports: [{ id: '999111', title: 'Provide PoC', state: 'needs-more-info' }],
+            offers_bounties: true,
+            gateway_vpn_required: false,
+            has_required_custom_fields: false,
+            scope_exclusions_count: 1,
+            latest_policy_version_at: '2026-12-01T00:00:00Z',
+            hacktivity: [{ title: 'Disclosed SSRF', cwe: 'CWE-918', severity_rating: 'high' }],
+          };
+        }
+        if (toolName === 'bb_rank_programs') {
+          return {
+            ranked_programs: [
+              { handle: 'stripe', offers_bounties: true, max_bounty: 25000 },
+            ],
+          };
+        }
+        if (toolName === 'replenish_hunt_queue') {
+          return {
+            replenished_targets: [{ local_path: repoStripe, program_handle: 'stripe' }],
+          };
+        }
+        if (toolName === 'bb_run_fast_ooda') {
+          await new Promise((r) => setTimeout(r, 70));
+          return {
+            stage1_production_count: 4,
+            clusters: [{ title: 'Cluster Auth', severity: 'medium', file: 'index.js', line: 1 }],
+            facts: ['fact1'],
+            top_candidates: [
+              { title: 'OODA Auth Bypass', severity: 'high', file: 'index.js', line: 1 },
+            ],
+          };
+        }
+        if (toolName === 'bb_synthesize_and_stage_drafts') {
+          return {
+            triaged_count: 2,
+            filtered_noise_count: 1,
+            qa_passed_count: 1,
+            staged_count: 1,
+            verification_zip_paths: [path.join(tmpDir, 'stripe_poc.zip')],
+            rejected_reasons: ['info_only_noise'],
+            staged_drafts: [
+              {
+                title: 'OODA Auth Bypass',
+                severity: 'high',
+                cwe: 'CWE-287',
+                qa_status: 'passed',
+                verification_backend: 'linux_sandbox',
+                verification_status: 'verified',
+                attachment_zip_path: path.join(tmpDir, 'stripe_poc.zip'),
+                staged: true,
+              },
+            ],
+          };
+        }
+        if (toolName === 'bb_qa_drafts') {
+          return { passed_count: 1, reports: [{ passed: true }] };
+        }
+        if (toolName === 'bb_check_drafts') {
+          return { ready_count: 1, drafts: [{ title: 'OODA Auth Bypass' }] };
+        }
+        if (toolName === 'post_ready_drafts') {
+          return {
+            staged_count: 1,
+            results: [
+              {
+                program_handle: 'stripe',
+                status: 'draft_created',
+                report_intent_id: '777001',
+                uploaded_attachments: ['stripe_poc.zip'],
+                staged: true,
+              },
+            ],
+          };
+        }
+        if (toolName === 'reclaim_runtime_memory') {
+          return { status: 'reclaimed' };
+        }
+        return {
+          findings: [{ title: `Finding from ${toolName}`, severity: 'medium', file: 'index.js', line: 1 }],
+        };
+      };
+      return b;
+    };
+
+    let daemonVerbose = null;
+    let daemonQuiet = null;
+    const prevBridgeRouter = bridge.getBridgeLogRouter();
+    try {
+      daemonVerbose = new DirectorDaemon({
+        logDir: logDirVerbose,
+        rfchuntRoot: tmpRfc,
+        port: mockSrv.port,
+        writeFiles: true,
+        heartbeatIntervalMs: 25,
+        bridge: buildVerboseMockBridge(),
+      });
+      assert.strictEqual(daemonVerbose.defaultConfig.verbose, true, 'verbose must be true by default');
+
+      const vReport = await daemonVerbose.runOnce({
+        explicitTarget: false,
+        target: tmpRfc,
+      });
+      assert.ok(vReport.status === 'ok' || vReport.status === 'partial', `Expected ok/partial, got ${vReport.status}`);
+      daemonVerbose.logRouter.flushAll();
+
+      const directorLogPath = path.join(logDirVerbose, 'director.log');
+      assert.ok(fs.existsSync(directorLogPath), 'director.log must exist');
+      const vLog = fs.readFileSync(directorLogPath, 'utf8');
+
+      assert.ok(vLog.includes('=== Cycle #1 started'), 'Logs cycle banner');
+      assert.ok(vLog.includes('ModelFusion :'), 'Logs Stage 1 ModelFusion health');
+      assert.ok(vLog.includes('Ollama :11434='), 'Logs Stage 1 Ollama status');
+      assert.ok(vLog.includes('Violation Breaker=CLEAN'), 'Logs Stage 1 Violation Breaker');
+      assert.ok(vLog.includes('HackerOne .env.local:'), 'Logs Stage 1 .env.local check');
+      assert.ok(vLog.includes('#999111') && vLog.includes('RoE/strike check=CLEAN'), 'Logs Stage 2 needs-action IDs & RoE check');
+      assert.ok(vLog.includes('CHALLENGE_VISIBLE: NO'), 'Logs Stage 3 HITL verdict');
+      assert.ok(vLog.includes('Target selection pool:') && vLog.includes('paid_bbp='), 'Logs Stage 4 Paid BBP pool selection');
+      assert.ok(vLog.includes('HackerOne API compliance (stripe):'), 'Logs Stage 4 HackerOne API compliance');
+      assert.ok(vLog.includes('Candidate 1/1:'), 'Logs Stage 5 top candidate');
+      assert.ok(vLog.includes('⏳ bb_run_fast_ooda still running'), 'Logs Stage 5 heartbeat');
+      assert.ok(vLog.includes('Scanning target routes with ensemble engines...'), 'Mirrors non-JSON swarm progress into director');
+      assert.ok(!vLog.includes('supersecret_token_999'), 'Redacts secrets from mirrored swarm lines');
+      assert.ok(vLog.includes('HACKERONE_API_TOKEN=[REDACTED]'), 'Replaces secret with [REDACTED]');
+      assert.ok(vLog.includes('▶ Starting ') && vLog.includes('✅ '), 'Logs Stage 6 per-tool start & completion to director');
+      assert.ok(vLog.includes('Non-negating merge:'), 'Logs Stage 6 merge summary');
+      assert.ok(vLog.includes('Synthesizer summary:'), 'Logs Stage 7 synthesizer summary');
+      assert.ok(vLog.includes('📄 Staged [high] OODA Auth Bypass'), 'Logs Stage 7 per-draft staged line');
+      assert.ok(vLog.includes('🚀 Portal draft (stripe): status=draft_created, intent=#777001, attachments=[stripe_poc.zip], auto_submitted=false'), 'Logs Stage 7 portal intent & attachments');
+
+      // Test MCP wire logging on bridge.invokeRfcHuntMcpToolAsync
+      bridge.setBridgeLogRouter(daemonVerbose.logRouter);
+      const mockMcpClient = Object.create(bridge.RfcHuntMcpClient.prototype);
+      mockMcpClient.invokeTool = async () => ({ status: 'ok' });
+      await bridge.invokeRfcHuntMcpToolAsync('rfchunt', 'bb_check_drafts', {}, { mcpClient: mockMcpClient });
+      await bridge.invokeRfcHuntMcpToolAsync('rfchunt', 'bb_check_drafts', {}, { mcpClient: mockMcpClient, quietMcpLog: true });
+      daemonVerbose.logRouter.flushAll();
+      const vLogAfterWire = fs.readFileSync(directorLogPath, 'utf8');
+      assert.ok(vLogAfterWire.includes('→ [query] rfchunt.bb_check_drafts'), 'Bridge logs MCP wire start to director');
+      assert.ok(vLogAfterWire.includes('← [query] rfchunt.bb_check_drafts ok'), 'Bridge logs MCP wire completion to director');
+
+      // Test --quiet / verbose: false suppresses verbose sub-step chatter
+      daemonQuiet = new DirectorDaemon({
+        logDir: logDirQuiet,
+        rfchuntRoot: tmpRfc,
+        port: mockSrv.port,
+        writeFiles: true,
+        verbose: false,
+        heartbeatIntervalMs: 25,
+        bridge: buildVerboseMockBridge(),
+      });
+      assert.strictEqual(daemonQuiet.defaultConfig.verbose, false, 'verbose: false respected');
+      const qReport = await daemonQuiet.runOnce({
+        explicitTarget: false,
+        target: tmpRfc,
+        verbose: false,
+      });
+      assert.ok(qReport.status === 'ok' || qReport.status === 'partial');
+      daemonQuiet.logRouter.flushAll();
+
+      const qLog = fs.readFileSync(path.join(logDirQuiet, 'director.log'), 'utf8');
+      assert.ok(qLog.includes("Starting stage 'preflight'"), 'Quiet mode preserves standard stage start line');
+      assert.ok(qLog.includes('Finished '), 'Quiet mode preserves standard stage finished line');
+      assert.ok(!qLog.includes('=== Cycle #'), 'Quiet mode suppresses cycle banner');
+      assert.ok(!qLog.includes('📄 Staged'), 'Quiet mode suppresses per-draft verbose line');
+      assert.ok(!qLog.includes('🚀 Portal draft'), 'Quiet mode suppresses per-portal verbose line');
+      assert.ok(!qLog.includes('⏳ bb_run_fast_ooda still running'), 'Quiet mode suppresses heartbeat');
+      assert.ok(!qLog.includes('Scanning target routes with ensemble engines...'), 'Quiet mode suppresses swarm mirroring');
+    } finally {
+      bridge.setBridgeLogRouter(prevBridgeRouter || null);
+      if (daemonVerbose) await daemonVerbose.dispose();
+      if (daemonQuiet) await daemonQuiet.dispose();
+      await mockSrv.close();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // M5 / R1 / R3 / R9 / Build-426 Comprehensive Tests
+  // -------------------------------------------------------------------------
+  await runTest('R3.1: Stage 1 preflight calls all 5 safe diagnostic tools with non-fatal error handling', async () => {
+    const tmpDir = makeTempDir('director-r3-s1-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const seenCalls = [];
+    let daemon = null;
+    try {
+      const diagBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (srv, toolName, toolArgs, opts) => {
+          seenCalls.push({ srv, tool: toolName, args: toolArgs || {}, opts });
+          if (toolName === 'get_replicator_containment_posture') {
+            return { status: 'armed', job_object_kill_on_close_active: true };
+          }
+          if (toolName === 'art_rl_status') {
+            return { status: 'ok', training_tier: 'tier1_zero_vram' };
+          }
+          if (toolName === 'raptor_status') {
+            return { available: true, status: 'ready' };
+          }
+          if (toolName === 'get_database_stats') {
+            return { rfcs_ingested: 42, probes_generated: 120 };
+          }
+          if (toolName === 'android_studio_status') {
+            throw new Error('android sdk not installed');
+          }
+          if (toolName === 'rfchunt_provision_tools') {
+            return { status: 'ok', installed_count: 10, total: 10 };
+          }
+          return { status: 'ok', violation_breaker_tripped: false };
+        },
+      });
+      daemon = new DirectorDaemon({ logDir, rfchuntRoot: tmpRfc, writeFiles: true, bridge: diagBridge });
+      const report = await daemon.runOnce({ target: tmpRfc, stages: ['preflight'] });
+      assert.strictEqual(report.status, 'ok', 'Non-fatal diagnostic error must not fail Stage 1');
+      const s1 = report.stages_executed.find((s) => s.stage === 'preflight');
+      for (const expectedTool of [
+        'get_replicator_containment_posture',
+        'art_rl_status',
+        'raptor_status',
+        'get_database_stats',
+        'android_studio_status',
+      ]) {
+        const call = seenCalls.find((c) => c.tool === expectedTool);
+        assert.ok(call, `Stage 1 must invoke ${expectedTool}`);
+        assert.strictEqual(call.opts.lane, 'query', `${expectedTool} must run on query lane`);
+      }
+      const artCall = seenCalls.find((c) => c.tool === 'art_rl_status');
+      assert.strictEqual(artCall.args.probe_endpoints, false);
+      const adbCall = seenCalls.find((c) => c.tool === 'android_studio_status');
+      assert.strictEqual(adbCall.args.include_adb_devices, false);
+      assert.strictEqual(s1.details.replicator_containment_posture.job_object_kill_on_close_active, true);
+      assert.strictEqual(s1.details.database_stats.rfcs_ingested, 42);
+      assert.ok(s1.details.android_studio_status.error, 'Non-fatal error captured in Stage 1 details');
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R3.2: Stage 4 invokes bb_score_fresh_commits when bb_freshness_watch returns candidates (and skips when empty)', async () => {
+    const tmpDir = makeTempDir('director-r3-s4-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const repoDir = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache', 'anthropics__claude-code');
+    fs.mkdirSync(repoDir, { recursive: true });
+    const logDir = path.join(tmpDir, 'logs');
+    const calls = [];
+    let freshCandidates = [{ repo: 'anthropics/claude-code', sha: 'abc123' }];
+    let daemon = null;
+    try {
+      const s4Bridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          calls.push({ tool: toolName, args: toolArgs || {} });
+          if (toolName === 'bb_rank_programs') {
+            return { ranked_programs: [{ handle: 'anthropic', offers_bounties: true, roe_automated_prohibited: false }] };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return { status: 'ok', replenished_targets: [{ local_path: repoDir, program_handle: 'anthropic' }] };
+          }
+          if (toolName === 'bb_freshness_watch') {
+            return { status: 'ok', candidates: freshCandidates };
+          }
+          if (toolName === 'bb_score_fresh_commits') {
+            return { status: 'ok', scored: [{ sha: 'abc123', score: 0.91 }], scored_count: 1 };
+          }
+          return { status: 'ok' };
+        },
+      });
+      daemon = new DirectorDaemon({ logDir, rfchuntRoot: tmpRfc, explicitTarget: false, writeFiles: true, bridge: s4Bridge });
+
+      const rWith = await daemon.runOnce({ target: tmpDir, explicitTarget: false, stages: ['program_rank'] });
+      assert.strictEqual(rWith.status, 'ok');
+      const scoreCall = calls.find((c) => c.tool === 'bb_score_fresh_commits');
+      assert.ok(scoreCall, 'bb_score_fresh_commits invoked when candidates present');
+      assert.deepStrictEqual(scoreCall.args.candidates, freshCandidates);
+      const s4With = rWith.stages_executed.find((s) => s.stage === 'program_rank');
+      assert.strictEqual(s4With.details.score_fresh_commits.scored_count, 1);
+
+      calls.length = 0;
+      freshCandidates = [];
+      const rWithout = await daemon.runOnce({ target: tmpDir, explicitTarget: false, stages: ['program_rank'] });
+      assert.strictEqual(rWithout.status, 'ok');
+      assert.ok(!calls.some((c) => c.tool === 'bb_score_fresh_commits'), 'bb_score_fresh_commits skipped when candidates empty');
+
+      const rDry = await daemon.runOnce({ target: tmpDir, explicitTarget: false, dryRun: true, stages: ['program_rank'] });
+      const s4Dry = rDry.stages_executed.find((s) => s.stage === 'program_rank');
+      assert.ok(s4Dry.details.planned_tools.includes('bb_score_fresh_commits'), 'dryRun plans bb_score_fresh_commits');
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R3.3: inspectTargetCapabilities & Stage 6 wire all 13 safe tools with strict gating & authorized=false', async () => {
+    const tmpDir = makeTempDir('director-r3-s6-');
+    try {
+      // Case A: Minimal Python-only repo (gated tools strictly omitted)
+      const minDir = path.join(tmpDir, 'min_repo');
+      fs.mkdirSync(minDir, { recursive: true });
+      fs.writeFileSync(path.join(minDir, 'app.py'), 'print("ok")\n', 'utf8');
+
+      const minCaps = inspectTargetCapabilities(minDir);
+      assert.strictEqual(minCaps.hasHarFiles, false);
+      assert.deepStrictEqual(minCaps.openApiPaths, []);
+      assert.deepStrictEqual(minCaps.scopePaths, []);
+      assert.strictEqual(minCaps.hasDotnetArtifacts, false);
+
+      const minSel = selectToolsForProgramAndSurface({ handle: 'generic', rfchuntRoot: tmpDir }, minDir, {});
+      const minToolMap = new Map(minSel.orderedTools.map((t) => [t.tool, t]));
+      for (const uncond of [
+        'run_formal_verification',
+        'bb_lean_formal_verify',
+        'run_preflight_discovery',
+        'run_web_llm_security_audit',
+        'raptor_describe_target',
+        'rea_analyze_surface',
+      ]) {
+        assert.ok(minToolMap.has(uncond), `Unconditional safe tool ${uncond} must be selected`);
+      }
+      assert.strictEqual(minToolMap.get('run_preflight_discovery').args.live, false);
+      assert.strictEqual(minToolMap.get('rea_analyze_surface').args.authorized, false);
+      assert.strictEqual(
+        minToolMap.get('bb_lean_formal_verify').args.lean_dir,
+        path.join(tmpDir, 'formal', 'lean4'),
+        'bb_lean_formal_verify falls back to rfchuntRoot/formal/lean4'
+      );
+      for (const gatedOut of [
+        'har_threat_hunt',
+        'run_pe_dotnet_audit',
+        'artex_import_surface',
+        'rogue_ai_evaluate_suite',
+        'run_replicator_harness',
+        'bb_monitor_js_bundle_delta',
+        'audit_agent_skill_package',
+      ]) {
+        assert.ok(!minToolMap.has(gatedOut), `Strictly gated tool ${gatedOut} must be omitted on minimal repo`);
+      }
+
+      // Case B: Rich surface with HAR, OpenAPI, scope, JS, MCP/SKILL, Lean4, and .csproj/.dll
+      const richDir = path.join(tmpDir, 'rich_repo');
+      fs.mkdirSync(path.join(richDir, 'formal', 'lean4'), { recursive: true });
+      fs.writeFileSync(path.join(richDir, 'traffic.har'), '{"log":{"entries":[]}}', 'utf8');
+      fs.writeFileSync(path.join(richDir, 'openapi.json'), '{"openapi":"3.0.0"}', 'utf8');
+      fs.writeFileSync(path.join(richDir, 'program-scope.yaml'), 'targets: []\n', 'utf8');
+      fs.writeFileSync(path.join(richDir, 'bundle.js'), 'console.log(1);\n', 'utf8');
+      fs.writeFileSync(path.join(richDir, 'mcp_tool.py'), '# mcp\n', 'utf8');
+      fs.writeFileSync(path.join(richDir, 'SKILL.md'), '# skill\n', 'utf8');
+      fs.writeFileSync(path.join(richDir, 'Service.csproj'), '<Project/>\n', 'utf8');
+
+      const richCaps = inspectTargetCapabilities(richDir);
+      assert.strictEqual(richCaps.hasHarFiles, true);
+      assert.strictEqual(richCaps.harFiles.length, 1);
+      assert.strictEqual(richCaps.openApiPaths.length, 1);
+      assert.strictEqual(richCaps.scopePaths.length, 1);
+      assert.strictEqual(richCaps.hasDotnetArtifacts, true);
+      assert.strictEqual(richCaps.hasLean4Workspace, true);
+
+      // Also verify .exe / .dll / .bin / .pe / .sln matching in hasDotnetArtifacts
+      for (const ext of ['.exe', '.dll', '.bin', '.pe', '.sln']) {
+        const extDir = path.join(tmpDir, `ext_${ext.slice(1)}`);
+        fs.mkdirSync(extDir, { recursive: true });
+        fs.writeFileSync(path.join(extDir, `sample${ext}`), 'x', 'utf8');
+        assert.strictEqual(inspectTargetCapabilities(extDir).hasDotnetArtifacts, true, `hasDotnetArtifacts matches ${ext}`);
+      }
+
+      const richSel = selectToolsForProgramAndSurface(
+        { handle: 'anthropic', ai_in_scope: true, rfchuntRoot: tmpDir },
+        richDir,
+        {}
+      );
+      const richMap = new Map(richSel.orderedTools.map((t) => [t.tool, t]));
+      for (const all13 of [
+        'run_formal_verification',
+        'bb_lean_formal_verify',
+        'run_preflight_discovery',
+        'run_web_llm_security_audit',
+        'raptor_describe_target',
+        'rea_analyze_surface',
+        'bb_monitor_js_bundle_delta',
+        'audit_agent_skill_package',
+        'artex_import_surface',
+        'har_threat_hunt',
+        'run_pe_dotnet_audit',
+        'rogue_ai_evaluate_suite',
+        'run_replicator_harness',
+      ]) {
+        assert.ok(richMap.has(all13), `Expected all 13 Stage 6 tools; missing ${all13}`);
+      }
+      assert.strictEqual(richMap.get('bb_lean_formal_verify').args.lean_dir, path.join(richDir, 'formal', 'lean4'));
+      assert.strictEqual(richMap.get('har_threat_hunt').args.har_path, richCaps.harFiles[0]);
+      assert.strictEqual(richMap.get('har_threat_hunt').args.enable_llm, false);
+      assert.strictEqual(richMap.get('run_pe_dotnet_audit').args.include_host_audit, false);
+      assert.strictEqual(richMap.get('rea_analyze_surface').args.authorized, false);
+      assert.strictEqual(richMap.get('rogue_ai_evaluate_suite').args.offline, true);
+      assert.strictEqual(richMap.get('rogue_ai_evaluate_suite').args.include_transcripts, false);
+      assert.strictEqual(richMap.get('run_replicator_harness').args.include_live_job_object, false);
+      assert.strictEqual(richMap.get('artex_import_surface').args.openapi_path, richCaps.openApiPaths[0]);
+      assert.strictEqual(richMap.get('artex_import_surface').args.har_path, richCaps.harFiles[0]);
+      assert.strictEqual(richMap.get('artex_import_surface').args.scope_path, richCaps.scopePaths[0]);
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R3.4 + R9: Stage 7 pre-staging enrichment, ProofOracle mapping, non-negating UNKNOWN/error & Lean 4 gate logging', async () => {
+    // 1. mapCandidateToProofOracleSpec deterministic mapping & never-empty-params invariant
+    assert.strictEqual(
+      mapCandidateToProofOracleSpec({ weakness_cwe: 'CWE-601', title: 'Redirect without params' }),
+      null,
+      'Must skip ProofOracleSuite when no candidate params exist (never empty params={})'
+    );
+    const mapped = mapCandidateToProofOracleSpec({
+      weakness_cwe: 'CWE-601',
+      proof_oracle_params: { domain_suffix: '.example.com', checks_http_scheme: false, desired_scheme: 'https' },
+    });
+    assert.deepStrictEqual(mapped, {
+      technique: 'smt_string',
+      template: 'url_scheme_wildcard_bypass',
+      params: { domain_suffix: '.example.com', checks_http_scheme: false, desired_scheme: 'https' },
+      fromCandidateParams: true,
+    });
+
+    const tmpDir = makeTempDir('director-r3-s7-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    fs.writeFileSync(
+      path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+      'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+      'utf8'
+    );
+
+    const calls = [];
+    let daemon = null;
+    try {
+      const enrichBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          calls.push({ tool: toolName, args: toolArgs || {} });
+          if (toolName === 'bb_run_fast_ooda') {
+            return {
+              status: 'completed',
+              top_candidates: [
+                {
+                  title: 'Candidate With Oracle Params',
+                  weakness_cwe: 'CWE-601',
+                  file: 'src/redirect.js',
+                  line: 18,
+                  proof_oracle_params: { domain_suffix: '.acme.com', checks_http_scheme: false },
+                },
+                {
+                  title: 'Candidate Unknown Verifier',
+                  weakness_cwe: 'CWE-79',
+                  file: 'src/render.js',
+                  line: 99,
+                },
+              ],
+            };
+          }
+          if (toolName === 'artex_coverage_report') {
+            return { status: 'ok', coverage_pct: 84 };
+          }
+          if (toolName === 'plan_language_verification_ladder') {
+            return { status: 'ok', plan: { tier: 'static_z3', steps: ['ast', 'z3'] } };
+          }
+          if (toolName === 'run_evidence_verifier') {
+            if (toolArgs.finding && toolArgs.finding.title === 'Candidate Unknown Verifier') {
+              return { status: 'UNKNOWN', epistemic_status: 'UNKNOWN' };
+            }
+            return {
+              status: 'ok',
+              epistemic_status: 'PROVEN_STATIC_INVARIANT',
+              annotated_finding: { independent_oracle_id: 'ev_oracle_1' },
+            };
+          }
+          if (toolName === 'run_mathematical_proof_oracle') {
+            throw new Error('Z3 transient timeout');
+          }
+          if (toolName === 'bb_synthesize_and_stage_drafts') {
+            return {
+              status: 'completed',
+              qa_passed_count: 1,
+              staged_count: 1,
+              filtered_noise_count: 0,
+              staged_drafts: [
+                {
+                  id: 301,
+                  title: 'Candidate With Oracle Params',
+                  program_handle: 'acme',
+                  staged: true,
+                  lean4_quality_gate: {
+                    passed: true,
+                    kernel_checked: true,
+                    theorem: 'draft_gate_sound',
+                    reasons: [],
+                  },
+                },
+              ],
+              lean4_quality_gates: [
+                {
+                  title: 'Rejected #508128-style candidate',
+                  passed: false,
+                  kernel_checked: true,
+                  theorem: 'draft_gate_sound',
+                  reasons: ['missing_structured_scope', 'epistemic_overclaim'],
+                },
+              ],
+            };
+          }
+          if (toolName === 'bb_qa_drafts') {
+            return { status: 'completed', passed_count: 1, reports: [{ passed: true }] };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return { status: 'completed', staged_count: 1, results: [] };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+
+      daemon = new DirectorDaemon({ logDir, rfchuntRoot: tmpRfc, writeFiles: true, bridge: enrichBridge });
+      const report = await daemon.runOnce({
+        target: tmpRfc,
+        program: 'acme',
+        stages: ['fast_ooda', 'qa_and_handoff'],
+      });
+      assert.strictEqual(report.status, 'ok');
+      assert.ok(calls.some((c) => c.tool === 'artex_coverage_report'), 'Stage 7 invokes artex_coverage_report');
+      assert.strictEqual(
+        calls.filter((c) => c.tool === 'plan_language_verification_ladder').length,
+        2,
+        'Calls plan_language_verification_ladder for each candidate'
+      );
+      assert.strictEqual(
+        calls.filter((c) => c.tool === 'run_evidence_verifier').length,
+        2,
+        'Calls run_evidence_verifier for each candidate'
+      );
+      const oracleCalls = calls.filter((c) => c.tool === 'run_mathematical_proof_oracle');
+      assert.strictEqual(oracleCalls.length, 1, 'Calls run_mathematical_proof_oracle ONLY for candidate with real params');
+      assert.strictEqual(oracleCalls[0].args.technique, 'smt_string');
+      assert.strictEqual(oracleCalls[0].args.template, 'url_scheme_wildcard_bypass');
+
+      const synthCall = calls.find((c) => c.tool === 'bb_synthesize_and_stage_drafts');
+      assert.strictEqual(
+        synthCall.args.findings.length,
+        2,
+        'Non-negating invariant: UNKNOWN evidence_verifier and Z3 error must NOT drop or downgrade candidates'
+      );
+      assert.ok(synthCall.args.findings[0].verification_ladder, 'Attaches verification_ladder');
+      assert.ok(synthCall.args.findings[0].evidence_verifier_result, 'Attaches evidence_verifier_result');
+      assert.strictEqual(synthCall.args.findings[0].independent_oracle_id, 'ev_oracle_1');
+      assert.strictEqual(synthCall.args.findings[1].evidence_verifier_result.status, 'UNKNOWN');
+
+      daemon.logRouter.flushAll();
+      const dirLog = fs.readFileSync(path.join(logDir, 'director.log'), 'utf8');
+      assert.ok(
+        dirLog.includes('[qa_and_handoff] ⚖️ Lean 4 / lake quality gate: APPROVED (kernel_checked=true, reasons=[])'),
+        'Logs Lean 4 APPROVED quality gate verbosely'
+      );
+      assert.ok(
+        dirLog.includes('[qa_and_handoff] ⚖️ Lean 4 / lake quality gate: REJECTED (kernel_checked=true, reasons=[missing_structured_scope, epistemic_overclaim])'),
+        'Logs Lean 4 REJECTED quality gate verbosely'
+      );
+    } finally {
+      if (daemon) await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R1.5: Stage 7e syncs portal drafts on live CDP even with 0 newly staged drafts, handles paused_hitl & renders Portal Saved Drafts markdown', async () => {
+    const tmpDir = makeTempDir('director-r1-s7e-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const cdpSrv = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Browser: 'Chrome/159.0.0.0' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => cdpSrv.listen(0, '127.0.0.1', r));
+    const cdpPort = cdpSrv.address().port;
+
+    let daemonOk = null;
+    let daemonHitl = null;
+    try {
+      const portalCalls = [];
+      let hitlMode = false;
+      const portalBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs, opts = {}) => {
+          portalCalls.push({ tool: toolName, args: toolArgs || {}, opts });
+          if (toolName === 'bb_synthesize_and_stage_drafts') {
+            return { status: 'completed', qa_passed_count: 0, staged_count: 0, filtered_noise_count: 0, staged_drafts: [] };
+          }
+          if (toolName === 'post_ready_drafts') {
+            return { status: 'completed', staged_count: 0, existing_portal_intents_count: 2, results: [] };
+          }
+          if (toolName === 'bb_save_portal_drafts') {
+            if (hitlMode) {
+              return {
+                status: 'paused_hitl',
+                hitl_paused: true,
+                pause_reason: 'Cloudflare Turnstile detected on HackerOne',
+                saved_count: 0,
+                skipped_noise_count: 0,
+                skipped_duplicate_count: 0,
+                auto_submitted: false,
+                results: [],
+              };
+            }
+            return {
+              status: 'completed',
+              saved_count: 1,
+              skipped_noise_count: 2,
+              skipped_duplicate_count: 1,
+              portal_drafts_url: 'https://hackerone.com/bugs?view=draft&substates[]=editing',
+              advisory_508128: 'Do NOT submit #508128 (unsubstantiated static match)',
+              blocked_508128_advisory: 'Do NOT submit #508128 (unsubstantiated static match)',
+              auto_submitted: false,
+              submission_allowed: false,
+              auto_submit_forbidden: true,
+              results: [
+                {
+                  saved: true,
+                  portal_report_id: '445566',
+                  portal_draft_url: 'https://hackerone.com/reports/445566',
+                  program_handle: 'anthropic',
+                },
+              ],
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+
+      daemonOk = new DirectorDaemon({ logDir, rfchuntRoot: tmpRfc, cdpPort, writeFiles: true, bridge: portalBridge });
+      const report = await daemonOk.runOnce({ target: tmpRfc, program: 'anthropic', stages: ['qa_and_handoff'] });
+      assert.strictEqual(report.status, 'ok');
+      const s7eCall = portalCalls.find((c) => c.tool === 'bb_save_portal_drafts');
+      assert.ok(s7eCall, 'Stage 7e must invoke bb_save_portal_drafts even when 0 new local drafts were staged');
+      assert.strictEqual(s7eCall.opts.lane, 'exec');
+      assert.strictEqual(s7eCall.opts.timeoutMs, 240000);
+      assert.strictEqual(s7eCall.args.dry_run, false);
+      assert.strictEqual(s7eCall.args.include_api_intents, true);
+      assert.strictEqual(s7eCall.args.verify_in_portal, true);
+      assert.strictEqual(s7eCall.args.cdp_url, `http://127.0.0.1:${cdpPort}`);
+      assert.strictEqual(report.summary.portal_saved_count, 1);
+      assert.strictEqual(report.summary.portal_skipped_noise_count, 2);
+      assert.strictEqual(report.summary.portal_skipped_duplicate_count, 1);
+      assert.deepStrictEqual(report.summary.portal_saved_draft_urls, ['https://hackerone.com/reports/445566']);
+      assert.ok(report.markdown.includes('**Portal Saved Drafts:** `1`'), 'Markdown surfaces Portal Saved Drafts');
+      assert.ok(report.markdown.includes('https://hackerone.com/reports/445566'), 'Markdown includes saved portal draft URL');
+      assert.ok(report.markdown.includes('substates[]=editing'), 'Markdown includes More -> Draft URL');
+
+      daemonOk.logRouter.flushAll();
+      const s7eLog = fs.readFileSync(path.join(logDir, 'director.log'), 'utf8');
+      assert.ok(s7eLog.includes('saved_count=1') && s7eLog.includes('auto_submitted=false'), 'Verbose log records Stage 7e summary');
+      assert.ok(s7eLog.includes('#508128 Advisory:'), 'Verbose log surfaces #508128 advisory');
+
+      // HITL pause inside Stage 7e transitions daemon to paused_hitl
+      hitlMode = true;
+      let hitlCb = 0;
+      daemonHitl = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs-hitl'),
+        rfchuntRoot: tmpRfc,
+        cdpPort,
+        writeFiles: true,
+        bridge: portalBridge,
+        onHitlPause: () => { hitlCb++; },
+      });
+      const hitlRep = await daemonHitl.runOnce({ target: tmpRfc, program: 'anthropic', stages: ['qa_and_handoff'] });
+      assert.strictEqual(hitlRep.status, 'paused_hitl');
+      assert.strictEqual(daemonHitl.state.loop_state, 'paused_hitl');
+      assert.strictEqual(hitlCb, 1);
+    } finally {
+      if (daemonOk) await daemonOk.dispose();
+      if (daemonHitl) await daemonHitl.dispose();
+      await new Promise((r) => cdpSrv.close(() => r()));
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('Build 426: Standalone DirectorDaemon wires setBridgeLogRouter so MCP wire logs land in director.log', async () => {
+    const tmpDir = makeTempDir('director-b426-router-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const prevGlobal = globalThis.__hugosDirectorLogRouter;
+    const prevBridge = bridge.getBridgeLogRouter();
+    let daemon = null;
+    try {
+      globalThis.__hugosDirectorLogRouter = null;
+      bridge.setBridgeLogRouter(null);
+      assert.strictEqual(bridge.getBridgeLogRouter(), null);
+
+      daemon = new DirectorDaemon({ logDir, rfchuntRoot: tmpRfc, writeFiles: true });
+      assert.strictEqual(bridge.getBridgeLogRouter(), daemon.logRouter, 'Standalone DirectorDaemon wires bridge logRouter');
+
+      const mockClient = Object.create(bridge.RfcHuntMcpClient.prototype);
+      mockClient.invokeTool = async () => ({ status: 'ok' });
+      await bridge.invokeRfcHuntMcpToolAsync('rfchunt', 'raptor_status', {}, { mcpClient: mockClient });
+      daemon.logRouter.flushAll();
+
+      const diskLog = fs.readFileSync(path.join(logDir, 'director.log'), 'utf8');
+      assert.ok(diskLog.includes('→ [query] rfchunt.raptor_status'), 'Wire start logged to director.log');
+      assert.ok(diskLog.includes('← [query] rfchunt.raptor_status ok'), 'Wire finish logged to director.log');
+
+      await daemon.dispose();
+      assert.strictEqual(bridge.getBridgeLogRouter(), null, 'dispose() clears owned bridge logRouter');
+    } finally {
+      if (daemon && !daemon._disposed) await daemon.dispose();
+      globalThis.__hugosDirectorLogRouter = prevGlobal;
+      bridge.setBridgeLogRouter(prevBridge || null);
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('M5.1: bridge.runSavePortalDraftsAsync enforces Draft-Only HITL, dispatches exec lane (240s) & falls back cleanly', async () => {
+    assert.strictEqual(typeof bridge.runSavePortalDraftsAsync, 'function');
+    for (const badOpts of [
+      { auto_submit: true },
+      { autoSubmit: true },
+      { confirm_submit: true },
+      { confirmSubmit: true },
+      { submit_approved_draft: true },
+      { action: 'submit_approved_draft' },
+      { prompt: '/save-portal-drafts --auto-submit' },
+    ]) {
+      let rejected = false;
+      try {
+        await bridge.runSavePortalDraftsAsync(Object.assign({ invokeMcpOverride: async () => ({}) }, badOpts));
+      } catch (err) {
+        rejected = /Draft-Only HITL enforced/i.test(err.message);
+      }
+      assert.ok(rejected, `runSavePortalDraftsAsync must reject forbidden HITL option: ${JSON.stringify(badOpts)}`);
+    }
+
+    const calls = [];
+    const res = await bridge.runSavePortalDraftsAsync({
+      prompt: '/save-portal-drafts --program anthropic --max-drafts 3 --cdp-port 9222',
+      staged_draft_paths: ['reports/hackerone/a.json'],
+      invokeMcpOverride: async (srv, toolName, toolArgs, opts) => {
+        calls.push({ srv, toolName, toolArgs, opts });
+        return {
+          status: 'completed',
+          portal_drafts_url: 'https://hackerone.com/bugs?view=draft&substates[]=editing',
+          saved_count: 1,
+          skipped_noise_count: 2,
+          skipped_duplicate_count: 1,
+          hitl_paused: false,
+          blocked_508128_advisory: 'Do NOT submit #508128',
+          auto_submitted: false,
+          results: [{ saved: true, portal_report_id: '889900', program_handle: 'anthropic', title: 'SSRF', portal_draft_url: 'https://hackerone.com/reports/889900' }],
+        };
+      },
+    });
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].srv, 'rfchunt-bugbounty');
+    assert.strictEqual(calls[0].toolName, 'bb_save_portal_drafts');
+    assert.strictEqual(calls[0].opts.lane, 'exec');
+    assert.strictEqual(calls[0].opts.timeoutMs, 240000);
+    assert.strictEqual(calls[0].toolArgs.program_handle, 'anthropic');
+    assert.strictEqual(calls[0].toolArgs.max_drafts, 3);
+    assert.strictEqual(calls[0].toolArgs.dry_run, false);
+    assert.strictEqual(calls[0].toolArgs.include_api_intents, true);
+    assert.strictEqual(calls[0].toolArgs.verify_in_portal, true);
+    assert.strictEqual(calls[0].toolArgs.cdp_url, 'http://127.0.0.1:9222');
+    assert.deepStrictEqual(calls[0].toolArgs.staged_draft_paths, ['reports/hackerone/a.json']);
+    assert.strictEqual(res.saved_count, 1);
+    assert.strictEqual(res.skipped_noise_count, 2);
+    assert.strictEqual(res.skipped_duplicate_count, 1);
+    assert.strictEqual(res.hitl_paused, false);
+    assert.strictEqual(res.auto_submitted, false);
+    assert.strictEqual(res.submission_allowed, false);
+    assert.strictEqual(res.auto_submit_forbidden, true);
+    assert.ok(res.markdown.includes('https://hackerone.com/bugs?view=draft&substates[]=editing'));
+    assert.ok(res.markdown.includes('Do NOT submit #508128'));
+    assert.ok(res.markdown.includes('auto_submitted: false'));
+
+    // Fallback to rfchunt.save_portal_drafts if bb_save_portal_drafts reports unknown tool
+    const fbCalls = [];
+    const fbRes = await bridge.runSavePortalDraftsAsync({
+      dry_run: true,
+      invokeMcpOverride: async (srv, toolName) => {
+        fbCalls.push({ srv, toolName });
+        if (toolName === 'bb_save_portal_drafts') throw new Error('Unknown tool: bb_save_portal_drafts');
+        return { status: 'dry_run_planned', saved_count: 0, planned_count: 1, skipped_noise_count: 0, skipped_duplicate_count: 0, hitl_paused: false, results: [] };
+      },
+    });
+    assert.deepStrictEqual(fbCalls, [
+      { srv: 'rfchunt-bugbounty', toolName: 'bb_save_portal_drafts' },
+      { srv: 'rfchunt', toolName: 'save_portal_drafts' },
+    ]);
+    assert.strictEqual(fbRes.status, 'dry_run_planned');
+    assert.strictEqual(fbRes.auto_submitted, false);
+  });
+
+  await runTest('M5.2: IDE/patch_rfchunt_ide.py upgrades already-patched extension.js idempotently & adds /save-portal-drafts + /sync-drafts', async () => {
+    const tmpDir = makeTempDir('director-m5-patcher-');
+    const pyExe = fs.existsSync('C:\\Python314\\python.exe') ? 'C:\\Python314\\python.exe' : 'python';
+    try {
+      const mockPkgPath = path.join(tmpDir, 'package.json');
+      fs.writeFileSync(mockPkgPath, JSON.stringify({
+        name: 'copilot-chat',
+        contributes: {
+          chatParticipants: [
+            { id: 'github.copilot.editsAgent', name: 'agent', commands: [] },
+            { id: 'hugos.rfchunt', name: 'rfchunt', commands: [] },
+            { id: 'hugos.hackerone', name: 'hackerone', commands: [] },
+            { id: 'hugos.director', name: 'director', commands: [] },
+          ],
+        },
+      }), 'utf8');
+
+      // Legacy already-patched extension.js snippet (missing runSavePortalDraftsAsync / save-portal-drafts / sync-drafts)
+      const legacyExtJs = [
+        'function registerAll(vscode41) {',
+        '  const provider = {};',
+        '  vscode41.lm.registerMcpServerDefinitionProvider("modelfusion", provider);',
+        '  try {',
+        '    if (!globalThis.__hugosRfcHuntParticipantsRegistered && vscode41.chat) {',
+        '      globalThis.__hugosRfcHuntParticipantsRegistered = true;',
+        '      const _old = "runHackerOneApiActionAsync runPackagePocArchiveAsync controlDirectorDaemonAsync explicitTarget includeVdp verbose: !/--quiet director_log_router.js hugos.director.showLogs";',
+        '      vscode41.chat.createChatParticipant("hugos.rfchunt", () => {});',
+        '      vscode41.chat.createChatParticipant("hugos.hackerone", () => {});',
+        '      vscode41.chat.createChatParticipant("hugos.hunt247", () => {});',
+        '      vscode41.chat.createChatParticipant("hugos.director", () => {});',
+        '    }',
+        '  } catch (_rfPartErr) {}',
+        '}',
+      ].join('\n');
+
+      const pyScript = `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'IDE'))})
+import patch_rfchunt_ide as p
+
+pkg_path = Path(${JSON.stringify(mockPkgPath)})
+changed_pkg_1 = p.patch_copilot_package_json(pkg_path)
+changed_pkg_2 = p.patch_copilot_package_json(pkg_path)
+pkg = json.loads(pkg_path.read_text(encoding='utf-8'))
+by_id = {x['id']: [c['name'] for c in x.get('commands', [])] for x in pkg['contributes']['chatParticipants']}
+
+legacy = ${JSON.stringify(legacyExtJs)}
+upgraded, ch1 = p._inject_rfchunt_chat_participants(legacy)
+upgraded_2, ch2 = p._inject_rfchunt_chat_participants(upgraded)
+ext_file = Path(${JSON.stringify(path.join(tmpDir, 'extension.js'))})
+ext_file.write_text(upgraded, encoding='utf-8')
+syntax_ok = p.validate_js_syntax(ext_file)
+
+print(json.dumps({
+    'changed_pkg_1': changed_pkg_1,
+    'changed_pkg_2': changed_pkg_2,
+    'by_id': by_id,
+    'ch1': ch1,
+    'ch2': ch2,
+    'syntax_ok': syntax_ok,
+    'has_bridge_call': 'runSavePortalDraftsAsync' in upgraded,
+    'has_save_cmd': 'save-portal-drafts' in upgraded,
+    'has_sync_cmd': 'sync-drafts' in upgraded,
+    'same_after_second': upgraded == upgraded_2,
+}))
+`;
+      const runRes = spawnSync(pyExe, ['-c', pyScript], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        shell: false,
+        windowsHide: true,
+        timeout: 15000,
+      });
+      assert.strictEqual(runRes.status, 0, `Python patcher check failed: ${runRes.stderr}`);
+      const out = JSON.parse(runRes.stdout.trim());
+      assert.strictEqual(out.changed_pkg_1, true);
+      assert.strictEqual(out.changed_pkg_2, false, 'patch_copilot_package_json must be idempotent on second call');
+      assert.ok(out.by_id['hugos.hackerone'].includes('save-portal-drafts'), 'hugos.hackerone has /save-portal-drafts');
+      assert.ok(out.by_id['hugos.director'].includes('sync-drafts'), 'hugos.director has /sync-drafts');
+      assert.ok(out.by_id['github.copilot.editsAgent'].includes('save-portal-drafts'), '@agent has /save-portal-drafts');
+      assert.ok(out.by_id['github.copilot.editsAgent'].includes('sync-drafts'), '@agent has /sync-drafts');
+      assert.strictEqual(out.ch1, true, 'Legacy already-patched extension.js must upgrade');
+      assert.strictEqual(out.ch2, false, 'Upgraded extension.js must be idempotent on second run');
+      assert.strictEqual(out.syntax_ok, true, 'Upgraded extension.js passes node --check');
+      assert.strictEqual(out.has_bridge_call, true);
+      assert.strictEqual(out.has_save_cmd, true);
+      assert.strictEqual(out.has_sync_cmd, true);
+      assert.strictEqual(out.same_after_second, true);
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
   // -------------------------------------------------------------------------
   // R5: Static Safety Gate Across All Touched ModelFusion Production Files
   // -------------------------------------------------------------------------
-  await runTest('R5: Static Safety Gate across all 12 touched ModelFusion files & IDE/HugOS.wxs', async () => {
+  await runTest('R5: Static Safety Gate across all 13 touched ModelFusion files (incl. submit_to_wdsi.py) & IDE/HugOS.wxs', async () => {
     const productionFiles = [
       'IDE/director_orchestrator.js',
       'IDE/director_log_router.js',
       'IDE/rfchunt_ide_bridge.js',
       'IDE/patch_rfchunt_ide.py',
       'IDE/patch_extension_hidden.py',
+      'scripts/submit_to_wdsi.py',
       'browser/ui/app.js',
       'browser/extension/background.js',
       'browser/Chromium-win32-x64/hugos-browser.bat',
@@ -2344,6 +3286,12 @@ async function main() {
         assert.ok(!match, `Forbidden token '${pat.label}' found in ${rel}: ${match ? match[0] : ''}`);
       }
     }
+
+    const wdsiRaw = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'submit_to_wdsi.py'), 'utf8');
+    assert.ok(
+      wdsiRaw.includes('headless=(args.headless or args.no_launch)'),
+      'scripts/submit_to_wdsi.py must pass headless=(args.headless or args.no_launch) into try_tier2_browser_automation'
+    );
 
     const wxsPath = path.join(REPO_ROOT, 'IDE', 'HugOS.wxs');
     assert.ok(fs.existsSync(wxsPath), 'IDE/HugOS.wxs exists');

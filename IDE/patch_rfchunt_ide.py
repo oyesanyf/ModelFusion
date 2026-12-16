@@ -135,7 +135,11 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'explicitTarget' in content
         and 'runHackerOneApiActionAsync' in content
         and 'runPackagePocArchiveAsync' in content
+        and 'runSavePortalDraftsAsync' in content
+        and 'save-portal-drafts' in content
+        and 'sync-drafts' in content
         and 'includeVdp' in content
+        and 'verbose: !/--quiet' in content
         and 'createOutputChannel("HugOS Hunt247")' not in content
         and 'HugOS Hunt247 Live' not in content
         and 'submit_approved_draft' not in content
@@ -202,6 +206,18 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                return {{ metadata: {{ command: cmd, status: \"error\" }} }};\n"
         f"              }}\n"
         f"              try {{\n"
+        f"                if (\n"
+        f"                  cmd === \"save-portal-drafts\" ||\n"
+        f"                  cmd === \"sync-drafts\" ||\n"
+        f"                  (participantRole === \"hackerone\" && /^\\/?(?:save-portal-drafts|sync-drafts)\\b/i.test(prompt)) ||\n"
+        f"                  (participantRole === \"director\" && /^\\/?(?:save-portal-drafts|sync-drafts)\\b/i.test(prompt)) ||\n"
+        f"                  (participantRole === \"rfchunt\" && /^\\/?(?:save-portal-drafts|sync-drafts)\\b/i.test(prompt))\n"
+        f"                ) {{\n"
+        f"                  stream.progress(\"Syncing verified drafts & API intents to HackerOne More -> Draft (Draft-Only HITL)...\");\n"
+        f"                  const res = await _bridge.runSavePortalDraftsAsync({{ prompt, goal: prompt }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: cmd || (participantRole === \"director\" ? \"sync-drafts\" : \"save-portal-drafts\"), status: res.status, saved_count: res.saved_count || 0, auto_submitted: false }} }};\n"
+        f"                }}\n"
         f"                if (participantRole === \"director\" || cmd === \"direct\") {{\n"
         f"                  const firstTok = (prompt.split(/\\s+/)[0] || \"\").toLowerCase().replace(/^\\//, \"\");\n"
         f"                  const rawSub = participantRole === \"director\" ? (cmd || firstTok) : firstTok;\n"
@@ -235,7 +251,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const maxCycM = prompt.match(/--max-cycles(?:=|\\s+)(\\d+)/i);\n"
         f"                  const cleanedDirPrompt = prompt\n"
         f"                    .replace(/--(?:proxy|program|hackerone-url|url|stages|target|cdp-port|interval-minutes|max-cycles)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
-        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|include-vdp|no-poc-zip|no-sandbox)\\b/gi, \"\")\n"
+        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|include-vdp|no-poc-zip|no-sandbox|verbose|quiet)\\b/gi, \"\")\n"
         f"                    .replace(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/gi, \"\")\n"
         f"                    .trim();\n"
         f"                  const posTokens = cleanedDirPrompt.split(/\\s+/).filter((t) => t && !t.startsWith(\"-\") && ![\"run\", \"start\", \"resume\", \"plan\", \"direct\"].includes(t.toLowerCase()));\n"
@@ -255,6 +271,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    includeVdp: /--include-vdp\\b/i.test(prompt),\n"
         f"                    createVerificationZip: !/--no-poc-zip\\b/i.test(prompt),\n"
         f"                    runSandboxVerification: !/--no-sandbox\\b/i.test(prompt),\n"
+        f"                    verbose: !/--quiet\\b/i.test(prompt),\n"
         f"                    cdpPort: cdpM ? Number(cdpM[1]) : 9222,\n"
         f"                    intervalMinutes: intM ? Number(intM[1]) : undefined,\n"
         f"                    maxCycles: maxCycM ? Number(maxCycM[1]) : 0,\n"
@@ -460,6 +477,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  \"- \\`@rfchunt /autoprovision\\` — Provision RFCHunt security scanners & isolated Cisco MCP/Skill auditors\",\n"
         f"                  \"- \\`@rfchunt /rfchunt-all\\` / \\`@rfchunt /rfchunt-ensemble\\` — Run \\`rfc_hunt_swarm.py --all --ensemble --proxy\\`\",\n"
         f"                  \"- \\`@rfchunt /check_inbox\\` · \\`@rfchunt /inspect_scope\\` · \\`@rfchunt /stage_draft\\` — Live CDP HackerOne HITL workflows\",\n"
+        f"                  \"- \\`@hackerone /save-portal-drafts\\` · \\`@director /sync-drafts\\` — Save verified drafts to HackerOne More -> Draft (Draft-Only HITL)\",\n"
         f"                ].join(\"\\n\"));\n"
         f"                return {{ metadata: {{ command: cmd || \"status\", status: \"ok\" }} }};\n"
         f"              }} catch (runErr) {{\n"
@@ -654,6 +672,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
         {"name": "api", "description": "Query HackerOne Hacker API v1 (balance, notifications, needs_action_reports, hacktivity, scope_exclusions, report_intents, etc.)"},
         {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
+        {"name": "save-portal-drafts", "description": "Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
 
@@ -676,6 +695,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "stop", "description": "Stop the 24/7 Threat Hunt Director daemon and clean up child processes"},
         {"name": "plan", "description": "Preview and validate all 7 Threat Hunt Director stages in dry-run mode (--dry-run)"},
         {"name": "status", "description": "Show live 24/7 Director state, cycle count, queued targets, and stage summary"},
+        {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
     ]
 
     deprecated_cmds_by_id = {
@@ -755,6 +775,8 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
         {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
         {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
+        {"name": "save-portal-drafts", "description": "Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
+        {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
     for p in participants:

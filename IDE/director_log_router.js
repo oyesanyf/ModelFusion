@@ -690,6 +690,15 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   const uploadedAttachmentsCount = obj.uploaded_attachments_count != null
     ? obj.uploaded_attachments_count
     : (summary.uploaded_attachments_count != null ? summary.uploaded_attachments_count : 0);
+  const portalSavedCount = obj.portal_saved_count != null
+    ? obj.portal_saved_count
+    : (summary.portal_saved_count != null ? summary.portal_saved_count : 0);
+  const portalDraftsUrl = obj.portal_drafts_url
+    || summary.portal_drafts_url
+    || 'https://hackerone.com/bugs?view=draft&substates[]=editing';
+  const portalSavedDraftUrls = Array.isArray(obj.portal_saved_draft_urls)
+    ? obj.portal_saved_draft_urls
+    : (Array.isArray(summary.portal_saved_draft_urls) ? summary.portal_saved_draft_urls : []);
 
   const lines = [
     '### 🎯 Threat Hunt Director (`@director`)',
@@ -720,6 +729,17 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
     `- **Drafts Ready:** \`${draftsReady}\` · **Portal API Intents:** \`${existingPortalIntents}\` · **API Drafts Posted (Unsubmitted):** \`${apiDraftsPosted}\` · **PoC Archives (.zip):** \`${verificationZipCount}\` · **API Attachments Uploaded:** \`${uploadedAttachmentsCount}\``,
     `- **Tools Executed:** \`${toolsExecuted}\`${installedToolsCount ? ` (**Installed:** \`${sanitizeTableCell(installedToolsCount, 24)}\`)` : ''}${toolNamePreview} · **Violation Breaker:** \`${vbLabel}\` · **Auto-Submit:** \`false (HITL Locked)\``
   );
+  const portalListUrl = sanitizeTableCell(portalDraftsUrl || 'https://hackerone.com/bugs?view=draft&substates[]=editing', 80);
+  if (portalSavedDraftUrls.length > 0) {
+    const savedPreview = portalSavedDraftUrls.slice(0, 3).map((u) => sanitizeTableCell(u, 80)).join(', ');
+    lines.push(
+      `- **Portal Saved Drafts:** \`${portalSavedCount}\` (${savedPreview}${portalSavedDraftUrls.length > 3 ? `, +${portalSavedDraftUrls.length - 3} more` : ''}) · **More -> Draft:** ${portalListUrl}`
+    );
+  } else {
+    lines.push(
+      `- **Portal Saved Drafts:** \`${portalSavedCount}\` · **More -> Draft:** ${portalListUrl}`
+    );
+  }
   if (needsActionReports.length > 0) {
     const idPreview = needsActionReports
       .slice(0, 3)
