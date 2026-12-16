@@ -56,6 +56,33 @@ pub fn resolve_rfchunt_root() -> PathBuf {
     PathBuf::from(r"c:\harfile\rfchunt")
 }
 
+/// Resolves the companion `arxiv-to-code` repository root:
+/// `ARXIV_TO_CODE_ROOT` env var -> sibling `../arxiv-to-code` / `../../arxiv-to-code` /
+/// `c:\harfile\arxiv-to-code` / `d:\harfile\arixiv-to-code` (where `src/arxiv_to_code` exists)
+/// -> default `c:\harfile\arxiv-to-code`.
+pub fn resolve_arxiv_to_code_root() -> PathBuf {
+    if let Ok(env_root) = std::env::var("ARXIV_TO_CODE_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    let candidates = [
+        Path::new("..").join("arxiv-to-code"),
+        Path::new("..").join("..").join("arxiv-to-code"),
+        PathBuf::from(r"c:\harfile\arxiv-to-code"),
+        PathBuf::from(r"d:\harfile\arixiv-to-code"),
+    ];
+    for cand in &candidates {
+        if cand.join("src").join("arxiv_to_code").is_dir() {
+            return cand.clone();
+        }
+    }
+
+    PathBuf::from(r"c:\harfile\arxiv-to-code")
+}
+
 /// Resolves the RFCHunt CLI Python entrypoint (`rfc_hunt_swarm.py`) with graceful fallback.
 pub fn resolve_rfchunt_entrypoint(root: &Path) -> PathBuf {
     let swarm = root.join("rfc_hunt_swarm.py");
@@ -1035,12 +1062,20 @@ pub fn build_rfchunt_command(
     env.insert("LOCAL_MODEL".to_string(), chosen_model.clone());
     env.insert("RFCHUNT_ENABLE_ANTI_JUNK_GUARD".to_string(), "1".to_string());
     env.insert("RFCHUNT_ROGUE_BUDGET_TIER".to_string(), budget.tier.clone());
+    let arxiv_root = resolve_arxiv_to_code_root();
+    if arxiv_root.join("src").join("arxiv_to_code").is_dir() {
+        env.insert(
+            "ARXIV_TO_CODE_ROOT".to_string(),
+            arxiv_root.to_string_lossy().into_owned(),
+        );
+    }
     if budget.offline_fallback
         || extra_args
             .iter()
             .any(|a| a == "--offline" || a == "--comb-only")
     {
         env.insert("RFCHUNT_OFFLINE".to_string(), "1".to_string());
+        env.insert("ARXIV_TO_CODE_OFFLINE".to_string(), "1".to_string());
     }
 
     Ok(RfcHuntCommandSpec {
@@ -1288,6 +1323,12 @@ mod tests {
         assert_eq!(high_budget.tier, "full_weight");
         assert!(high_budget.use_docker);
         assert!(!high_budget.offline_fallback);
+
+        let arxiv_resolved = resolve_arxiv_to_code_root();
+        assert!(!arxiv_resolved.as_os_str().is_empty());
+        let cfg = RfcHuntBridgeConfig::default();
+        let offline_spec = build_rfchunt_command(&cfg, "ensemble-audit", &["--offline".to_string()]).unwrap();
+        assert_eq!(offline_spec.env.get("ARXIV_TO_CODE_OFFLINE").map(String::as_str), Some("1"));
     }
 
     #[test]
