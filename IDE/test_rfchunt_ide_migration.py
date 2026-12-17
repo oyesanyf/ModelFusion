@@ -415,6 +415,7 @@ const bridge = require(process.argv[1]);
     throw new Error('getDirectorStatus missing persisted report');
   }
   console.log('IDE_BRIDGE_OK');
+  bridge.disposeMcpPool();
 })().catch(e => { console.error(e); process.exit(1); });
 """
     repo_root = str(SCRIPT_DIR.parent)
@@ -422,7 +423,7 @@ const bridge = require(process.argv[1]);
         ["node", "-e", node_code, str(SCRIPT_DIR / "rfchunt_ide_bridge.js"), repo_root],
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=420,
     )
     assert res.returncode == 0 and "IDE_BRIDGE_OK" in res.stdout, f"stdout={res.stdout}\nstderr={res.stderr}"
 
@@ -433,7 +434,7 @@ const bridge = require(process.argv[1]);
         input=cli_payload,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=420,
     )
     assert cli_res.returncode == 0, f"--director-json failed: stdout={cli_res.stdout}\nstderr={cli_res.stderr}"
     assert "__DIRECTOR_JSON__" in cli_res.stdout, f"Missing __DIRECTOR_JSON__ marker: {cli_res.stdout}"

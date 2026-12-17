@@ -3762,7 +3762,7 @@ print(json.dumps({
     }
   });
 
-  await runTest('R6.zero_skip: all 35 safe local tools routed per program with zero silent skips and full 136-tool manifest', async () => {
+  await runTest('R6.zero_skip: all 35 safe local tools routed per program with zero silent skips and full 137-tool manifest', async () => {
     const tmpDir = makeTempDir('director-r6-zeroskip-');
     try {
       const profiles = [
@@ -3897,12 +3897,13 @@ print(json.dumps({
       assert.strictEqual(extCh.length, 1);
       assert.strictEqual(extCh[0].source_tool, 'artex_run_attack_chain');
 
-      // Verify full 136-tool manifest parity (131+ on-disk schemas + 5 newer Stage 2/4/7 tools)
-      assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 136);
-      assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 100);
+      // Verify full 137-tool manifest parity (131+ on-disk schemas + 6 newer Stage 2/4/6/7 tools)
+      assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 137);
+      assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 101);
       assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan_all'].category, 'alias_or_subset');
       assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan'], undefined);
       for (const newKey of [
+        'rfchunt.plan_dynamic_tool_routing',
         'rfchunt-bugbounty.bb_hackerone_api',
         'rfchunt-bugbounty.bb_synthesize_and_stage_drafts',
         'rfchunt-bugbounty.bb_save_portal_drafts',
@@ -3921,7 +3922,7 @@ print(json.dumps({
             expectedKeys.push(`${srv}.${f.slice(0, -5)}`);
           }
         }
-        assert.ok(expectedKeys.length >= 131 && expectedKeys.length <= 136, `Expected 131..136 MCP JSON schemas on disk, got ${expectedKeys.length}`);
+        assert.ok(expectedKeys.length >= 131 && expectedKeys.length <= 137, `Expected 131..137 MCP JSON schemas on disk, got ${expectedKeys.length}`);
         const unaccounted = expectedKeys.filter((k) => !Object.prototype.hasOwnProperty.call(harSel.toolRoutingManifest, k));
         assert.deepStrictEqual(unaccounted, [], 'Every MCP tool must be accounted for in toolRoutingManifest');
       }
@@ -4068,7 +4069,7 @@ print(json.dumps({
       assert.strictEqual(stateS6.details.merged_findings, undefined, 'director_state.json strips merged_findings');
       assert.strictEqual(stateS6.details.mcp_findings, undefined, 'director_state.json strips mcp_findings');
       assert.ok(latestS6.details.mcp_tool_results && Object.keys(latestS6.details.mcp_tool_results).length >= 35, 'director_latest.json retains full mcp_tool_results');
-      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 136, 'director_latest.json retains full 136-entry tool_routing_manifest');
+      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 137, 'director_latest.json retains full 137-entry tool_routing_manifest');
       assert.ok(Array.isArray(latestS6.details.merged_findings) && latestS6.details.merged_findings.length > 0, 'director_latest.json retains merged_findings');
 
       // 2) Manual runOnce invokes post_ready_drafts + bb_save_portal_drafts (and 24/7 opt-in autoPostDrafts: true does too)
@@ -4193,6 +4194,352 @@ print(json.dumps({
         assert.strictEqual(repShieldCall.toolArgs.max_duration_sec, Math.floor(240 * 0.85));
       } finally {
         await daemon.dispose();
+      }
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.dynamic_router: policy-aware Stage 4->6 routing, fail-closed gating, approved allowlist execution, and heavy_local propagation', async () => {
+    const tmpDir = makeTempDir('director-r6-dynrouter-');
+    try {
+      const repoDir = path.join(tmpDir, 'repo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'app.py'), 'print(1)\n', 'utf8');
+      const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+      fs.writeFileSync(
+        path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+        'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+        'utf8'
+      );
+
+      const ACTIVE_TOOLS = new Set([
+        'run_money_toolkit_stage',
+        'external_httpx_discover',
+        'external_katana_crawl',
+        'external_nuclei_scan',
+      ]);
+
+      // (a) passive_only, blocked_policy_automated_scanning_forbidden, and ready_for_hitl_approval
+      //     NEVER invoke active tools or pass authorized: true; Stage 4 preserves compliance fields into Stage 6.
+      for (const decisionCase of [
+        {
+          decision: 'passive_only',
+          authorized: false,
+          candidate_hosts: [],
+          matched_policy_rules: [],
+          recommended_command: null,
+        },
+        {
+          decision: 'blocked_policy_automated_scanning_forbidden',
+          authorized: false,
+          candidate_hosts: ['api.example.com'],
+          matched_policy_rules: ['no_automated_scanning', 'banned_scanner_tool'],
+          recommended_command: null,
+        },
+        {
+          decision: 'ready_for_hitl_approval',
+          authorized: false,
+          candidate_hosts: ['api.example.com'],
+          matched_policy_rules: [],
+          recommended_command: 'python rfc_hunt_swarm.py --all --authorized --host api.example.com --enable-money-toolkit --enable-external-scanners',
+        },
+      ]) {
+        const calls = [];
+        const mockBridge = Object.assign({}, createMockBridge(tmpRfc), {
+          invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+            calls.push({ toolName, toolArgs });
+            if (toolName === 'bb_rank_programs') {
+              return { ranked_programs: [{ handle: 'acme_prog', roe_automated_prohibited: false }] };
+            }
+            if (toolName === 'bb_hackerone_api') {
+              if (toolArgs.action === 'program_info') {
+                return {
+                  status: 'ok',
+                  data: {
+                    handle: 'acme_prog',
+                    policy: 'No automated scanning on auth endpoints. Include X-HackerOne-Research header.',
+                    gateway: false,
+                    structured_scopes: [
+                      { asset_type: 'URL', asset_identifier: 'https://api.example.com', eligible_for_submission: true, eligible_for_bounty: true },
+                    ],
+                  },
+                };
+              }
+              if (toolArgs.action === 'scope_exclusions') {
+                return { status: 'ok', data: [{ category: 'DoS', asset_identifier: 'legacy.example.com' }] };
+              }
+              if (toolArgs.action === 'policy_versions') {
+                return { status: 'ok', data: [{ created_at: '2026-11-01T00:00:00Z' }] };
+              }
+              return { status: 'ok', data: [] };
+            }
+            if (toolName === 'plan_dynamic_tool_routing') {
+              return {
+                status: 'ok',
+                program_handle: toolArgs.program_handle,
+                heavy_local: {
+                  enable_diff_review: false,
+                  enable_codeql: false,
+                  enable_strix: false,
+                  enable_codex_review: false,
+                  free_ram_gb: toolArgs.free_ram_gb,
+                  cpu_busy_pct: toolArgs.cpu_busy_pct,
+                  docker_running: toolArgs.docker_running,
+                },
+                live_active: {
+                  decision: decisionCase.decision,
+                  authorized: decisionCase.authorized,
+                  candidate_hosts: decisionCase.candidate_hosts,
+                  approved_entries: [],
+                  matched_policy_rules: decisionCase.matched_policy_rules,
+                  rate_limit_hint: { raw: '2 req/sec', max_rps: 2.0 },
+                  required_headers_hint: ['X-HackerOne-Research'],
+                  recommended_command: decisionCase.recommended_command,
+                },
+                submission_allowed: false,
+                auto_submit_forbidden: true,
+              };
+            }
+            return { status: 'ok', findings: [] };
+          },
+        });
+
+        const daemon = new DirectorDaemon({
+          logDir: path.join(tmpDir, `logs_${decisionCase.decision}`),
+          rfchuntRoot: tmpRfc,
+          writeFiles: true,
+          bridge: mockBridge,
+        });
+        try {
+          const rep = await daemon.runOnce({
+            target: repoDir,
+            program: 'acme_prog',
+            stages: ['program_rank', 'ensemble_audit'],
+          });
+          assert.strictEqual(rep.status, 'ok');
+          assert.strictEqual(rep.submission_allowed, false);
+          assert.strictEqual(rep.auto_submit_forbidden, true);
+
+          const routerCall = calls.find((c) => c.toolName === 'plan_dynamic_tool_routing');
+          assert.ok(routerCall, `${decisionCase.decision}: plan_dynamic_tool_routing must be called`);
+          assert.strictEqual(routerCall.toolArgs.program_handle, 'acme_prog');
+          assert.strictEqual(routerCall.toolArgs.structured_scopes.length, 1);
+          assert.ok(routerCall.toolArgs.policy_text.includes('No automated scanning'));
+          assert.strictEqual(routerCall.toolArgs.scope_exclusions.length, 1);
+          assert.strictEqual(routerCall.toolArgs.latest_policy_version_at, '2026-11-01T00:00:00Z');
+          assert.strictEqual(routerCall.toolArgs.gateway_required, false);
+
+          const activeCalls = calls.filter((c) => ACTIVE_TOOLS.has(c.toolName));
+          assert.strictEqual(activeCalls.length, 0, `${decisionCase.decision}: must NEVER invoke any active tool`);
+          assert.ok(
+            !calls.some((c) => c.toolArgs && c.toolArgs.authorized === true),
+            `${decisionCase.decision}: must NEVER pass authorized: true`
+          );
+
+          assert.ok(rep.markdown.includes('### Dynamic Tool Routing'));
+          assert.ok(rep.markdown.includes(decisionCase.decision));
+          if (decisionCase.decision === 'ready_for_hitl_approval') {
+            assert.ok(rep.markdown.includes(decisionCase.recommended_command));
+            assert.ok(rep.markdown.includes('config/approved_live_hosts.json'));
+          } else if (decisionCase.decision === 'blocked_policy_automated_scanning_forbidden') {
+            assert.ok(rep.markdown.includes('no_automated_scanning'));
+          }
+        } finally {
+          await daemon.dispose();
+        }
+      }
+
+      // (b) approved_allowlist with authorized: true invokes ONLY approved host & allowed_tools,
+      //     and heavy_local propagates to run_ensemble_scan attempt 1 (without enable_codex_review)
+      const callsApproved = [];
+      let ensAttempts = 0;
+      const approvedBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          callsApproved.push({ toolName, toolArgs: Object.assign({}, toolArgs) });
+          if (toolName === 'plan_dynamic_tool_routing') {
+            return {
+              status: 'ok',
+              program_handle: 'acme_prog',
+              heavy_local: {
+                enable_diff_review: true,
+                enable_codeql: true,
+                enable_strix: true,
+                enable_codex_review: true,
+                free_ram_gb: 24.5,
+                cpu_busy_pct: 12.0,
+                docker_running: true,
+              },
+              live_active: {
+                decision: 'approved_allowlist',
+                authorized: true,
+                candidate_hosts: ['api.example.com', 'unapproved.example.com'],
+                approved_entries: [
+                  {
+                    program_handle: 'acme_prog',
+                    host: 'api.example.com',
+                    max_rps: 2.0,
+                    allowed_tools: ['owasp_zap', 'httpx'],
+                  },
+                ],
+                matched_policy_rules: [],
+                rate_limit_hint: { raw: '2 rps', max_rps: 2.0 },
+                required_headers_hint: ['X-HackerOne-Research'],
+                recommended_command: null,
+              },
+              submission_allowed: false,
+              auto_submit_forbidden: true,
+            };
+          }
+          if (toolName === 'run_ensemble_scan') {
+            ensAttempts++;
+            if (ensAttempts === 1) {
+              throw new Error('transient timeout on attempt 1');
+            }
+            return { status: 'ok', findings: [] };
+          }
+          if (toolName === 'run_money_toolkit_stage') {
+            return { status: 'ok', findings: [{ title: 'ZAP Missing CSP', severity_rating: 'Low' }] };
+          }
+          if (toolName === 'external_httpx_discover') {
+            return { status: 'ok', findings: [{ title: 'HTTPX Open Admin Endpoint', severity_rating: 'Medium' }] };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      const logDirAppr = path.join(tmpDir, 'logs_approved');
+      const daemonAppr = new DirectorDaemon({
+        logDir: logDirAppr,
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: approvedBridge,
+      });
+      try {
+        const rep = await daemonAppr.runOnce({
+          target: repoDir,
+          program: 'acme_prog',
+          stages: ['ensemble_audit'],
+          retryBaseDelayMs: 5,
+        });
+        assert.strictEqual(rep.status, 'ok');
+        assert.strictEqual(rep.submission_allowed, false);
+        assert.strictEqual(rep.auto_submit_forbidden, true);
+
+        const ensCalls = callsApproved.filter((c) => c.toolName === 'run_ensemble_scan');
+        assert.strictEqual(ensCalls.length, 2, 'run_ensemble_scan attempt 1 + retry attempt 2');
+        assert.strictEqual(ensCalls[0].toolArgs.enable_diff_review, true);
+        assert.strictEqual(ensCalls[0].toolArgs.enable_codeql, true);
+        assert.strictEqual(ensCalls[0].toolArgs.enable_strix, true);
+        assert.strictEqual(ensCalls[0].toolArgs.enable_codex_review, undefined, 'enable_codex_review must not be forwarded');
+        assert.strictEqual(ensCalls[1].toolArgs.enable_diff_review, false, 'Retry attempt 2 disables heavy_local flags');
+        assert.strictEqual(ensCalls[1].toolArgs.enable_codeql, false);
+        assert.strictEqual(ensCalls[1].toolArgs.enable_strix, false);
+
+        const mtCalls = callsApproved.filter((c) => c.toolName === 'run_money_toolkit_stage');
+        const httpxCalls = callsApproved.filter((c) => c.toolName === 'external_httpx_discover');
+        const katanaCalls = callsApproved.filter((c) => c.toolName === 'external_katana_crawl');
+        const nucleiCalls = callsApproved.filter((c) => c.toolName === 'external_nuclei_scan');
+        assert.strictEqual(mtCalls.length, 1);
+        assert.strictEqual(mtCalls[0].toolArgs.host, 'api.example.com');
+        assert.strictEqual(mtCalls[0].toolArgs.authorized, true);
+        assert.deepStrictEqual(mtCalls[0].toolArgs.tools, ['owasp_zap']);
+        assert.strictEqual(httpxCalls.length, 1);
+        assert.strictEqual(httpxCalls[0].toolArgs.host, 'api.example.com');
+        assert.strictEqual(httpxCalls[0].toolArgs.authorized, true);
+        assert.strictEqual(httpxCalls[0].toolArgs.enabled, true);
+        assert.strictEqual(httpxCalls[0].toolArgs.rate_limit, 2);
+        assert.strictEqual(katanaCalls.length, 0, 'Unapproved katana must not be called');
+        assert.strictEqual(nucleiCalls.length, 0, 'Unapproved nuclei must not be called');
+
+        const s6 = rep.stages_executed.find((s) => s.stage === 'ensemble_audit');
+        assert.ok(s6.details.merged_findings.some((f) => /ZAP Missing CSP/.test(f.title)));
+        assert.ok(s6.details.merged_findings.some((f) => /HTTPX Open Admin/.test(f.title)));
+        assert.ok(rep.markdown.includes('approved_allowlist'));
+        assert.ok(rep.markdown.includes('api.example.com'));
+
+        const stateDisk = JSON.parse(fs.readFileSync(path.join(logDirAppr, 'director_state.json'), 'utf8'));
+        assert.ok(stateDisk.last_report.summary.dynamic_routing, 'director_state.json preserves summary.dynamic_routing');
+        assert.strictEqual(stateDisk.last_report.summary.dynamic_routing.live_active.decision, 'approved_allowlist');
+        assert.deepStrictEqual(stateDisk.last_report.summary.dynamic_routing.live_active.approved_hosts, ['api.example.com']);
+      } finally {
+        await daemonAppr.dispose();
+      }
+
+      // (c) allowApprovedActiveScans: false suppresses even approved_allowlist
+      const callsSuppressed = [];
+      const suppressedBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          callsSuppressed.push({ toolName, toolArgs });
+          if (toolName === 'plan_dynamic_tool_routing') {
+            return {
+              status: 'ok',
+              heavy_local: { enable_diff_review: false, enable_codeql: false, enable_strix: false, enable_codex_review: false },
+              live_active: {
+                decision: 'approved_allowlist',
+                authorized: true,
+                candidate_hosts: ['api.example.com'],
+                approved_entries: [{ host: 'api.example.com', max_rps: 2.0, allowed_tools: ['owasp_zap', 'httpx', 'nuclei'] }],
+                matched_policy_rules: [],
+              },
+            };
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      const daemonSupp = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs_suppressed'),
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: suppressedBridge,
+      });
+      try {
+        const rep = await daemonSupp.runOnce({
+          target: repoDir,
+          program: 'acme_prog',
+          stages: ['ensemble_audit'],
+          allowApprovedActiveScans: false,
+        });
+        assert.strictEqual(rep.status, 'ok');
+        assert.strictEqual(
+          callsSuppressed.filter((c) => ACTIVE_TOOLS.has(c.toolName)).length,
+          0,
+          'allowApprovedActiveScans: false must suppress all active tools'
+        );
+      } finally {
+        await daemonSupp.dispose();
+      }
+
+      // (d) Error/throw from plan_dynamic_tool_routing fails closed to passive-only without crashing Stage 6
+      const callsErr = [];
+      const errBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+          callsErr.push({ toolName, toolArgs });
+          if (toolName === 'plan_dynamic_tool_routing') {
+            throw new Error('router connection reset');
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      const daemonErr = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs_err'),
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: errBridge,
+      });
+      try {
+        const rep = await daemonErr.runOnce({
+          target: repoDir,
+          program: 'acme_prog',
+          stages: ['ensemble_audit'],
+        });
+        assert.strictEqual(rep.status, 'ok', 'Stage 6 must not crash if plan_dynamic_tool_routing throws');
+        assert.strictEqual(callsErr.filter((c) => ACTIVE_TOOLS.has(c.toolName)).length, 0);
+        assert.strictEqual(rep.summary.dynamic_routing.status, 'error_fail_closed');
+        assert.strictEqual(rep.summary.dynamic_routing.live_active.decision, 'passive_only');
+        assert.strictEqual(rep.summary.dynamic_routing.live_active.authorized, false);
+        assert.ok(rep.markdown.includes('Fail-closed to passive-only'));
+      } finally {
+        await daemonErr.dispose();
       }
     } finally {
       removeDirSafe(tmpDir);

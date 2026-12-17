@@ -611,7 +611,8 @@ async function computeAdaptiveTimeoutMultiplier(targetPath, caps = {}, options =
 }
 
 const MCP_NON_STAGE6_TOOL_CATALOG = Object.freeze({
-  // other_stage (30): executed in Stages 1-5 or Stage 7
+  // other_stage (31): executed in Stages 1-5 or Stage 7 (or pre-loop Stage 6 planner)
+  'rfchunt.plan_dynamic_tool_routing': { category: 'other_stage', reason: 'stage6:ensemble_audit read-only policy-aware heavy-local & live-host routing planner' },
   'rfchunt.autonomous_24x7_status': { category: 'other_stage', reason: 'stage1:preflight health and violation breaker status' },
   'rfchunt.get_replicator_containment_posture': { category: 'other_stage', reason: 'stage1:preflight Job Object containment posture check' },
   'rfchunt.art_rl_status': { category: 'other_stage', reason: 'stage1:preflight ART RL training tier check' },
@@ -2033,6 +2034,79 @@ function _compactReportForState(report) {
   return compact;
 }
 
+function _sanitizeRoutingMdToken(val, maxLen = 160) {
+  const clean = redactSecrets(stripAnsi(String(val || '')))
+    .replace(/[`\r\n]+/g, ' ')
+    .trim();
+  if (!clean) return '-';
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 3)}...` : clean;
+}
+
+function formatDynamicToolRoutingMarkdownSection(dynamicRouting) {
+  if (!dynamicRouting || typeof dynamicRouting !== 'object') return '';
+  const hl = (dynamicRouting.heavy_local && typeof dynamicRouting.heavy_local === 'object')
+    ? dynamicRouting.heavy_local
+    : {};
+  const la = (dynamicRouting.live_active && typeof dynamicRouting.live_active === 'object')
+    ? dynamicRouting.live_active
+    : {};
+  const decision = _sanitizeRoutingMdToken(la.decision || 'passive_only', 64);
+  const authorized = Boolean(la.authorized === true && decision === 'approved_allowlist');
+  const candidateHosts = Array.isArray(la.candidate_hosts) ? la.candidate_hosts : [];
+  const approvedHosts = Array.isArray(la.approved_hosts) ? la.approved_hosts : [];
+  const executedHosts = Array.isArray(la.executed_hosts) ? la.executed_hosts : [];
+  const matchedRules = Array.isArray(la.matched_policy_rules) ? la.matched_policy_rules : [];
+  const requiredHeaders = Array.isArray(la.required_headers_hint) ? la.required_headers_hint : [];
+
+  const lines = [
+    '### Dynamic Tool Routing',
+    `- **Heavy Local:** \`diff=${Boolean(hl.enable_diff_review)}\` · \`codeql=${Boolean(hl.enable_codeql)}\` · \`strix=${Boolean(hl.enable_strix)}\` · \`codex=${Boolean(hl.enable_codex_review)}\``,
+    `- **Live Active Policy:** \`${decision}\` · **Authorized:** \`${authorized}\` · **Candidates:** \`${candidateHosts.length}\` · **Approved Hosts:** \`${approvedHosts.length}\``,
+  ];
+  if (dynamicRouting.error) {
+    lines.push(`- **Routing Fallback:** Fail-closed to passive-only (\`${_sanitizeRoutingMdToken(dynamicRouting.error, 120)}\`)`);
+  }
+  if (decision === 'ready_for_hitl_approval') {
+    if (la.recommended_command) {
+      lines.push(`- **HITL Approval Command:** \`${_sanitizeRoutingMdToken(la.recommended_command, 220)}\``);
+    }
+    lines.push('- **Allowlist Config:** `config/approved_live_hosts.json` (add exact host + expiry + `allowed_tools` for HITL approval; `submission_allowed: false`)');
+  } else if (decision === 'blocked_policy_automated_scanning_forbidden' || decision === 'blocked_gateway_vpn_required') {
+    const reasonsStr = matchedRules.length > 0
+      ? matchedRules.map((r) => `\`${_sanitizeRoutingMdToken(r, 48)}\``).join(', ')
+      : `\`${decision === 'blocked_gateway_vpn_required' ? 'gateway_vpn_required' : 'policy_prohibition'}\``;
+    lines.push(`- **Blocked Policy Reasons:** ${reasonsStr}`);
+  } else if (decision === 'approved_allowlist') {
+    const hostListStr = approvedHosts.length > 0
+      ? approvedHosts.map((h) => `\`${_sanitizeRoutingMdToken(h, 80)}\``).join(', ')
+      : '`none`';
+    lines.push(`- **Approved Hosts:** ${hostListStr}`);
+    if (executedHosts.length > 0) {
+      const execPreview = executedHosts
+        .map((x) => {
+          const h = _sanitizeRoutingMdToken(x && x.host, 80);
+          const tList = Array.isArray(x && x.ok_tools) && x.ok_tools.length > 0
+            ? x.ok_tools.map((t) => _sanitizeRoutingMdToken(t, 40)).join(', ')
+            : 'none';
+          return `\`${h}\` (${tList})`;
+        })
+        .join(', ');
+      lines.push(`- **Executed Live Hosts:** ${execPreview}`);
+    }
+  }
+  const hintParts = [];
+  if (la.rate_limit_hint && (la.rate_limit_hint.raw || la.rate_limit_hint.max_rps != null)) {
+    hintParts.push(`rate_limit=${_sanitizeRoutingMdToken(la.rate_limit_hint.raw || `${la.rate_limit_hint.max_rps} rps`, 48)}`);
+  }
+  if (requiredHeaders.length > 0) {
+    hintParts.push(`headers=${requiredHeaders.map((h) => _sanitizeRoutingMdToken(h, 40)).join(', ')}`);
+  }
+  if (hintParts.length > 0) {
+    lines.push(`- **Policy Hints:** \`${hintParts.join(' | ')}\``);
+  }
+  return lines.join('\n');
+}
+
 class DirectorDaemon {
   constructor(options = {}) {
     this.options = options;
@@ -2135,6 +2209,7 @@ class DirectorDaemon {
       scope_exclusions_count: 0,
       latest_policy_version_at: null,
       hacktivity_samples: [],
+      dynamic_routing: null,
       drafts_ready_count: 0,
       qa_passed_count: 0,
       staged_count: 0,
@@ -2685,7 +2760,9 @@ class DirectorDaemon {
       state_path: this.paths.statePath,
       history_path: this.paths.historyPath,
     });
-    stateSnap.markdown = formatCompactDirectorChatMarkdown(stateSnap);
+    const drSummary = stateSnap.dynamic_routing || (stateSnap.last_report && stateSnap.last_report.summary && stateSnap.last_report.summary.dynamic_routing);
+    const drSec = formatDynamicToolRoutingMarkdownSection(drSummary);
+    stateSnap.markdown = formatCompactDirectorChatMarkdown(stateSnap) + (drSec ? `\n\n${drSec}` : '');
     return stateSnap;
   }
 
@@ -3130,6 +3207,7 @@ class DirectorDaemon {
       scope_exclusions_count: 0,
       latest_policy_version_at: null,
       hacktivity_samples: [],
+      dynamic_routing: null,
       signal_score: null,
       signal_dropped: false,
       violation_breaker_tripped: false,
@@ -4100,6 +4178,15 @@ class DirectorDaemon {
             activeProgramMeta = matchedMeta
               ? Object.assign({ handle: activeProgram }, matchedMeta)
               : { handle: activeProgram, ai_in_scope: false };
+            activeProgramMeta.structured_scopes = Array.isArray(activeProgramMeta.structured_scopes)
+              ? activeProgramMeta.structured_scopes
+              : [];
+            activeProgramMeta.policy_text = String(activeProgramMeta.policy_text || activeProgramMeta.policy || '');
+            activeProgramMeta.scope_exclusions = Array.isArray(activeProgramMeta.scope_exclusions)
+              ? activeProgramMeta.scope_exclusions
+              : [];
+            activeProgramMeta.gateway_vpn_required = Boolean(activeProgramMeta.gateway_vpn_required);
+            activeProgramMeta.latest_policy_version_at = String(activeProgramMeta.latest_policy_version_at || '');
             this.state.active_target = activeTarget;
             this.state.active_program = activeProgram;
 
@@ -4132,15 +4219,21 @@ class DirectorDaemon {
               h1PolicyVers = pPolicy;
               h1Hacktivity = pHack;
 
-              const pAttrs = (pInfo && (pInfo.program || pInfo.attributes || pInfo.data?.attributes)) || pInfo || {};
+              const pData = (pInfo && pInfo.data && typeof pInfo.data === 'object' && !Array.isArray(pInfo.data))
+                ? pInfo.data
+                : null;
+              const pAttrs = (pInfo && (pInfo.program || pInfo.attributes || (pData && pData.attributes) || pData)) || pInfo || {};
               const gwReq = Boolean(
                 (pInfo && (pInfo.gateway_vpn_required ?? pInfo.gateway)) ??
+                (pData && (pData.gateway_vpn_required ?? pData.gateway)) ??
                 pAttrs.gateway ??
-                pAttrs.gateway_vpn_required
+                pAttrs.gateway_vpn_required ??
+                activeProgramMeta.gateway_vpn_required
               );
-              const customFieldsArr = (pInfo && pInfo.custom_fields) || pAttrs.custom_fields || [];
+              const customFieldsArr = (pInfo && pInfo.custom_fields) || (pData && pData.custom_fields) || pAttrs.custom_fields || [];
               const hasReqFields = Boolean(
                 (pInfo && pInfo.has_required_custom_fields) ||
+                (pData && pData.has_required_custom_fields) ||
                 (Array.isArray(customFieldsArr) && customFieldsArr.some((cf) => cf && cf.required))
               );
               summary.gateway_vpn_required = gwReq;
@@ -4150,8 +4243,21 @@ class DirectorDaemon {
               activeProgramMeta.gateway_vpn_required = gwReq;
               activeProgramMeta.has_required_custom_fields = hasReqFields;
 
+              const rawScopes =
+                (pInfo && pInfo.structured_scopes) ||
+                (pData && pData.structured_scopes) ||
+                pAttrs.structured_scopes ||
+                (pData && pData.relationships && pData.relationships.structured_scopes && pData.relationships.structured_scopes.data) ||
+                (pInfo && pInfo.relationships && pInfo.relationships.structured_scopes && pInfo.relationships.structured_scopes.data) ||
+                activeProgramMeta.structured_scopes ||
+                [];
+              activeProgramMeta.structured_scopes = Array.isArray(rawScopes) ? rawScopes : [];
+
               const exclItems = (pExcl && (pExcl.exclusions || pExcl.scope_exclusions || pExcl.excluded_categories || pExcl.items || pExcl.data)) || [];
               stage4ScopeExclusions = Array.isArray(exclItems) ? exclItems : [];
+              activeProgramMeta.scope_exclusions = stage4ScopeExclusions.length > 0
+                ? stage4ScopeExclusions
+                : activeProgramMeta.scope_exclusions;
               const exclCount = Number(
                 (pExcl && (pExcl.scope_exclusions_count ?? pExcl.count)) ?? stage4ScopeExclusions.length
               ) || 0;
@@ -4159,13 +4265,26 @@ class DirectorDaemon {
               this.state.scope_exclusions_count = exclCount;
 
               const pvItems = (pPolicy && (pPolicy.policy_versions || pPolicy.versions || pPolicy.items || pPolicy.data)) || [];
+              const pv0 = Array.isArray(pvItems) && pvItems.length > 0 ? pvItems[0] : null;
               let latestPolicyAt = (pPolicy && (pPolicy.latest_policy_version_at || pPolicy.latest_updated_at)) || null;
-              if (!latestPolicyAt && Array.isArray(pvItems) && pvItems.length > 0) {
-                const p0 = pvItems[0];
-                latestPolicyAt = (p0 && (p0.created_at || p0.updated_at || (p0.attributes && (p0.attributes.created_at || p0.attributes.updated_at)))) || null;
+              if (!latestPolicyAt && pv0) {
+                latestPolicyAt = (pv0 && (pv0.created_at || pv0.updated_at || (pv0.attributes && (pv0.attributes.created_at || pv0.attributes.updated_at)))) || null;
               }
               summary.latest_policy_version_at = latestPolicyAt;
               this.state.latest_policy_version_at = latestPolicyAt;
+              activeProgramMeta.latest_policy_version_at = latestPolicyAt
+                ? String(latestPolicyAt)
+                : activeProgramMeta.latest_policy_version_at;
+
+              const rawPolicyText =
+                (pInfo && (pInfo.policy_text ?? pInfo.policy)) ??
+                (pData && (pData.policy_text ?? pData.policy)) ??
+                (pAttrs && (pAttrs.policy_text ?? pAttrs.policy)) ??
+                (pv0 && (pv0.policy ?? (pv0.attributes && pv0.attributes.policy))) ??
+                activeProgramMeta.policy_text ??
+                activeProgramMeta.policy ??
+                '';
+              activeProgramMeta.policy_text = String(rawPolicyText || '');
 
               const hackItems = (pHack && (pHack.hacktivity || pHack.reports || pHack.items || pHack.data)) || [];
               const hackSamples = Array.isArray(hackItems)
@@ -4386,7 +4505,82 @@ class DirectorDaemon {
             );
           }
 
+          let routingPlan = null;
+          let routingError = null;
+          const executedLiveHosts = [];
+
           if (!dryRun && fs.existsSync(activeTarget)) {
+            // Read-only, fail-closed dynamic tool routing planner (heavy local scanners + live host allowlist)
+            try {
+              const structuredScopesArg = Array.isArray(activeProgramMeta && activeProgramMeta.structured_scopes)
+                ? activeProgramMeta.structured_scopes
+                : [];
+              const policyTextArg = String((activeProgramMeta && (activeProgramMeta.policy_text || activeProgramMeta.policy)) || '');
+              const scopeExclusionsArg = Array.isArray(activeProgramMeta && activeProgramMeta.scope_exclusions)
+                ? activeProgramMeta.scope_exclusions
+                : (Array.isArray(stage4ScopeExclusions) ? stage4ScopeExclusions : []);
+              const gatewayRequiredArg = Boolean((activeProgramMeta && activeProgramMeta.gateway_vpn_required) || summary.gateway_vpn_required);
+              const latestPolicyVersionAtArg = String((activeProgramMeta && activeProgramMeta.latest_policy_version_at) || summary.latest_policy_version_at || '');
+              const freeRamGbArg = Number((os.freemem() / (1024 ** 3)).toFixed(2));
+              const cpuBusyPctArg = Number(adaptiveInfo.cpuBusyPct || 0);
+              const dockerRunningArg = Boolean(
+                installedToolMap.raptor_docker &&
+                (installedToolMap.raptor_docker === true || installedToolMap.raptor_docker.installed === true)
+              );
+
+              const planRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt',
+                'plan_dynamic_tool_routing',
+                {
+                  target_path: activeTarget,
+                  program_handle: activeProgram,
+                  structured_scopes: structuredScopesArg,
+                  policy_text: policyTextArg,
+                  scope_exclusions: scopeExclusionsArg,
+                  gateway_required: gatewayRequiredArg,
+                  latest_policy_version_at: latestPolicyVersionAtArg,
+                  free_ram_gb: freeRamGbArg,
+                  cpu_busy_pct: cpuBusyPctArg,
+                  docker_running: dockerRunningArg,
+                },
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 15000, quietMcpLog: mcpQuiet }
+              );
+              if (planRes && typeof planRes === 'object' && !planRes.error) {
+                routingPlan = planRes;
+              } else {
+                routingError = (planRes && planRes.error) ? String(planRes.error) : 'invalid_routing_plan';
+                this._logVerbose(
+                  'ensemble_audit',
+                  `⚠️ plan_dynamic_tool_routing returned error, failing closed to passive-only: ${routingError}`,
+                  cycleOptions
+                );
+                this.logRouter.warn('director', 'ensemble_audit', `plan_dynamic_tool_routing returned error, failing closed to passive-only: ${routingError}`);
+              }
+            } catch (planErr) {
+              routingPlan = null;
+              routingError = (planErr && planErr.message) ? planErr.message : String(planErr);
+              this._logVerbose(
+                'ensemble_audit',
+                `⚠️ plan_dynamic_tool_routing failed-closed to passive-only: ${routingError}`,
+                cycleOptions
+              );
+              this.logRouter.warn('director', 'ensemble_audit', `plan_dynamic_tool_routing failed-closed to passive-only: ${routingError}`);
+            }
+
+            const hlPlan = (routingPlan && routingPlan.heavy_local && typeof routingPlan.heavy_local === 'object')
+              ? routingPlan.heavy_local
+              : {};
+            const laPlan = (routingPlan && routingPlan.live_active && typeof routingPlan.live_active === 'object')
+              ? routingPlan.live_active
+              : {};
+            const laDecisionLog = String(laPlan.decision || 'passive_only');
+            const laAuthLog = Boolean(laPlan.authorized === true && laDecisionLog === 'approved_allowlist');
+            const laCandLog = Array.isArray(laPlan.candidate_hosts) ? laPlan.candidate_hosts.length : 0;
+            const laApprLog = Array.isArray(laPlan.approved_entries) ? laPlan.approved_entries.length : 0;
+            const routeLogLine = `🧭 Dynamic tool routing: heavy_local={diff=${Boolean(hlPlan.enable_diff_review)}, codeql=${Boolean(hlPlan.enable_codeql)}, strix=${Boolean(hlPlan.enable_strix)}, codex=${Boolean(hlPlan.enable_codex_review)}} | live_active=${laDecisionLog} (authorized=${laAuthLog}, candidates=${laCandLog}, approved=${laApprLog})`;
+            this._logVerbose('ensemble_audit', routeLogLine, cycleOptions);
+            this.logRouter.info('director', 'ensemble_audit', routeLogLine);
+
             const toolMaxAttempts = Number(cycleOptions.toolMaxAttempts || 3);
             const retryBaseDelayMs = cycleOptions.retryBaseDelayMs !== undefined ? Number(cycleOptions.retryBaseDelayMs) : undefined;
             const rateLimitBaseDelayMs = cycleOptions.rateLimitBaseDelayMs !== undefined ? Number(cycleOptions.rateLimitBaseDelayMs) : undefined;
@@ -4404,6 +4598,23 @@ class DirectorDaemon {
               const tierTag = spec.tier || 'sweep';
               const effectiveTimeoutMs = Math.min(600000, Math.round(spec.timeoutMs * adaptiveInfo.multiplier));
               const effectiveArgs = Object.assign({}, spec.args);
+              if (
+                spec.tool === 'run_ensemble_scan' &&
+                cycleOptions.autoRouteHeavyLocal !== false &&
+                routingPlan &&
+                routingPlan.heavy_local &&
+                typeof routingPlan.heavy_local === 'object'
+              ) {
+                if (routingPlan.heavy_local.enable_diff_review === true) {
+                  effectiveArgs.enable_diff_review = true;
+                }
+                if (routingPlan.heavy_local.enable_codeql === true) {
+                  effectiveArgs.enable_codeql = true;
+                }
+                if (routingPlan.heavy_local.enable_strix === true) {
+                  effectiveArgs.enable_strix = true;
+                }
+              }
               if (MAX_DURATION_SEC_TOOLS.has(spec.tool)) {
                 effectiveArgs.max_duration_sec = Math.max(25, Math.floor((effectiveTimeoutMs / 1000) * 0.85));
               }
@@ -4538,6 +4749,196 @@ class DirectorDaemon {
                   cycleOptions
                 );
                 this.logRouter.warn('rfchunt', 'stage6', `${spec.tool} non-fatal ${isTimeout ? 'timeout' : 'error'} (attempts=${attempts}): ${errMsg}`);
+              }
+            }
+
+            // Fail-closed approved live-host active execution (strictly gated on approved_allowlist + authorized === true)
+            if (
+              routingPlan &&
+              routingPlan.live_active &&
+              routingPlan.live_active.decision === 'approved_allowlist' &&
+              routingPlan.live_active.authorized === true &&
+              cycleOptions.allowApprovedActiveScans !== false &&
+              Array.isArray(routingPlan.live_active.approved_entries) &&
+              routingPlan.live_active.approved_entries.length > 0
+            ) {
+              const M7_MONEY_TOOL_MAP = {
+                owasp_zap: 'owasp_zap',
+                interactsh_client: 'interactsh_client',
+                h2_single_packet: 'h2_single_packet',
+                delta_recon: 'delta_recon_suite',
+                delta_recon_suite: 'delta_recon_suite',
+                subfinder: 'delta_recon_suite',
+                dnsx: 'delta_recon_suite',
+                api_fuzz: 'api_route_param_fuzz',
+                api_route_param_fuzz: 'api_route_param_fuzz',
+                ffuf: 'api_route_param_fuzz',
+                arjun: 'api_route_param_fuzz',
+                playwright_dom: 'headless_dom_postmessage',
+                headless_dom_postmessage: 'headless_dom_postmessage',
+                dalfox: 'headless_dom_postmessage',
+                origin_infra_search: 'origin_infra_search',
+                mobile_frida_guard: 'mobile_frida_guard',
+              };
+              const liveTimeoutMs = Math.min(600000, Math.round(180000 * adaptiveInfo.multiplier));
+
+              for (const entry of routingPlan.live_active.approved_entries.slice(0, 2)) {
+                if (signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
+                  break;
+                }
+                if (
+                  !entry ||
+                  typeof entry.host !== 'string' ||
+                  !entry.host.trim() ||
+                  entry.host.includes('*') ||
+                  !Array.isArray(entry.allowed_tools) ||
+                  entry.allowed_tools.length === 0
+                ) {
+                  continue;
+                }
+                const entryHost = entry.host.trim();
+                const allowedToolsNorm = entry.allowed_tools
+                  .map((t) => String(t || '').trim().toLowerCase())
+                  .filter(Boolean);
+                const m7Tools = [];
+                for (const t of allowedToolsNorm) {
+                  const mapped = M7_MONEY_TOOL_MAP[t];
+                  if (mapped && !m7Tools.includes(mapped)) {
+                    m7Tools.push(mapped);
+                  }
+                }
+                const externalRateLimit = (entry.max_rps != null && Number.isFinite(Number(entry.max_rps)) && Number(entry.max_rps) > 0)
+                  ? Math.max(1, Math.min(150, Math.round(Number(entry.max_rps))))
+                  : undefined;
+
+                const liveCallsForHost = [];
+                if (m7Tools.length > 0) {
+                  liveCallsForHost.push({
+                    tool: 'run_money_toolkit_stage',
+                    args: {
+                      host: entryHost,
+                      tools: m7Tools,
+                      authorized: true,
+                      scan_profile: 'hackerone',
+                      output_dir: 'reports',
+                    },
+                  });
+                }
+                const extToolSpecs = [
+                  ['httpx', 'external_httpx_discover'],
+                  ['katana', 'external_katana_crawl'],
+                  ['nuclei', 'external_nuclei_scan'],
+                ];
+                for (const [allowKey, mcpToolName] of extToolSpecs) {
+                  if (allowedToolsNorm.includes(allowKey)) {
+                    const extArgs = {
+                      host: entryHost,
+                      use_tls: true,
+                      authorized: true,
+                      enabled: true,
+                    };
+                    if (externalRateLimit !== undefined) {
+                      extArgs.rate_limit = externalRateLimit;
+                    }
+                    liveCallsForHost.push({ tool: mcpToolName, args: extArgs });
+                  }
+                }
+
+                const hostOkTools = [];
+                const hostAttemptedTools = [];
+                for (const lc of liveCallsForHost) {
+                  if (signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
+                    break;
+                  }
+                  hostAttemptedTools.push(lc.tool);
+                  this._logVerbose(
+                    'stage6',
+                    `🌐 [live_active] ▶ Starting rfchunt.${lc.tool} on approved host=${entryHost} (timeout=${Math.round(liveTimeoutMs / 1000)}s)`,
+                    cycleOptions
+                  );
+                  try {
+                    const liveRes = await this._withHeartbeat(
+                      'stage6',
+                      lc.tool,
+                      () => bridge.invokeRfcHuntMcpToolAsync(
+                        'rfchunt',
+                        lc.tool,
+                        lc.args,
+                        {
+                          rfchuntRoot,
+                          pythonExecutable: pythonExe,
+                          lane: 'exec',
+                          timeoutMs: liveTimeoutMs,
+                          quietMcpLog: mcpQuiet,
+                        }
+                      ),
+                      cycleOptions
+                    );
+                    const resultKey = Object.prototype.hasOwnProperty.call(mcpToolResults, lc.tool)
+                      ? `${lc.tool}:${entryHost}`
+                      : lc.tool;
+                    mcpToolResults[resultKey] = liveRes;
+                    if (liveRes && typeof liveRes === 'object' && liveRes.installed === false) {
+                      stage6ToolRuns.push({
+                        tool: lc.tool,
+                        host: entryHost,
+                        tier: 'live_active',
+                        status: 'not_installed',
+                        attempts: 1,
+                        recovered: false,
+                        findings: [],
+                        error: liveRes.error || 'binary missing',
+                      });
+                    } else {
+                      const extracted = extractFindingsFromToolResult(lc.tool, liveRes);
+                      stage6ToolRuns.push({
+                        tool: lc.tool,
+                        host: entryHost,
+                        tier: 'live_active',
+                        status: 'ok',
+                        attempts: 1,
+                        recovered: false,
+                        findings: extracted,
+                        error: null,
+                      });
+                      toolsExecutedNames.push(lc.tool);
+                      hostOkTools.push(lc.tool);
+                      this._logVerbose(
+                        'stage6',
+                        `🌐 [live_active] ✅ rfchunt.${lc.tool} on ${entryHost} done -> findings=${extracted.length}`,
+                        cycleOptions
+                      );
+                    }
+                  } catch (liveErr) {
+                    const errMsg = (liveErr && liveErr.message) ? liveErr.message : String(liveErr);
+                    const isTimeout = /timed out/i.test(errMsg);
+                    const errResultKey = Object.prototype.hasOwnProperty.call(mcpToolResults, lc.tool)
+                      ? `${lc.tool}:${entryHost}`
+                      : lc.tool;
+                    mcpToolResults[errResultKey] = { error: errMsg, host: entryHost };
+                    stage6ToolRuns.push({
+                      tool: lc.tool,
+                      host: entryHost,
+                      tier: 'live_active',
+                      status: isTimeout ? 'timeout' : 'error',
+                      attempts: 1,
+                      recovered: false,
+                      findings: [],
+                      error: errMsg,
+                    });
+                    this._logVerbose(
+                      'stage6',
+                      `🌐 [live_active] ⚠️ rfchunt.${lc.tool} on ${entryHost} ${isTimeout ? 'timed out' : 'error'}: ${errMsg}`,
+                      cycleOptions
+                    );
+                    this.logRouter.warn('rfchunt', 'stage6', `live_active ${lc.tool} on ${entryHost} failed: ${errMsg}`);
+                  }
+                }
+                executedLiveHosts.push({
+                  host: entryHost,
+                  tools: hostAttemptedTools,
+                  ok_tools: hostOkTools,
+                });
               }
             }
           }
@@ -4737,6 +5138,45 @@ class DirectorDaemon {
           const toolsExecutedCount = toolsExecutedNames.length + (ensRes.status === 0 ? 1 : 0);
           const allExecNames = (ensRes.status === 0 ? ['rfc_hunt_swarm'] : []).concat(toolsExecutedNames);
 
+          const hlSummarySrc = (routingPlan && routingPlan.heavy_local && typeof routingPlan.heavy_local === 'object')
+            ? routingPlan.heavy_local
+            : {};
+          const laSummarySrc = (routingPlan && routingPlan.live_active && typeof routingPlan.live_active === 'object')
+            ? routingPlan.live_active
+            : {};
+          const laDecisionSummary = String(laSummarySrc.decision || 'passive_only');
+          const laAuthorizedSummary = Boolean(laSummarySrc.authorized === true && laDecisionSummary === 'approved_allowlist');
+          const dynamicRoutingSummary = (!dryRun && (routingPlan !== null || routingError !== null))
+            ? {
+                status: routingPlan ? String(routingPlan.status || 'ok') : 'error_fail_closed',
+                error: routingError || null,
+                heavy_local: {
+                  enable_diff_review: Boolean(hlSummarySrc.enable_diff_review),
+                  enable_codeql: Boolean(hlSummarySrc.enable_codeql),
+                  enable_strix: Boolean(hlSummarySrc.enable_strix),
+                  enable_codex_review: Boolean(hlSummarySrc.enable_codex_review),
+                  free_ram_gb: hlSummarySrc.free_ram_gb != null ? Number(hlSummarySrc.free_ram_gb) : null,
+                  cpu_busy_pct: hlSummarySrc.cpu_busy_pct != null ? Number(hlSummarySrc.cpu_busy_pct) : null,
+                  docker_running: Boolean(hlSummarySrc.docker_running),
+                },
+                live_active: {
+                  decision: laDecisionSummary,
+                  authorized: laAuthorizedSummary,
+                  candidate_hosts: Array.isArray(laSummarySrc.candidate_hosts) ? laSummarySrc.candidate_hosts.slice(0, 20) : [],
+                  approved_hosts: Array.isArray(laSummarySrc.approved_entries)
+                    ? laSummarySrc.approved_entries.map((e) => e && e.host).filter(Boolean)
+                    : [],
+                  executed_hosts: executedLiveHosts,
+                  matched_policy_rules: Array.isArray(laSummarySrc.matched_policy_rules) ? laSummarySrc.matched_policy_rules : [],
+                  rate_limit_hint: laSummarySrc.rate_limit_hint || null,
+                  required_headers_hint: Array.isArray(laSummarySrc.required_headers_hint) ? laSummarySrc.required_headers_hint : [],
+                  recommended_command: laSummarySrc.recommended_command || null,
+                },
+                submission_allowed: false,
+                auto_submit_forbidden: true,
+              }
+            : null;
+
           ensembleOutput = {
             exit_code: ensRes.status,
             argv: ensBuilt.argv,
@@ -4749,6 +5189,7 @@ class DirectorDaemon {
             mcp_not_installed_count: mcpNotInstalledCount,
             tool_routing_manifest_count: Object.keys(toolSelection.toolRoutingManifest || {}).length,
             tool_routing_manifest: toolSelection.toolRoutingManifest || {},
+            dynamic_routing: dynamicRoutingSummary,
             mcp_recovered_count: mcpRecoveredCount,
             mcp_findings: mergedStage6.merged_findings,
             merged_findings: mergedStage6.merged_findings,
@@ -4767,6 +5208,7 @@ class DirectorDaemon {
           summary.installed_tools_count = installedToolsCount;
           summary.tools_executed = toolsExecutedCount;
           summary.tools_executed_names = allExecNames;
+          summary.dynamic_routing = dynamicRoutingSummary;
           if (mcpRecoveredCount > 0) {
             summary.mcp_recovered_count = mcpRecoveredCount;
           }
@@ -4775,6 +5217,7 @@ class DirectorDaemon {
           this.state.installed_tools_count = installedToolsCount;
           this.state.tools_executed = toolsExecutedCount;
           this.state.tools_executed_names = allExecNames;
+          this.state.dynamic_routing = dynamicRoutingSummary;
 
           const swarmStateLabel = ensRes.status === 0 ? 'ok' : (swarmTimedOut ? 'timeout' : `exit_${ensRes.status}`);
           stageRec.status = (ensRes.status === 0 || mcpOkCount > 0) ? (dryRun ? 'dry_run' : 'ok') : 'error';
@@ -5844,6 +6287,10 @@ class DirectorDaemon {
     report.markdown = formatCompactDirectorChatMarkdown(
       dryRun ? report : Object.assign({}, this.state, { last_report: report })
     );
+    const dynamicRoutingMd = formatDynamicToolRoutingMarkdownSection(summary.dynamic_routing);
+    if (dynamicRoutingMd) {
+      report.markdown = `${report.markdown}\n\n${dynamicRoutingMd}`;
+    }
     return report;
   }
 
@@ -6014,5 +6461,6 @@ module.exports = {
   buildRetryFallbackSpec,
   runMcpToolWithDynamicRetry,
   _compactReportForState,
+  formatDynamicToolRoutingMarkdownSection,
   DirectorDaemon,
 };
