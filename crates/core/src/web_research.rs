@@ -1069,7 +1069,13 @@ pub fn langextract_interpret_query(raw_query: &str, history: &[String]) -> serde
     let engine_script = std::path::Path::new("scripts/langextract_engine.py");
     if engine_script.exists() {
         let history_json = serde_json::to_string(history).unwrap_or_else(|_| "[]".to_string());
-        if let Ok(output) = std::process::Command::new("python")
+        let mut cmd = std::process::Command::new("python");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if let Ok(output) = cmd
             .arg("scripts/langextract_engine.py")
             .arg("--query")
             .arg(text)

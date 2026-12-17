@@ -28,6 +28,18 @@ from .sandbox import VerificationSandbox, SandboxResult
 logger = logging.getLogger("rest_rl.lsp_diagnostic_repair")
 
 
+def _silent_kwargs() -> Dict[str, Any]:
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
+
 @dataclass
 class LSPDiagnostic:
     file_path: str
@@ -110,6 +122,7 @@ class LSPDiagnosticHarvester:
                 capture_output=True,
                 text=True,
                 timeout=5.0,
+                **_silent_kwargs(),
             )
             return LSPDiagnosticHarvester._parse_compiler_output(file_path, proc.stdout, proc.stderr, ext)
         except Exception as e:

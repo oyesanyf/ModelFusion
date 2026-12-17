@@ -3,7 +3,20 @@ import os
 import json
 import glob
 import logging
+import subprocess
 from datetime import datetime, timezone
+
+
+def _silent_kwargs():
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
 
 # Suppress noisy library logs
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -69,7 +82,7 @@ def export_model(model_id, weight_format, output_path):
     ]
 
     print("[PREPARE-OV] Loading and converting model (this may take a while) ...", file=sys.stderr)
-    result = subprocess.run(export_cmd, capture_output=True, text=True, timeout=1200)
+    result = subprocess.run(export_cmd, capture_output=True, text=True, timeout=1200, **_silent_kwargs())
 
     if result.returncode != 0:
         err_msg = result.stderr.strip() if result.stderr else "Unknown error"

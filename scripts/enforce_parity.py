@@ -5,6 +5,18 @@ import subprocess
 import sys
 import time
 
+
+def _silent_kwargs():
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
 def get_sha256(filepath):
     h = hashlib.sha256()
     with open(filepath, "rb") as f:
@@ -46,7 +58,7 @@ for dst in destinations:
             break
         except PermissionError:
             print(f"Process locked {dst}, terminating cli processes and retrying...")
-            subprocess.run(['powershell', '-Command', 'Get-Process cli -ErrorAction SilentlyContinue | Stop-Process -Force'], check=False)
+            subprocess.run(['powershell', '-Command', 'Get-Process cli -ErrorAction SilentlyContinue | Stop-Process -Force'], check=False, **_silent_kwargs())
             time.sleep(0.6)
     
     if not copied:

@@ -332,10 +332,43 @@ function getMcpServerScriptArgs(serverKey, rfchuntRoot) {
   throw new Error(`Unsupported RFCHunt MCP server key: ${serverKey}`);
 }
 
+function computeAdaptiveConcurrency(opts = {}) {
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const freeRamGb = (o.freeRamGb !== undefined && o.freeRamGb !== null && Number.isFinite(Number(o.freeRamGb)))
+    ? Number(o.freeRamGb)
+    : (os.freemem() / (1024 ** 3));
+  const cpuBusyPct = (o.cpuBusyPct !== undefined && o.cpuBusyPct !== null && Number.isFinite(Number(o.cpuBusyPct)))
+    ? Number(o.cpuBusyPct)
+    : 0;
+  const physicalCores = (o.physicalCores !== undefined && o.physicalCores !== null && Number.isFinite(Number(o.physicalCores)) && Number(o.physicalCores) >= 1)
+    ? Math.floor(Number(o.physicalCores))
+    : Math.max(1, Math.floor(((os.cpus() || []).length || 2) / 2));
+  const maxWorkers = (o.maxWorkers !== undefined && o.maxWorkers !== null && Number.isFinite(Number(o.maxWorkers)) && Number(o.maxWorkers) >= 1)
+    ? Math.floor(Number(o.maxWorkers))
+    : 4;
+  const minRamHeadroomGb = (o.minRamHeadroomGb !== undefined && o.minRamHeadroomGb !== null && Number.isFinite(Number(o.minRamHeadroomGb)))
+    ? Number(o.minRamHeadroomGb)
+    : 4;
+  const ramPerWorkerGb = (o.ramPerWorkerGb !== undefined && o.ramPerWorkerGb !== null && Number.isFinite(Number(o.ramPerWorkerGb)) && Number(o.ramPerWorkerGb) > 0)
+    ? Number(o.ramPerWorkerGb)
+    : 0.5;
+
+  if (freeRamGb < 6 || cpuBusyPct >= 85) {
+    return 1;
+  }
+  const ramCap = Math.max(1, Math.floor((freeRamGb - minRamHeadroomGb) / ramPerWorkerGb));
+  const hardCap = Math.max(1, Math.min(maxWorkers, physicalCores, ramCap));
+  if (freeRamGb < 16 || cpuBusyPct >= 45) {
+    return Math.min(2, hardCap);
+  }
+  return hardCap;
+}
+
 class McpLaneWorker {
   constructor(serverKey, lane, config = {}) {
     this.serverKey = serverKey;
     this.lane = lane; // 'query' | 'exec'
+    this.workerId = config.workerId !== undefined ? config.workerId : 0;
     this.rfchuntRoot = resolveRfcHuntRoot(config.rfchuntRoot);
     this.pythonExe = config.pythonExecutable || resolvePythonExecutable(this.rfchuntRoot);
     this.child = null;
@@ -343,11 +376,16 @@ class McpLaneWorker {
     this.initializingPromise = null;
     this.nextId = 10;
     this.inFlight = new Map();
+    this._activeCalls = 0;
     this.queue = [];
     this.busy = false;
     this.crashCount = 0;
     this.backoffUntil = 0;
     this.disposed = false;
+  }
+
+  get inFlightCount() {
+    return this._activeCalls;
   }
 
   _setStreamRefState(active) {
@@ -578,9 +616,15 @@ class McpLaneWorker {
   }
 
   callTool(toolName, toolArgs, timeoutMs = 30000) {
+    if (this.disposed) {
+      return Promise.reject(new Error('McpLaneWorker has been disposed'));
+    }
+    this._activeCalls += 1;
     return new Promise((resolve, reject) => {
       this.queue.push({ toolName, toolArgs, timeoutMs, resolve, reject });
       this._drainQueue();
+    }).finally(() => {
+      this._activeCalls = Math.max(0, this._activeCalls - 1);
     });
   }
 
@@ -609,6 +653,9 @@ class McpLaneWorker {
             job.resolve({ raw_text: text, result: resp.result });
           }
         } catch (err) {
+          if (err && typeof err === 'object' && err.workerId === undefined) {
+            try { err.workerId = this.workerId; } catch (_) {}
+          }
           job.reject(err);
         }
       }
@@ -662,28 +709,141 @@ class McpLaneWorker {
   }
 }
 
+class McpLanePool {
+  constructor(serverKey, lane, config = {}) {
+    this.serverKey = serverKey;
+    this.lane = lane; // 'query' | 'exec'
+    this.rfchuntRoot = resolveRfcHuntRoot(config.rfchuntRoot);
+    this.pythonExe = config.pythonExecutable || resolvePythonExecutable(this.rfchuntRoot);
+    this.maxSize = this._resolveMaxSize(config);
+    this.workers = [];
+    this._nextWorkerId = 0;
+    this._rrCursor = 0;
+    this.disposed = false;
+  }
+
+  _resolveMaxSize(config = {}) {
+    if (this.lane === 'query') {
+      const q = Number(config.queryPoolSize !== undefined ? config.queryPoolSize : 2);
+      return Number.isFinite(q) && q >= 1 ? Math.floor(q) : 2;
+    }
+    if (config.execPoolSize !== undefined && config.execPoolSize !== null) {
+      const e = Number(config.execPoolSize);
+      if (Number.isFinite(e) && e >= 1) return Math.floor(e);
+    }
+    if (config.maxWorkers !== undefined && config.maxWorkers !== null) {
+      const m = Number(config.maxWorkers);
+      if (Number.isFinite(m) && m >= 1) return Math.floor(m);
+    }
+    return computeAdaptiveConcurrency(config);
+  }
+
+  _selectWorker() {
+    if (this.disposed) {
+      throw new Error(`McpLanePool '${this.serverKey}-${this.lane}' has been disposed`);
+    }
+    const now = Date.now();
+    const activeWorkers = this.workers.filter((w) => w && !w.disposed);
+
+    const idleReady = activeWorkers.find(
+      (w) => w.inFlightCount === 0 && w.child && w.initialized && !w.child.killed && w.child.exitCode === null
+    );
+    if (idleReady) return idleReady;
+
+    const idleNoBackoff = activeWorkers.find((w) => w.inFlightCount === 0 && now >= w.backoffUntil);
+    if (idleNoBackoff) return idleNoBackoff;
+
+    if (activeWorkers.length < this.maxSize) {
+      const worker = new McpLaneWorker(this.serverKey, this.lane, {
+        rfchuntRoot: this.rfchuntRoot,
+        pythonExecutable: this.pythonExe,
+        workerId: this._nextWorkerId++,
+      });
+      this.workers.push(worker);
+      return worker;
+    }
+
+    const n = activeWorkers.length;
+    let best = activeWorkers[0];
+    let bestLoad = best.inFlightCount;
+    const startIdx = this._rrCursor % n;
+    for (let offset = 0; offset < n; offset++) {
+      const cand = activeWorkers[(startIdx + offset) % n];
+      const load = cand.inFlightCount;
+      if (offset === 0 || load < bestLoad) {
+        best = cand;
+        bestLoad = load;
+      }
+    }
+    this._rrCursor = (this._rrCursor + 1) % n;
+    return best;
+  }
+
+  callTool(toolName, toolArgs, timeoutMs = 30000) {
+    const worker = this._selectWorker();
+    return worker.callTool(toolName, toolArgs, timeoutMs);
+  }
+
+  recycle(reason = 'manual_recycle', opts = {}) {
+    if (this.disposed) return false;
+    const targetId = (opts && opts.workerId !== undefined && opts.workerId !== null)
+      ? Number(opts.workerId)
+      : null;
+    let recycledAny = false;
+    for (const w of this.workers) {
+      if (!w || w.disposed) continue;
+      if (targetId !== null && w.workerId !== targetId) continue;
+      if (w.recycle(reason) || targetId !== null) {
+        recycledAny = true;
+      }
+    }
+    return recycledAny;
+  }
+
+  dispose() {
+    this.disposed = true;
+    for (const w of this.workers) {
+      try { w.dispose(); } catch (_) {}
+    }
+    this.workers = [];
+  }
+}
+
 class RfcHuntMcpClient {
   constructor(options = {}) {
     this.options = options;
     this.lanes = new Map();
   }
 
-  _getLaneWorker(serverKey, lane, options = {}) {
+  _getLanePool(serverKey, lane, options = {}) {
     const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot || this.options.rfchuntRoot);
     const pythonExe = options.pythonExecutable || this.options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
     const key = `${serverKey}::${lane}::${rfchuntRoot}::${pythonExe}`;
     if (!this.lanes.has(key)) {
-      this.lanes.set(key, new McpLaneWorker(serverKey, lane, { rfchuntRoot, pythonExecutable: pythonExe }));
+      this.lanes.set(key, new McpLanePool(serverKey, lane, {
+        rfchuntRoot,
+        pythonExecutable: pythonExe,
+        queryPoolSize: options.queryPoolSize !== undefined ? options.queryPoolSize : this.options.queryPoolSize,
+        execPoolSize: options.execPoolSize !== undefined ? options.execPoolSize : this.options.execPoolSize,
+        maxWorkers: options.maxWorkers !== undefined ? options.maxWorkers : this.options.maxWorkers,
+        freeRamGb: options.freeRamGb !== undefined ? options.freeRamGb : this.options.freeRamGb,
+        cpuBusyPct: options.cpuBusyPct !== undefined ? options.cpuBusyPct : this.options.cpuBusyPct,
+        physicalCores: options.physicalCores !== undefined ? options.physicalCores : this.options.physicalCores,
+      }));
     }
     return this.lanes.get(key);
+  }
+
+  _getLaneWorker(serverKey, lane, options = {}) {
+    return this._getLanePool(serverKey, lane, options);
   }
 
   async invokeTool(serverKey, toolName, toolArgs = {}, options = {}) {
     const lane = classifyMcpLane(toolName, options.lane);
     const defaultTimeout = lane === 'exec' ? 300000 : 30000;
     const timeoutMs = Number(options.timeoutMs || defaultTimeout);
-    const worker = this._getLaneWorker(serverKey, lane, options);
-    return worker.callTool(toolName, toolArgs, timeoutMs);
+    const pool = this._getLanePool(serverKey, lane, options);
+    return pool.callTool(toolName, toolArgs, timeoutMs);
   }
 
   recycleLane(serverKey, lane = 'exec', options = {}) {
@@ -693,16 +853,16 @@ class RfcHuntMcpClient {
       const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot || this.options.rfchuntRoot);
       const pythonExe = options.pythonExecutable || this.options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
       const exactKey = `${serverKey}::${lane}::${rfchuntRoot}::${pythonExe}`;
-      const w = this.lanes.get(exactKey);
-      if (w) {
-        w.recycle('explicit_lane_recycle');
+      const p = this.lanes.get(exactKey);
+      if (p) {
+        p.recycle('explicit_lane_recycle', options);
         recycled = true;
       }
       return recycled;
     }
-    for (const [k, w] of this.lanes.entries()) {
+    for (const [k, p] of this.lanes.entries()) {
       if (k.startsWith(targetPrefix)) {
-        w.recycle('explicit_lane_recycle');
+        p.recycle('explicit_lane_recycle', options);
         recycled = true;
       }
     }
@@ -710,8 +870,8 @@ class RfcHuntMcpClient {
   }
 
   dispose() {
-    for (const w of this.lanes.values()) {
-      w.dispose();
+    for (const p of this.lanes.values()) {
+      p.dispose();
     }
     this.lanes.clear();
   }
@@ -1445,6 +1605,24 @@ function buildRfcHuntEnsembleArgs(options = {}) {
     : (options.cpuAware && cpuCount <= 8 ? 2 : null);
   if (maxRepos !== null && Number.isInteger(maxRepos) && maxRepos >= 1) {
     argv.push('--max-repos', String(maxRepos));
+  }
+
+  const rawDisabled = Array.isArray(options.disabledTools)
+    ? options.disabledTools
+    : (typeof options.disabledTools === 'string' && options.disabledTools.trim()
+      ? options.disabledTools.split(',')
+      : []);
+  if (rawDisabled.length > 0) {
+    const sanitizedSet = new Set();
+    for (const item of rawDisabled) {
+      const tok = String(item || '').trim();
+      if (/^[A-Za-z0-9_.-]{1,100}$/.test(tok)) {
+        sanitizedSet.add(tok);
+      }
+    }
+    if (sanitizedSet.size > 0) {
+      argv.push('--disabled-tools', Array.from(sanitizedSet).sort().join(','));
+    }
   }
 
   argv.push('--json');
@@ -2867,6 +3045,9 @@ module.exports = {
   HACKERONE_API_ACTIONS,
   HITL_INVARIANTS,
   DIRECTOR_STAGES,
+  computeAdaptiveConcurrency,
+  McpLaneWorker,
+  McpLanePool,
   RfcHuntMcpClient,
   getSharedMcpPool,
   disposeMcpPool,

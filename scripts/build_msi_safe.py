@@ -15,6 +15,18 @@ from ctypes import wintypes
 import subprocess
 import hashlib
 
+
+def _silent_kwargs():
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _wix_candidates = [
     r"D:\tools\wix5\wix.exe",
@@ -53,7 +65,7 @@ def build_wix_msi(wxs_path, base_dir, out_msi_path):
             print(f"Warning: Could not remove old MSI: {e}")
 
     # Ensure msiserver is running
-    subprocess.run(["powershell", "-NoProfile", "-Command", "Start-Service msiserver"], capture_output=True)
+    subprocess.run(["powershell", "-NoProfile", "-Command", "Start-Service msiserver"], capture_output=True, **_silent_kwargs())
 
     # Establish single persistent keepalive database handle
     msi = ctypes.windll.msi
@@ -76,7 +88,7 @@ def build_wix_msi(wxs_path, base_dir, out_msi_path):
     stderr_log = out_msi_path + ".stderr.log"
     with open(stdout_log, "w", encoding="utf-8", errors="replace") as f_out, \
          open(stderr_log, "w", encoding="utf-8", errors="replace") as f_err:
-        res_wix = subprocess.run(cmd, stdout=f_out, stderr=f_err)
+        res_wix = subprocess.run(cmd, stdout=f_out, stderr=f_err, **_silent_kwargs())
     t1 = time.time()
     print(f"[INFO] WiX finished in {t1 - t0:.2f}s (Exit Code: {res_wix.returncode})")
 
@@ -116,14 +128,14 @@ def sign_msi(msi_path):
             "/d", "HugOS AI Platform",
             msi_path
         ]
-        res = subprocess.run(sign_cmd, capture_output=True, text=True)
+        res = subprocess.run(sign_cmd, capture_output=True, text=True, **_silent_kwargs())
         if res.returncode == 0:
             print(f"[OK] Successfully signed and timestamped {msi_path}")
             return True
         else:
             print(f"Warning: Primary DigiCert timestamp via signtool failed, trying Sectigo RFC3161...")
             sign_cmd[7] = "http://timestamp.sectigo.com"
-            res2 = subprocess.run(sign_cmd, capture_output=True, text=True)
+            res2 = subprocess.run(sign_cmd, capture_output=True, text=True, **_silent_kwargs())
             if res2.returncode == 0:
                 print(f"[OK] Successfully signed with Sectigo timestamp: {msi_path}")
                 return True
@@ -148,7 +160,7 @@ def sign_msi(msi_path):
         exit 1
         """
     ]
-    res_ps = subprocess.run(ps_cmd, capture_output=True, text=True)
+    res_ps = subprocess.run(ps_cmd, capture_output=True, text=True, **_silent_kwargs())
     if res_ps.returncode == 0:
         print(f"[OK] Successfully signed {msi_path} via PowerShell Authenticode ({res_ps.stdout.strip()})")
         return True
@@ -170,20 +182,20 @@ def main():
     cert_script = os.path.join(REPO_ROOT, "scripts", "install_signing_cert.py")
     if os.path.exists(cert_script):
         print("[INFO] Ensuring signing certificate is trusted...")
-        subprocess.run([sys.executable, cert_script], check=True)
+        subprocess.run([sys.executable, cert_script], check=True, **_silent_kwargs())
 
     # 2. Deploy icons so they are baked into all distribution dirs
     deploy_script = os.path.join(REPO_ROOT, "scripts", "deploy_icons.py")
     if os.path.exists(deploy_script):
         print("[INFO] Deploying high-res multi-layer icons across all targets...")
-        subprocess.run([sys.executable, deploy_script], check=True)
+        subprocess.run([sys.executable, deploy_script], check=True, **_silent_kwargs())
 
     # 3. Restore official Microsoft-signed binaries and runtime (only when VSCode zip archive is present)
     restore_script = os.path.join(REPO_ROOT, "IDE", "restore_microsoft_signatures.py")
     vscode_zip = os.path.join(REPO_ROOT, "IDE", "vscode-1.126.0-win32-x64.zip")
     if target in ("ide", "all") and os.path.exists(restore_script) and os.path.exists(vscode_zip):
         print("[INFO] Restoring official Microsoft-signed VSCode binaries & commit runtime...")
-        subprocess.run([sys.executable, restore_script], check=True)
+        subprocess.run([sys.executable, restore_script], check=True, **_silent_kwargs())
 
     if target in ("browser", "all"):
         # Build HugOS Browser MSI
@@ -196,7 +208,7 @@ def main():
             node_exe = r"D:\tools\nodejs\node.exe"
             if not os.path.exists(node_exe):
                 node_exe = "node"
-            subprocess.run([node_exe, os.path.join(browser_dir, "generate_wix.js"), browser_dir, browser_wxs], check=True)
+            subprocess.run([node_exe, os.path.join(browser_dir, "generate_wix.js"), browser_dir, browser_wxs], check=True, **_silent_kwargs())
 
         if build_wix_msi(browser_wxs, browser_dir, browser_msi):
             sign_msi(browser_msi)
@@ -214,7 +226,7 @@ def main():
             node_exe = r"D:\tools\nodejs\node.exe"
             if not os.path.exists(node_exe):
                 node_exe = "node"
-            subprocess.run([node_exe, os.path.join(ide_dir, "generate_wix.js"), pack_dir, ide_wxs], check=True)
+            subprocess.run([node_exe, os.path.join(ide_dir, "generate_wix.js"), pack_dir, ide_wxs], check=True, **_silent_kwargs())
 
         if build_wix_msi(ide_wxs, ide_dir, ide_msi):
             sign_msi(ide_msi)

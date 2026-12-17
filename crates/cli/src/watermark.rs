@@ -322,7 +322,13 @@ pub fn extract_document_text(target_path: &Path) -> Result<String, String> {
         ];
         for sc in &script_candidates {
             if sc.is_file() {
-                if let Ok(out) = std::process::Command::new("python")
+                let mut cmd = std::process::Command::new("python");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                if let Ok(out) = cmd
                     .args([sc.to_str().unwrap(), "--extract-text", target_path.to_str().unwrap()])
                     .output()
                 {
@@ -342,7 +348,13 @@ pub fn extract_document_text(target_path: &Path) -> Result<String, String> {
                 "import pypdf, sys; reader = pypdf.PdfReader(r'{}'); print(' '.join(p.extract_text() or '' for p in reader.pages))",
                 target_path.display()
             );
-            if let Ok(out) = std::process::Command::new("python").args(["-c", &py_cmd]).output() {
+            let mut cmd = std::process::Command::new("python");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            if let Ok(out) = cmd.args(["-c", &py_cmd]).output() {
                 if out.status.success() {
                     let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if !txt.is_empty() {

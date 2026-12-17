@@ -268,7 +268,12 @@ pub fn is_browser_agent_directive(text: &str) -> bool {
 fn heavy_inference_slots() -> usize {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
-    let ram_gb = sys.total_memory() / 1_073_741_824;
+    let avail_bytes = if sys.available_memory() > 0 {
+        sys.available_memory()
+    } else {
+        sys.free_memory()
+    };
+    let ram_gb = avail_bytes / 1_073_741_824;
     if ram_gb >= 32 { 4 }
     else if ram_gb >= 16 { 2 }
     else { 1 }
@@ -279,7 +284,12 @@ fn heavy_inference_slots() -> usize {
 fn fast_inference_slots() -> usize {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
-    let ram_gb = sys.total_memory() / 1_073_741_824;
+    let avail_bytes = if sys.available_memory() > 0 {
+        sys.available_memory()
+    } else {
+        sys.free_memory()
+    };
+    let ram_gb = avail_bytes / 1_073_741_824;
     if ram_gb >= 32 { 16 }
     else if ram_gb >= 16 { 8 }
     else { 4 }
@@ -2258,7 +2268,7 @@ pub async fn execute_parse_resume(
 
     if let Some(script) = script_path {
         for py in &python_candidates {
-            let mut cmd = std::process::Command::new(py);
+            let mut cmd = hidden_std_command(py);
             cmd.arg(&script);
             if !file_path.is_empty() {
                 cmd.arg(file_path);
@@ -2368,7 +2378,7 @@ pub async fn execute_career_ops_evaluate(
 
     if let Some(script) = script_path {
         for py in &python_candidates {
-            let mut cmd = std::process::Command::new(py);
+            let mut cmd = hidden_std_command(py);
             cmd.arg(&script);
             if !job_arg.is_empty() {
                 cmd.arg("--job").arg(&job_arg);
@@ -2475,7 +2485,7 @@ pub async fn execute_career_ops_cover_letter(
 
     if let Some(script) = script_path {
         for py in &python_candidates {
-            let mut cmd = std::process::Command::new(py);
+            let mut cmd = hidden_std_command(py);
             cmd.arg(&script);
             if !job_arg.is_empty() {
                 cmd.arg("--job").arg(&job_arg);
@@ -2551,7 +2561,7 @@ pub async fn execute_job_apply(
 
     if let Some(script) = script_path {
         for py in &python_candidates {
-            let mut cmd = std::process::Command::new(py);
+            let mut cmd = hidden_std_command(py);
             cmd.arg(&script)
                .arg("--job-url").arg(effective_job_url)
                .arg("--full-name").arg(if full_name.is_empty() { "Femi Oyesanya" } else { full_name })
@@ -9541,7 +9551,7 @@ async fn run(args: Args) -> Result<()> {
             }
         }
 
-        let mut cmd = std::process::Command::new(&py_cmd);
+        let mut cmd = hidden_std_command(&py_cmd);
         cmd.arg(&script_path);
 
         let trimmed = target_file.trim();
@@ -10947,7 +10957,7 @@ async fn run(args: Args) -> Result<()> {
         }
 
         println!("🚀 Pulling model '{}' with pre-flight IPv6 suspension...", target_model);
-        let mut cmd = std::process::Command::new(&ollama_bin);
+        let mut cmd = hidden_std_command(&ollama_bin);
         cmd.args(["pull", &target_model]);
         cmd.stdout(std::process::Stdio::inherit());
         cmd.stderr(std::process::Stdio::inherit());
@@ -10977,7 +10987,7 @@ async fn run(args: Args) -> Result<()> {
             let verifier = select_verifier_model_for_hardware();
             for companion in [verifier, "moondream", "embeddinggemma:latest"] {
                 println!("\n📦 Pulling companion calibrated model '{}'...", companion);
-                let mut c_cmd = std::process::Command::new(&ollama_bin);
+                let mut c_cmd = hidden_std_command(&ollama_bin);
                 c_cmd.args(["pull", companion]);
                 c_cmd.stdout(std::process::Stdio::inherit());
                 c_cmd.stderr(std::process::Stdio::inherit());
@@ -15820,70 +15830,32 @@ fn is_modelfusion_process_name(proc_name: &str) -> bool {
 fn reclaim_port(port: u16) -> Option<(u32, String, String)> {
     #[cfg(windows)]
     {
-        use std::process::Command;
-        let ps_cmd = format!(
-            r#"Get-NetTCPConnection -LocalPort {} -State Listen -ErrorAction SilentlyContinue | ForEach-Object {{ $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; "$($_.OwningProcess)|$($p.ProcessName)|$($p.Path)" }}"#,
-            port
-        );
-        if let Ok(output) = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps_cmd])
+        if let Ok(output) = hidden_std_command("netstat")
+            .args(["-ano", "-p", "TCP"])
             .output()
         {
             let stdout = String::from_utf8_lossy(&output.stdout);
+            let port_suffix = format!(":{}", port);
             let mut last_conflict = None;
             for line in stdout.lines() {
-                let parts: Vec<&str> = line.trim().split('|').collect();
-                if !parts.is_empty() {
-                    if let Ok(pid) = parts[0].trim().parse::<u32>() {
-                        if pid > 0 && pid != std::process::id() {
-                            let proc_name = if parts.len() > 1 && !parts[1].trim().is_empty() {
-                                parts[1].trim().to_string()
-                            } else {
-                                "Unknown".to_string()
-                            };
-                            let proc_path = if parts.len() > 2 && !parts[2].trim().is_empty() {
-                                parts[2].trim().to_string()
-                            } else {
-                                "Unknown".to_string()
-                            };
-                            eprintln!(
-                                "❌ [PORT CONFLICT ERROR] Another tool is currently using port {}: PID {} (Process: '{}', Path: '{}'). Recovery: Stop the conflicting tool, or run with --port <PORT>.",
-                                port, pid, proc_name, proc_path
-                            );
-                            if is_modelfusion_process_name(&proc_name) {
-                                let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
-                            }
-                            last_conflict = Some((pid, proc_name, proc_path));
-                        }
-                    }
-                }
-            }
-            if last_conflict.is_some() {
-                return last_conflict;
-            }
-        }
-
-        // Fast fallback using netstat if PowerShell returned no conflict or failed
-        if let Ok(output) = Command::new("cmd")
-            .args(["/c", &format!("netstat -ano -p tcp | findstr :{} | findstr LISTENING", port)])
-            .output()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if let Some(pid_str) = parts.last() {
-                    if let Ok(pid) = pid_str.parse::<u32>() {
+                if parts.len() >= 5
+                    && parts[0].eq_ignore_ascii_case("TCP")
+                    && parts[1].ends_with(&port_suffix)
+                    && parts[3].eq_ignore_ascii_case("LISTENING")
+                {
+                    if let Ok(pid) = parts[4].parse::<u32>() {
                         if pid > 0 && pid != std::process::id() {
                             let mut proc_name = "Unknown".to_string();
                             let proc_path = "Unknown".to_string();
-                            if let Ok(tl_out) = Command::new("tasklist")
+                            if let Ok(tl_out) = hidden_std_command("tasklist")
                                 .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
                                 .output()
                             {
                                 let tl_str = String::from_utf8_lossy(&tl_out.stdout);
                                 if let Some(first_line) = tl_str.lines().next() {
                                     let cols: Vec<&str> = first_line.split(',').collect();
-                                    if !cols.is_empty() {
+                                    if !cols.is_empty() && !cols[0].trim_matches('"').is_empty() {
                                         proc_name = cols[0].trim_matches('"').to_string();
                                     }
                                 }
@@ -15893,12 +15865,15 @@ fn reclaim_port(port: u16) -> Option<(u32, String, String)> {
                                 port, pid, proc_name, proc_path
                             );
                             if is_modelfusion_process_name(&proc_name) {
-                                let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+                                let _ = hidden_std_command("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
                             }
-                            return Some((pid, proc_name, proc_path));
+                            last_conflict = Some((pid, proc_name, proc_path));
                         }
                     }
                 }
+            }
+            if last_conflict.is_some() {
+                return last_conflict;
             }
         }
     }
@@ -18183,8 +18158,8 @@ public class ShortcutHelper {
     [ShortcutHelper]::SetAppUserModelId($lnkPath, "HugOS.Browser.Engine")
 } catch {}
 "#;
-                    let _ = std::process::Command::new("powershell")
-                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+                    let _ = hidden_std_command("powershell")
+                        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script])
                         .output();
                 }
                 let resp_json = serde_json::json!({
@@ -25300,7 +25275,7 @@ sequenceDiagram
                         std::path::PathBuf::from("scripts/langextract_helper.py")
                     };
 
-                    let mut cmd = tokio::process::Command::new(&py_cmd);
+                    let mut cmd = hidden_tokio_command(&py_cmd);
                     cmd.arg(&script_path)
                        .arg("--query").arg(query)
                        .arg("--text").arg(text)
@@ -30222,9 +30197,8 @@ public class Pr {
 
         #[cfg(windows)]
         {
-            use std::process::Command;
-            let output = Command::new("powershell")
-                .args(["-NoProfile", "-Command", "(Get-ItemProperty -Path 'HKCU:\\Environment' -Name 'GEMINI_API_KEY' -ErrorAction SilentlyContinue).GEMINI_API_KEY"])
+            let output = hidden_std_command("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-ItemProperty -Path 'HKCU:\\Environment' -Name 'GEMINI_API_KEY' -ErrorAction SilentlyContinue).GEMINI_API_KEY"])
                 .output();
             if let Ok(out) = output {
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();

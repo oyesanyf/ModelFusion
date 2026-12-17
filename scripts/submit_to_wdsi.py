@@ -22,6 +22,18 @@ import subprocess
 import webbrowser
 from pathlib import Path
 
+
+def _silent_kwargs():
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
 # Safe Unicode output for Windows terminals
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -123,7 +135,7 @@ $isSigned = ($hasCert) -or ($statusStr -eq 'Valid')
 }} | ConvertTo-Json -Compress
 """
         cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, **_silent_kwargs())
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout.strip())
             sig_info["signed"] = bool(data.get("Signed", False))

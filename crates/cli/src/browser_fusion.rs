@@ -587,6 +587,11 @@ pub fn launch_hugos_browser(url: Option<&str>) -> Result<(), String> {
         println!("   Startup URL: {}", start_url);
 
         let mut cmd = std::process::Command::new(&chrome_bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         cmd.arg(format!("--app={}", start_url))
            .arg("--app-id=HugOS.Browser.Engine")
            .arg("--remote-debugging-port=9222")
