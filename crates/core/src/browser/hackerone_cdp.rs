@@ -208,6 +208,11 @@ pub async fn ensure_cdp_browser(
     let _ = std::fs::create_dir_all(&profile_dir);
 
     let mut cmd = std::process::Command::new(&browser_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     cmd.arg(format!("--remote-debugging-port={}", port))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg("--no-first-run")

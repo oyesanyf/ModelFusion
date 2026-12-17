@@ -45,6 +45,8 @@ const {
   classifyRetryableError,
   buildRetryFallbackSpec,
   runMcpToolWithDynamicRetry,
+  runStage6Dag,
+  formatTrainingTier,
 } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
 const {
   CHANNEL_DEFS,
@@ -4540,6 +4542,291 @@ print(json.dumps({
         assert.ok(rep.markdown.includes('Fail-closed to passive-only'));
       } finally {
         await daemonErr.dispose();
+      }
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('P1-5.1: computeAdaptiveConcurrency enforces RAM, CPU, physicalCores, and headroom caps', async () => {
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 4.5, cpuBusyPct: 10, physicalCores: 8 }), 1);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 32, cpuBusyPct: 85, physicalCores: 8 }), 1);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 32, cpuBusyPct: 45, physicalCores: 8 }), 2);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 32, cpuBusyPct: 84, physicalCores: 8 }), 2);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 10, cpuBusyPct: 10, physicalCores: 8 }), 2);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 32, cpuBusyPct: 20, physicalCores: 8, maxWorkers: 4 }), 4);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 32, cpuBusyPct: 20, physicalCores: 2, maxWorkers: 4 }), 2);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 6.5, cpuBusyPct: 10, physicalCores: 8, minRamHeadroomGb: 4, ramPerWorkerGb: 2 }), 1);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 18, cpuBusyPct: 10, physicalCores: 8, minRamHeadroomGb: 4, ramPerWorkerGb: 4.5 }), 3);
+  });
+
+  await runTest('P1-5.2: McpLanePool dispatches in parallel, selects idle workers first, recycles only failing slot, and disposes cleanly', async () => {
+    const tmpDir = makeTempDir('director-mcp-pool-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const mockServer = `
+      let buf = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05' } }) + '\\n');
+          } else if (msg.method === 'tools/call') {
+            const tool = msg.params && msg.params.name;
+            const args = (msg.params && msg.params.arguments) || {};
+            if (tool === 'hang_tool') {
+              return;
+            }
+            const delay = Number(args.delayMs || 0);
+            setTimeout(() => {
+              process.stdout.write(JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tool, pid: process.pid }) }] }
+              }) + '\\n');
+            }, delay);
+          }
+        }
+      });
+    `;
+    fs.writeFileSync(path.join(tmpRfc, 'bugbounty_mcp_server.py'), mockServer, 'utf8');
+
+    const client = new bridge.RfcHuntMcpClient({
+      rfchuntRoot: tmpRfc,
+      pythonExecutable: process.execPath,
+      execPoolSize: 2,
+    });
+    try {
+      // Parallel dispatch up to maxSize=2 on exec lane
+      const [p1, p2] = await Promise.all([
+        client.invokeTool('rfchunt-bugbounty', 'bb_run_fast_ooda', { delayMs: 250 }, { lane: 'exec', timeoutMs: 5000 }),
+        client.invokeTool('rfchunt-bugbounty', 'bb_run_fast_ooda', { delayMs: 250 }, { lane: 'exec', timeoutMs: 5000 }),
+      ]);
+      assert.strictEqual(p1.ok, true);
+      assert.strictEqual(p2.ok, true);
+      assert.notStrictEqual(p1.pid, p2.pid, 'Parallel exec calls must use 2 separate pool workers');
+
+      const execPool = Array.from(client.lanes.values()).find((p) => p.lane === 'exec');
+      assert.ok(execPool instanceof bridge.McpLanePool);
+      assert.strictEqual(execPool.workers.length, 2);
+
+      // Idle-first reuse (does not grow beyond 2)
+      const p3 = await client.invokeTool('rfchunt-bugbounty', 'bb_run_fast_ooda', { delayMs: 10 }, { lane: 'exec', timeoutMs: 5000 });
+      assert.ok(p3.pid === p1.pid || p3.pid === p2.pid, 'Idle worker reused cleanly');
+      assert.strictEqual(execPool.workers.length, 2);
+
+      // Slow healthy call on slot A + hanging timeout call on slot B -> only slot B recycles
+      const slowHealthyPromise = client.invokeTool('rfchunt-bugbounty', 'bb_run_fast_ooda', { delayMs: 400 }, { lane: 'exec', timeoutMs: 5000 });
+      await new Promise((r) => setTimeout(r, 40));
+      let timedOutErr = null;
+      try {
+        await client.invokeTool('rfchunt-bugbounty', 'hang_tool', {}, { lane: 'exec', timeoutMs: 180 });
+      } catch (e) {
+        timedOutErr = e;
+      }
+      assert.ok(timedOutErr && /timed out/i.test(timedOutErr.message), 'hang_tool must time out');
+      assert.ok(timedOutErr.workerId !== undefined, 'timeout error carries workerId');
+
+      const slowHealthyRes = await slowHealthyPromise;
+      assert.strictEqual(slowHealthyRes.ok, true, 'Healthy sibling worker must finish uninterrupted');
+
+      // Explicit slot recycle only affects requested workerId
+      const recycledSlot = client.recycleLane('rfchunt-bugbounty', 'exec', { workerId: timedOutErr.workerId });
+      assert.strictEqual(recycledSlot, true);
+    } finally {
+      client.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('P1-5.3: runStage6Dag enforces causal edges, dbWriter lock, ensemble weight=2, shouldStop, missing/failed deps, and dryRun when stopped', async () => {
+    // 1. Causal order + DB-writer exclusion + weight=2 clamping & slot tracking
+    const events = [];
+    let activeDbWriters = 0;
+    let maxActiveDbWriters = 0;
+    let activeWeight = 0;
+    let maxActiveWeight = 0;
+    const specs = [
+      { tool: 'artex_get_attack_chains', priority: 95 },
+      { tool: 'artex_run_attack_chain', priority: 90 },
+      { tool: 'artex_import_surface', priority: 80 },
+      { tool: 'raptor_list_findings', priority: 85 },
+      { tool: 'raptor_scan_project', priority: 70 },
+      { tool: 'mantis_scan', priority: 75 },
+      { tool: 'rea_analyze_surface', priority: 74 },
+      { tool: 'run_ensemble_scan', priority: 88 },
+      { tool: 'run_pqc_cbom_scan', priority: 60 },
+    ];
+    const dbWriters = new Set(['mantis_scan', 'rea_analyze_surface', 'artex_import_surface', 'artex_run_attack_chain', 'artex_get_attack_chains']);
+    const results = await runStage6Dag(specs, async (spec) => {
+      const w = spec.tool === 'run_ensemble_scan' ? 2 : 1;
+      const isDb = dbWriters.has(spec.tool);
+      activeWeight += w;
+      maxActiveWeight = Math.max(maxActiveWeight, activeWeight);
+      if (isDb) {
+        activeDbWriters += 1;
+        maxActiveDbWriters = Math.max(maxActiveDbWriters, activeDbWriters);
+      }
+      events.push(`start:${spec.tool}`);
+      await new Promise((r) => setTimeout(r, 25));
+      events.push(`end:${spec.tool}`);
+      if (isDb) activeDbWriters -= 1;
+      activeWeight -= w;
+      return { tool: spec.tool, status: 'ok' };
+    }, { maxConcurrent: 3 });
+
+    assert.strictEqual(results.length, specs.length);
+    for (let i = 0; i < specs.length; i++) {
+      assert.strictEqual(results[i].tool, specs[i].tool, 'Result array preserves original spec index');
+    }
+    assert.strictEqual(maxActiveDbWriters, 1, 'dbWriterTools concurrency must strictly be 1');
+    assert.ok(maxActiveWeight <= 3, `Active weight must never exceed maxConcurrent=3 (got ${maxActiveWeight})`);
+    assert.ok(events.indexOf('end:artex_import_surface') < events.indexOf('start:artex_run_attack_chain'));
+    assert.ok(events.indexOf('end:artex_run_attack_chain') < events.indexOf('start:artex_get_attack_chains'));
+    assert.ok(events.indexOf('end:raptor_scan_project') < events.indexOf('start:raptor_list_findings'));
+
+    // 2. Weight=2 with maxConcurrent=1 must clamp and not deadlock
+    const clampRes = await runStage6Dag([{ tool: 'run_ensemble_scan', priority: 50 }], async (s) => ({ tool: s.tool, status: 'ok' }), { maxConcurrent: 1 });
+    assert.strictEqual(clampRes[0].status, 'ok', 'run_ensemble_scan must run exclusively when maxConcurrent=1');
+
+    // 3. Missing dependency & failed dependency must not deadlock
+    const depSpecs = [
+      { tool: 'artex_import_surface', priority: 90 },
+      { tool: 'artex_run_attack_chain', priority: 80 },
+      { tool: 'raptor_list_findings', priority: 70 }, // raptor_scan_project missing
+    ];
+    const depRes = await runStage6Dag(depSpecs, async (s) => {
+      if (s.tool === 'artex_import_surface') throw new Error('boom');
+      return { tool: s.tool, status: 'ok' };
+    }, { maxConcurrent: 2 });
+    assert.strictEqual(depRes[0].status, 'error');
+    assert.strictEqual(depRes[1].status, 'ok', 'Dependent runs after failed upstream');
+    assert.strictEqual(depRes[2].status, 'ok', 'Missing upstream dep does not block');
+
+    // 4. shouldStop halts new dispatches cleanly
+    let stopFlag = false;
+    const dispatched = [];
+    await runStage6Dag(
+      [{ tool: 'a', priority: 3 }, { tool: 'b', priority: 2 }, { tool: 'c', priority: 1 }],
+      async (s) => {
+        dispatched.push(s.tool);
+        stopFlag = true;
+        await new Promise((r) => setTimeout(r, 15));
+        return { tool: s.tool, status: 'ok' };
+      },
+      { maxConcurrent: 1, shouldStop: () => stopFlag }
+    );
+    assert.deepStrictEqual(dispatched, ['a'], 'shouldStop halts remaining dispatches cleanly');
+
+    // 5. dryRun works even when loop_state === 'stopped'
+    const tmpDir = makeTempDir('director-dag-dry-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    fs.writeFileSync(path.join(tmpRfc, 'rfc_hunt_swarm.py'), 'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n', 'utf8');
+    const daemon = new DirectorDaemon({
+      logDir: path.join(tmpDir, 'logs'),
+      rfchuntRoot: tmpRfc,
+      writeFiles: true,
+      bridge: createMockBridge(tmpRfc),
+    });
+    try {
+      daemon.state.loop_state = 'stopped';
+      const dryRep = await daemon.runOnce({
+        target: tmpRfc,
+        program: 'generic',
+        stages: ['ensemble_audit'],
+        dryRun: true,
+      });
+      assert.strictEqual(dryRep.status, 'ok');
+      const s6 = dryRep.stages_executed.find((s) => s.stage === 'ensemble_audit');
+      assert.ok(s6 && s6.status === 'dry_run' && s6.details.tools_executed_count >= 1, 'dryRun executes ensemble_audit even when loop_state === stopped');
+    } finally {
+      await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('P1-5.4: Cycle #21 log fixes (swarm bracket filter, single Dynamic tool routing log, object training_tier)', async () => {
+    const orchSrc = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'), 'utf8');
+    assert.ok(orchSrc.includes('/^[\\{\\}\\[\\]\\"]/.test(clean)'), 'Swarm mirror filter suppresses ], [, {, }, "');
+    const routeLogMatches = orchSrc.match(/this\.logRouter\.info\('director',\s*'ensemble_audit',\s*routeLogLine\)/g) || [];
+    assert.strictEqual(routeLogMatches.length, 0, 'Duplicate logRouter.info(routeLogLine) removed');
+    const verboseRouteMatches = orchSrc.match(/this\._logVerbose\('ensemble_audit',\s*routeLogLine/g) || [];
+    assert.strictEqual(verboseRouteMatches.length, 1, 'Single _logVerbose(routeLogLine) retained');
+
+    assert.strictEqual(formatTrainingTier({ mode: 'grpo_tier2' }), 'grpo_tier2');
+    assert.strictEqual(formatTrainingTier({ tier: 'tier1' }), 'tier1');
+    assert.strictEqual(formatTrainingTier({ name: 'lora_fast' }), 'lora_fast');
+    assert.strictEqual(formatTrainingTier({ label: 'compact' }), 'compact');
+    assert.strictEqual(formatTrainingTier({ custom: 42 }), '{"custom":42}');
+    assert.strictEqual(formatTrainingTier('tier3'), 'tier3');
+    assert.strictEqual(formatTrainingTier(null), 'ok');
+    assert.ok(!formatTrainingTier({ mode: 'grpo' }).includes('[object Object]'));
+  });
+
+  await runTest('P1-5.5: buildRfcHuntEnsembleArgs forwards sorted/deduped --disabled-tools & rejects invalid tokens', async () => {
+    const tmpDir = makeTempDir('director-disabled-tools-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    try {
+      const built = bridge.buildRfcHuntEnsembleArgs({
+        target: tmpRfc,
+        rfchuntRoot: tmpRfc,
+        proxy: 'none',
+        disabledTools: ['raptor', 'mantis', 'raptor', '../evil', 'bad;cmd', 'artex', ''],
+      });
+      const dtIdx = built.argv.indexOf('--disabled-tools');
+      assert.ok(dtIdx !== -1, '--disabled-tools flag emitted');
+      assert.strictEqual(built.argv[dtIdx + 1], 'artex,mantis,raptor', 'Sorted, deduped CSV with invalid tokens rejected');
+      assert.strictEqual(built.argv[built.argv.length - 1], '--json');
+
+      const builtInvalidOnly = bridge.buildRfcHuntEnsembleArgs({
+        target: tmpRfc,
+        rfchuntRoot: tmpRfc,
+        proxy: 'none',
+        disabledTools: ['../bad', 'foo bar'],
+      });
+      assert.strictEqual(builtInvalidOnly.argv.includes('--disabled-tools'), false, 'All-invalid disabledTools omits flag');
+
+      // Stage 6 forwards completed tools' ensemble IDs (excluding failed tools & aixcc) to rfc_hunt_swarm
+      const repoDir = path.join(tmpDir, 'repo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'app.py'), 'print(1)\n', 'utf8');
+      fs.writeFileSync(path.join(tmpRfc, 'rfc_hunt_swarm.py'), 'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n', 'utf8');
+      const fwdBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'raptor_scan_project') {
+            throw new Error('non_retryable PermissionError: raptor failed');
+          }
+          return { status: 'ok', findings: [] };
+        },
+      });
+      const daemon = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs'),
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: fwdBridge,
+      });
+      try {
+        const rep = await daemon.runOnce({
+          target: repoDir,
+          program: 'generic',
+          stages: ['ensemble_audit'],
+          toolMaxAttempts: 1,
+        });
+        const s6 = rep.stages_executed.find((s) => s.stage === 'ensemble_audit');
+        const argv = s6 && s6.details && s6.details.argv ? s6.details.argv : [];
+        const swarmDtIdx = argv.indexOf('--disabled-tools');
+        assert.ok(swarmDtIdx !== -1, 'Stage 6 forwards --disabled-tools to rfc_hunt_swarm');
+        const disabledCsv = argv[swarmDtIdx + 1].split(',');
+        assert.ok(disabledCsv.includes('mantis'), 'Completed mantis_scan disables mantis in rfc_hunt_swarm');
+        assert.strictEqual(disabledCsv.includes('raptor'), false, 'Failed raptor_scan_project must NOT disable raptor');
+        assert.strictEqual(disabledCsv.includes('aixcc'), false, 'Unique cmd_all stage aixcc must NEVER be disabled');
+      } finally {
+        await daemon.dispose();
       }
     } finally {
       removeDirSafe(tmpDir);

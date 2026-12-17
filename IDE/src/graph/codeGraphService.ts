@@ -264,7 +264,7 @@ export class CodeGraphService {
       if (fileHint) args.push('--file', fileHint);
       if (workspaceDir) args.push('--workspace', workspaceDir);
 
-      execFile(this._cliPath, args, { timeout: 20 }, (err, stdout) => {
+      execFile(this._cliPath, args, { timeout: 20, windowsHide: true }, (err, stdout) => {
         if (err || !stdout) {
           resolve(null);
           return;

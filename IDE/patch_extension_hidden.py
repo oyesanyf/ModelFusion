@@ -12,8 +12,12 @@ def patch_file(file_path):
         re.search(r'child_process2\.spawnSync\("python",\s*\["-c",\s*"import openevolve"\],\s*\{\s*timeout:\s*2e3,\s*shell:\s*(?:true|process\.platform)', content)
         or re.search(r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*cwd:\s*openEvolveDir,\s*env:\s*\{[^}]*\},\s*shell:\s*true', content)
         or re.search(r'child_process2\.spawn\(cmd,\s*args2,\s*\{\s*env:\s*env36,\s*cwd:\s*avoDir,\s*shell:\s*true', content)
+        or re.search(r'cp3\.execFile\(cliPath,\s*args2,\s*\{\s*timeout:\s*6e4,\s*encoding:\s*"utf8"\s*\}', content)
+        or re.search(r'cp3\.spawnSync\("python",\s*\[evaluatorPath,\s*"--workdir",\s*seedDir\],\s*\{\s*encoding:\s*"utf-8",\s*timeout:\s*8e3\s*\}', content)
+        or re.search(r'cp\.execFile\("git",\s*\["remote",\s*"get-url",\s*"origin"\],\s*\{\s*cwd:\s*workingDirectory\.fsPath,\s*timeout:\s*5e3\s*\}', content)
+        or re.search(r'cp2\.spawn\(command,\s*args2,\s*\{\s*stdio:\s*"pipe",\s*env:\s*\{\s*\.\.\.process\.env\s*\},\s*cwd:\s*cwd2\s*\}', content)
     )
-    if content.count('windowsHide: true') >= 12 and not has_unsafe_shell:
+    if content.count('windowsHide: true') >= 16 and not has_unsafe_shell:
         print(f"[OK] Already contains all windowsHide: true & shell: false patches in {file_path}", flush=True)
         return True
 
@@ -154,6 +158,34 @@ def patch_file(file_path):
     content = re.sub(
         r'child_process4\.spawnSync\(FileAccessControl2\.POWERSHELL_PATH,\s*\["-Command",\s*"\[System\.Security\.Principal\.WindowsIdentity\]::GetCurrent\(\)\.Name"\],\s*\{\s*\}\)',
         'child_process4.spawnSync(FileAccessControl2.POWERSHELL_PATH, ["-Command", "[System.Security.Principal.WindowsIdentity]::GetCurrent().Name"], { windowsHide: true })',
+        content
+    )
+
+    # 20. Match 24: cp3.execFile cliPath args2
+    content = re.sub(
+        r'cp3\.execFile\(cliPath,\s*args2,\s*\{\s*timeout:\s*6e4,\s*encoding:\s*"utf8"\s*\}',
+        'cp3.execFile(cliPath, args2, { timeout: 6e4, encoding: "utf8", windowsHide: true }',
+        content
+    )
+
+    # 21. Match 25: cp3.spawnSync python evaluatorPath
+    content = re.sub(
+        r'cp3\.spawnSync\("python",\s*\[evaluatorPath,\s*"--workdir",\s*seedDir\],\s*\{\s*encoding:\s*"utf-8",\s*timeout:\s*8e3\s*\}',
+        'cp3.spawnSync("python", [evaluatorPath, "--workdir", seedDir], { encoding: "utf-8", timeout: 8e3, windowsHide: true }',
+        content
+    )
+
+    # 22. Match 26: cp.execFile git remote get-url origin
+    content = re.sub(
+        r'cp\.execFile\("git",\s*\["remote",\s*"get-url",\s*"origin"\],\s*\{\s*cwd:\s*workingDirectory\.fsPath,\s*timeout:\s*5e3\s*\}',
+        'cp.execFile("git", ["remote", "get-url", "origin"], { cwd: workingDirectory.fsPath, timeout: 5e3, windowsHide: true }',
+        content
+    )
+
+    # 23. Match 27: cp2.spawn executeWithTimeout
+    content = re.sub(
+        r'cp2\.spawn\(command,\s*args2,\s*\{\s*stdio:\s*"pipe",\s*env:\s*\{\s*\.\.\.process\.env\s*\},\s*cwd:\s*cwd2\s*\}',
+        'cp2.spawn(command, args2, { stdio: "pipe", env: { ...process.env }, cwd: cwd2, windowsHide: true }',
         content
     )
 

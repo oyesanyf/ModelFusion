@@ -25,6 +25,18 @@ from typing import Optional, Tuple, Dict, Any
 logger = logging.getLogger("rest_rl.hardware_profiler")
 
 
+def _silent_kwargs() -> Dict[str, Any]:
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
+
 class HardwareTier(IntEnum):
     TIER_1 = 1  # High VRAM/RAM: ReST-RL MCTS + Value/Reward Model
     TIER_2 = 2  # Medium VRAM/RAM: TRL / Unsloth Single-GPU GRPO
@@ -191,6 +203,7 @@ class HardwareProfiler:
                                 [nvidia_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                                 text=True,
                                 timeout=1,
+                                **_silent_kwargs(),
                             ).strip()
                             if out:
                                 free_mb = float(out.splitlines()[0].strip())
@@ -227,6 +240,7 @@ class HardwareProfiler:
                     ],
                     text=True,
                     timeout=3,
+                    **_silent_kwargs(),
                 ).strip()
                 lines = out.splitlines()
                 if lines:

@@ -915,6 +915,12 @@ def patch_ide_tree(base_dir: Path, rfchunt_root: Path | None = None) -> Dict[str
                 else:
                     ext_js.write_text(raw, encoding="utf-8")
                     stats["errors"] += 1
+            try:
+                import patch_extension_hidden  # type: ignore
+                if patch_extension_hidden.patch_file(str(ext_js)) and not validate_js_syntax(ext_js):
+                    stats["errors"] += 1
+            except Exception:
+                pass
 
     return stats
 

@@ -26,6 +26,7 @@ const {
   StreamLineSplitter,
   stripAnsi,
 } = require('./director_log_router');
+const { computeAdaptiveConcurrency } = require('./rfchunt_ide_bridge');
 
 const VALID_LOOP_STATES = Object.freeze([
   'idle',
@@ -723,6 +724,220 @@ const MCP_NON_STAGE6_TOOL_CATALOG = Object.freeze({
   'rfchunt.artex_list_worker_traces': { category: 'utility_on_demand', reason: 'On-demand ARTEX worker trace listing utility' },
 });
 
+const STAGE6_TOOL_TO_ENSEMBLE_ID = Object.freeze({
+  mantis_scan: 'mantis',
+  mantis_scan_all: 'mantis',
+  raptor_scan_project: 'raptor',
+  run_pqc_cbom_scan: 'pqc_cbom',
+  run_replicator_shield_scan: 'replicator_shield',
+  rea_analyze_surface: 'rea',
+  run_semantic_boundary_audit: 'semantic_boundaries',
+  artex_run_attack_chain: 'artex',
+  run_formal_verification: 'formal_z3',
+  bb_lean_formal_verify: 'formal_lean4',
+  run_stride_threat_model: 'stride_threat_model',
+  generate_stride_threat_model: 'stride_threat_model',
+  audit_openapi_graphql_schema: 'graphql_openapi_authz',
+  bb_monitor_js_bundle_delta: 'js_bundle_delta',
+  bb_analyze_js_bundles: 'js_bundle',
+  cisco_scan_mcp_server: 'cisco_mcp_scanner',
+  cisco_scan_agent_skill: 'cisco_skill_scanner',
+  audit_agent_skill_package: 'agent_skill_auditor',
+  run_crlf_conformance_audit: 'crlf_conformance',
+  run_harness2_security_audit: 'harness2',
+  rogue_ai_evaluate_suite: 'rogue_ai_suite',
+  rogue_ai_run_live_simulation: 'rogue_ai_sim',
+  run_replicator_harness: 'replicator_harness',
+  run_droid_llm_hunter_scan: 'droid_llm_hunter',
+  run_web_llm_security_audit: 'web_llm',
+});
+
+// Exact 21 standalone Stage 6 -> run_ensemble_scan adapter IDs
+const RUN_ENSEMBLE_STANDALONE_DEDUP_IDS = Object.freeze({
+  mantis_scan: 'mantis',
+  mantis_scan_all: 'mantis',
+  raptor_scan_project: 'raptor',
+  run_pqc_cbom_scan: 'pqc_cbom',
+  run_replicator_shield_scan: 'replicator_shield',
+  rea_analyze_surface: 'rea',
+  run_semantic_boundary_audit: 'semantic_boundaries',
+  artex_run_attack_chain: 'artex',
+  run_formal_verification: 'formal_z3',
+  bb_lean_formal_verify: 'formal_lean4',
+  run_stride_threat_model: 'stride_threat_model',
+  generate_stride_threat_model: 'stride_threat_model',
+  audit_openapi_graphql_schema: 'graphql_openapi_authz',
+  bb_monitor_js_bundle_delta: 'js_bundle_delta',
+  cisco_scan_mcp_server: 'cisco_mcp_scanner',
+  cisco_scan_agent_skill: 'cisco_skill_scanner',
+  audit_agent_skill_package: 'agent_skill_auditor',
+  run_crlf_conformance_audit: 'crlf_conformance',
+  run_harness2_security_audit: 'harness2',
+  rogue_ai_evaluate_suite: 'rogue_ai_suite',
+  rogue_ai_run_live_simulation: 'rogue_ai_sim',
+  run_replicator_harness: 'replicator_harness',
+  run_droid_llm_hunter_scan: 'droid_llm_hunter',
+});
+
+const DEFAULT_STAGE6_DEPENDENCIES = Object.freeze({
+  artex_run_attack_chain: ['artex_import_surface'],
+  artex_get_attack_chains: ['artex_run_attack_chain'],
+  raptor_list_findings: ['raptor_scan_project'],
+});
+
+const DEFAULT_STAGE6_DB_WRITER_TOOLS = new Set([
+  'mantis_scan',
+  'rea_analyze_surface',
+  'artex_import_surface',
+  'artex_run_attack_chain',
+  'artex_get_attack_chains',
+  'har_threat_hunt',
+]);
+
+const DEFAULT_STAGE6_TOOL_WEIGHTS = Object.freeze({
+  run_ensemble_scan: 2,
+});
+
+function formatTrainingTier(rawTier) {
+  if (rawTier === undefined || rawTier === null || rawTier === '') {
+    return 'ok';
+  }
+  if (typeof rawTier === 'object') {
+    return String(rawTier.mode || rawTier.tier || rawTier.name || rawTier.label || JSON.stringify(rawTier));
+  }
+  return String(rawTier);
+}
+
+async function runStage6Dag(specs, executor, opts = {}) {
+  if (!Array.isArray(specs) || specs.length === 0) {
+    return [];
+  }
+  const maxConcurrent = Math.max(1, Math.floor(Number(opts.maxConcurrent) || 1));
+  const dependencies = opts.dependencies !== undefined ? opts.dependencies : DEFAULT_STAGE6_DEPENDENCIES;
+  const dbWriterTools = opts.dbWriterTools !== undefined ? opts.dbWriterTools : DEFAULT_STAGE6_DB_WRITER_TOOLS;
+  const toolWeights = opts.toolWeights !== undefined ? opts.toolWeights : DEFAULT_STAGE6_TOOL_WEIGHTS;
+  const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : null;
+
+  const presentTools = new Set(specs.map((s) => String((s && s.tool) || '')));
+  const nodes = specs.map((spec, idx) => {
+    const tool = String((spec && spec.tool) || '');
+    const rawDeps = dependencies instanceof Map
+      ? (dependencies.get(tool) || [])
+      : ((dependencies && Array.isArray(dependencies[tool])) ? dependencies[tool] : []);
+    const deps = rawDeps.filter((d) => d && d !== tool && presentTools.has(d));
+    const rawWeight = Number((toolWeights && toolWeights[tool]) || 1) || 1;
+    const effectiveWeight = Math.min(maxConcurrent, Math.max(1, rawWeight));
+    const isDbWriter = dbWriterTools instanceof Set
+      ? dbWriterTools.has(tool)
+      : Boolean(dbWriterTools && dbWriterTools[tool]);
+    return {
+      idx,
+      spec,
+      tool,
+      priority: Number((spec && spec.priority) || 0) || 0,
+      deps,
+      effectiveWeight,
+      isDbWriter,
+      started: false,
+      done: false,
+    };
+  });
+
+  const results = new Array(specs.length);
+  let usedSlots = 0;
+  let dbWriterBusy = false;
+  let inFlightCount = 0;
+  let dispatchSeq = 0;
+
+  const areDepsDone = (node) => node.deps.every(
+    (depTool) => nodes.every((m) => m.tool !== depTool || m.done)
+  );
+
+  await new Promise((resolveAll) => {
+    let finished = false;
+    const maybeResolve = () => {
+      if (finished) return;
+      const allDone = nodes.every((n) => n.done);
+      const stopped = Boolean(shouldStop && shouldStop());
+      if (allDone || (stopped && inFlightCount === 0)) {
+        finished = true;
+        resolveAll();
+      }
+    };
+
+    const dispatchReady = () => {
+      if (finished) return;
+      while (true) {
+        if (shouldStop && shouldStop()) {
+          break;
+        }
+        const candidates = nodes.filter(
+          (n) => !n.started && !n.done && areDepsDone(n)
+            && (usedSlots + n.effectiveWeight <= maxConcurrent)
+            && (!n.isDbWriter || !dbWriterBusy)
+        );
+        if (candidates.length === 0) {
+          break;
+        }
+        candidates.sort((a, b) => (b.priority - a.priority) || (a.idx - b.idx));
+        const chosen = candidates[0];
+        chosen.started = true;
+        usedSlots += chosen.effectiveWeight;
+        if (chosen.isDbWriter) {
+          dbWriterBusy = true;
+        }
+        inFlightCount += 1;
+        dispatchSeq += 1;
+        const ordinal = dispatchSeq;
+
+        Promise.resolve()
+          .then(() => executor(chosen.spec, { index: chosen.idx, ordinal, total: specs.length }))
+          .then((res) => {
+            results[chosen.idx] = res;
+          })
+          .catch((err) => {
+            results[chosen.idx] = {
+              tool: chosen.tool,
+              status: 'error',
+              error: (err && err.message) ? err.message : String(err),
+              findings: [],
+            };
+          })
+          .finally(() => {
+            usedSlots = Math.max(0, usedSlots - chosen.effectiveWeight);
+            if (chosen.isDbWriter) {
+              dbWriterBusy = false;
+            }
+            chosen.done = true;
+            inFlightCount -= 1;
+            dispatchReady();
+            if (!finished && inFlightCount === 0) {
+              const anyPending = nodes.some((n) => !n.done);
+              if (!anyPending || (shouldStop && shouldStop())) {
+                maybeResolve();
+              } else {
+                const canDispatchAny = nodes.some(
+                  (n) => !n.started && !n.done && areDepsDone(n)
+                    && (usedSlots + n.effectiveWeight <= maxConcurrent)
+                    && (!n.isDbWriter || !dbWriterBusy)
+                );
+                if (!canDispatchAny) {
+                  finished = true;
+                  resolveAll();
+                }
+              }
+            }
+          });
+      }
+      maybeResolve();
+    };
+
+    dispatchReady();
+  });
+
+  return results;
+}
+
 function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', installedTools = {}) {
   const meta = typeof programMeta === 'string'
     ? { handle: programMeta }
@@ -1220,33 +1435,8 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
 
   // Deduplicate run_ensemble_scan against standalone Stage 6 tools (zero skipped tools, zero duplicate adapter runs)
   const scheduledToolSet = new Set(orderedTools.map((t) => t.tool));
-  const standaloneToEnsembleId = [
-    ['mantis_scan', 'mantis'],
-    ['mantis_scan_all', 'mantis'],
-    ['raptor_scan_project', 'raptor'],
-    ['run_pqc_cbom_scan', 'pqc_cbom'],
-    ['run_replicator_shield_scan', 'replicator_shield'],
-    ['rea_analyze_surface', 'rea'],
-    ['run_semantic_boundary_audit', 'semantic_boundaries'],
-    ['artex_run_attack_chain', 'artex'],
-    ['run_formal_verification', 'formal_z3'],
-    ['bb_lean_formal_verify', 'formal_lean4'],
-    ['run_stride_threat_model', 'stride_threat_model'],
-    ['generate_stride_threat_model', 'stride_threat_model'],
-    ['audit_openapi_graphql_schema', 'graphql_openapi_authz'],
-    ['bb_monitor_js_bundle_delta', 'js_bundle_delta'],
-    ['cisco_scan_mcp_server', 'cisco_mcp_scanner'],
-    ['cisco_scan_agent_skill', 'cisco_skill_scanner'],
-    ['audit_agent_skill_package', 'agent_skill_auditor'],
-    ['run_crlf_conformance_audit', 'crlf_conformance'],
-    ['run_harness2_security_audit', 'harness2'],
-    ['rogue_ai_evaluate_suite', 'rogue_ai_suite'],
-    ['rogue_ai_run_live_simulation', 'rogue_ai_sim'],
-    ['run_replicator_harness', 'replicator_harness'],
-    ['run_droid_llm_hunter_scan', 'droid_llm_hunter'],
-  ];
   const disabledEnsembleIds = [];
-  for (const [stage6Tool, ensembleId] of standaloneToEnsembleId) {
+  for (const [stage6Tool, ensembleId] of Object.entries(RUN_ENSEMBLE_STANDALONE_DEDUP_IDS)) {
     if (scheduledToolSet.has(stage6Tool) && !disabledEnsembleIds.includes(ensembleId)) {
       disabledEnsembleIds.push(ensembleId);
     }
@@ -1956,7 +2146,12 @@ async function runMcpToolWithDynamicRetry(spec, invokeFn, options = {}) {
 
       if ((errKind === 'timeout' || errKind === 'worker_crash') && recycleFn) {
         try {
-          await recycleFn(curSpec.server, curSpec.lane, { errKind, attempt, tool: curSpec.tool });
+          await recycleFn(curSpec.server, curSpec.lane, {
+            errKind,
+            attempt,
+            tool: curSpec.tool,
+            workerId: err && err.workerId !== undefined ? err.workerId : undefined,
+          });
         } catch (_) {}
       }
 
@@ -3065,7 +3260,7 @@ class DirectorDaemon {
         if (!mirrorToDirector || mirroredLines >= MAX_MIRRORED_LINES) return;
         const clean = stripAnsi(String(rawLine || '')).trim();
         if (!clean) return;
-        if (/^[\{\}\[\"]/.test(clean)) return;
+        if (/^[\{\}\[\]\"]/.test(clean)) return;
         mirroredLines++;
         this.logRouter.info('director', 'swarm', clean.slice(0, 220));
       };
@@ -3478,7 +3673,7 @@ class DirectorDaemon {
             : (replicatorPostureRes && (replicatorPostureRes.status || (replicatorPostureRes.job_object_kill_on_close_active ? 'armed' : 'ok'))) || 'ok';
           const artTierStr = artRlStatusRes && artRlStatusRes.error
             ? `warn(${artRlStatusRes.error})`
-            : (artRlStatusRes && (artRlStatusRes.training_tier || artRlStatusRes.tier || artRlStatusRes.status)) || 'ok';
+            : formatTrainingTier(artRlStatusRes && (artRlStatusRes.training_tier || artRlStatusRes.tier || artRlStatusRes.status));
           const raptorStr = raptorStatusRes && raptorStatusRes.error
             ? `warn(${raptorStatusRes.error})`
             : (raptorStatusRes && (raptorStatusRes.available === true || raptorStatusRes.installed === true || raptorStatusRes.ready === true ? 'ready' : (raptorStatusRes.status || 'checked'))) || 'checked';
@@ -3947,26 +4142,161 @@ class DirectorDaemon {
               preview_target_source: previewSource,
             };
           } else {
-            this._logVerbose('program_rank', '▶ Running bb_sync_public_directory...', cycleOptions);
-            const syncRes = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt-bugbounty',
-              'bb_sync_public_directory',
-              {},
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
-            ).catch((e) => ({ error: e.message || String(e) }));
-            this._logVerbose(
-              'program_rank',
-              `bb_sync_public_directory done (${syncRes && syncRes.error ? `warn=${syncRes.error}` : 'ok'})`,
-              cycleOptions
-            );
+            const stage4Adaptive = await computeAdaptiveTimeoutMultiplier(activeTarget, {}, cycleOptions);
+            const s4Timeout = (baseMs) => Math.min(180000, Math.round(baseMs * stage4Adaptive.multiplier));
 
-            this._logVerbose('program_rank', '▶ Running bb_rank_programs (capacity=10)...', cycleOptions);
-            const rankRes = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt-bugbounty',
-              'bb_rank_programs',
-              { capacity: 10 },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
-            );
+            const runRankChain = async () => {
+              this._logVerbose('program_rank', '▶ Running bb_sync_public_directory...', cycleOptions);
+              const syncRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt-bugbounty',
+                'bb_sync_public_directory',
+                {},
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: s4Timeout(45000), quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e) }));
+              this._logVerbose(
+                'program_rank',
+                `bb_sync_public_directory done (${syncRes && syncRes.error ? `warn=${syncRes.error}` : 'ok'})`,
+                cycleOptions
+              );
+
+              this._logVerbose('program_rank', '▶ Running bb_rank_programs (capacity=10)...', cycleOptions);
+              const rankRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt-bugbounty',
+                'bb_rank_programs',
+                { capacity: 10 },
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: s4Timeout(45000), quietMcpLog: mcpQuiet }
+              );
+              return { syncRes, rankRes };
+            };
+
+            const runQuantTask = async () => {
+              const quantArgs = { signal_dropped: liveSignalDropped };
+              if (liveSignalScore != null) quantArgs.signal_score = liveSignalScore;
+              this._logVerbose('program_rank', '▶ Running compute_quant_bounty_economics...', cycleOptions);
+              const quantRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt',
+                'compute_quant_bounty_economics',
+                quantArgs,
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: s4Timeout(45000), quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e) }));
+              this._logVerbose(
+                'program_rank',
+                `compute_quant_bounty_economics done (${quantRes && quantRes.error ? `warn=${quantRes.error}` : 'ok'})`,
+                cycleOptions
+              );
+              return quantRes;
+            };
+
+            const runSigRecTask = async () => {
+              const sigRecArgs = { output_dir: 'reports' };
+              if (liveSignalScore != null) sigRecArgs.signal_score = liveSignalScore;
+              this._logVerbose('program_rank', '▶ Running pick_signal_recovery_tickets...', cycleOptions);
+              const sigRecRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt',
+                'pick_signal_recovery_tickets',
+                sigRecArgs,
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: s4Timeout(45000), quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e) }));
+              this._logVerbose(
+                'program_rank',
+                `pick_signal_recovery_tickets done (${sigRecRes && sigRecRes.error ? `warn=${sigRecRes.error}` : 'ok'})`,
+                cycleOptions
+              );
+              return sigRecRes;
+            };
+
+            const runReplenishTask = async () => {
+              const huntOutDir = path.join(rfchuntRoot, 'out', 'autonomous_hunt');
+              const repArgs = { out_dir: huntOutDir, max_replenish: 2, dry_run: dryRun };
+              if (liveSignalScore != null) repArgs.signal_score = liveSignalScore;
+              this._logVerbose('program_rank', '▶ Running replenish_hunt_queue (max_replenish=2)...', cycleOptions);
+              const replenishRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt',
+                'replenish_hunt_queue',
+                repArgs,
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: s4Timeout(60000), quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e) }));
+              const repLogTargets = Array.isArray(replenishRes && replenishRes.replenished_targets)
+                ? replenishRes.replenished_targets
+                : [];
+              const repLogNames = repLogTargets
+                .map((r) => path.basename(String((r && (r.local_path || r.repo_path || r.path || r.repo)) || '?')))
+                .slice(0, 5);
+              this._logVerbose(
+                'program_rank',
+                `replenish_hunt_queue done: count=${repLogTargets.length} [${repLogNames.join(', ') || 'none'}]${replenishRes && replenishRes.error ? ` (warn=${replenishRes.error})` : ''}`,
+                cycleOptions
+              );
+              return replenishRes;
+            };
+
+            const runFreshnessChain = async () => {
+              this._logVerbose('program_rank', '▶ Running bb_freshness_watch (72h)...', cycleOptions);
+              const freshnessRes = await bridge.invokeRfcHuntMcpToolAsync(
+                'rfchunt-bugbounty',
+                'bb_freshness_watch',
+                { freshness_hours: 72 },
+                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: s4Timeout(30000), quietMcpLog: mcpQuiet }
+              ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+              this._logVerbose(
+                'program_rank',
+                `bb_freshness_watch done (${freshnessRes && freshnessRes.error ? `warn=${freshnessRes.error}` : 'ok'})`,
+                cycleOptions
+              );
+
+              let freshCommitsScoreRes = null;
+              if (Array.isArray(freshnessRes && freshnessRes.candidates) && freshnessRes.candidates.length > 0) {
+                this._logVerbose(
+                  'program_rank',
+                  `▶ Running bb_score_fresh_commits (candidates=${freshnessRes.candidates.length})...`,
+                  cycleOptions
+                );
+                freshCommitsScoreRes = await bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt-bugbounty',
+                  'bb_score_fresh_commits',
+                  { candidates: freshnessRes.candidates },
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: s4Timeout(30000), quietMcpLog: mcpQuiet }
+                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                const scoredCnt = Array.isArray(freshCommitsScoreRes && freshCommitsScoreRes.scored)
+                  ? freshCommitsScoreRes.scored.length
+                  : (freshCommitsScoreRes && freshCommitsScoreRes.scored_count != null ? freshCommitsScoreRes.scored_count : freshnessRes.candidates.length);
+                this._logVerbose(
+                  'program_rank',
+                  `bb_score_fresh_commits done (${freshCommitsScoreRes && freshCommitsScoreRes.error ? `warn=${freshCommitsScoreRes.error}` : `scored=${scoredCnt}`})`,
+                  cycleOptions
+                );
+              }
+              return { freshnessRes, freshCommitsScoreRes };
+            };
+
+            const [rankSettled, quantSettled, sigRecSettled, repSettled, freshSettled] = await Promise.allSettled([
+              runRankChain(),
+              runQuantTask(),
+              runSigRecTask(),
+              runReplenishTask(),
+              runFreshnessChain(),
+            ]);
+
+            if (rankSettled.status === 'rejected') {
+              throw rankSettled.reason;
+            }
+            const { syncRes, rankRes } = rankSettled.value;
+            const quantRes = quantSettled.status === 'fulfilled'
+              ? quantSettled.value
+              : { error: (quantSettled.reason && quantSettled.reason.message) || String(quantSettled.reason) };
+            const sigRecRes = sigRecSettled.status === 'fulfilled'
+              ? sigRecSettled.value
+              : { error: (sigRecSettled.reason && sigRecSettled.reason.message) || String(sigRecSettled.reason) };
+            const replenishRes = repSettled.status === 'fulfilled'
+              ? repSettled.value
+              : { error: (repSettled.reason && repSettled.reason.message) || String(repSettled.reason) };
+            const { freshnessRes, freshCommitsScoreRes } = freshSettled.status === 'fulfilled'
+              ? freshSettled.value
+              : {
+                  freshnessRes: { error: (freshSettled.reason && freshSettled.reason.message) || String(freshSettled.reason), non_fatal: true },
+                  freshCommitsScoreRes: null,
+                };
+
             const rawRanked = Array.isArray(rankRes && rankRes.ranked_programs) ? rankRes.ranked_programs : [];
             const ranked = rawRanked.filter((p) => p && p.roe_automated_prohibited !== true && p.automated_prohibited !== true);
             const top5RankStr = ranked.slice(0, 5).map((p) => {
@@ -3980,94 +4310,6 @@ class DirectorDaemon {
               `bb_rank_programs done: ${ranked.length} eligible (${rawRanked.length - ranked.length} RoE-filtered) | top 5: ${top5RankStr || 'none'}`,
               cycleOptions
             );
-
-            const quantArgs = { signal_dropped: liveSignalDropped };
-            if (liveSignalScore != null) quantArgs.signal_score = liveSignalScore;
-            this._logVerbose('program_rank', '▶ Running compute_quant_bounty_economics...', cycleOptions);
-            const quantRes = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt',
-              'compute_quant_bounty_economics',
-              quantArgs,
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
-            ).catch((e) => ({ error: e.message || String(e) }));
-            this._logVerbose(
-              'program_rank',
-              `compute_quant_bounty_economics done (${quantRes && quantRes.error ? `warn=${quantRes.error}` : 'ok'})`,
-              cycleOptions
-            );
-
-            const sigRecArgs = { output_dir: 'reports' };
-            if (liveSignalScore != null) sigRecArgs.signal_score = liveSignalScore;
-            this._logVerbose('program_rank', '▶ Running pick_signal_recovery_tickets...', cycleOptions);
-            const sigRecRes = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt',
-              'pick_signal_recovery_tickets',
-              sigRecArgs,
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
-            ).catch((e) => ({ error: e.message || String(e) }));
-            this._logVerbose(
-              'program_rank',
-              `pick_signal_recovery_tickets done (${sigRecRes && sigRecRes.error ? `warn=${sigRecRes.error}` : 'ok'})`,
-              cycleOptions
-            );
-
-            const huntOutDir = path.join(rfchuntRoot, 'out', 'autonomous_hunt');
-            const repArgs = { out_dir: huntOutDir, max_replenish: 2, dry_run: dryRun };
-            if (liveSignalScore != null) repArgs.signal_score = liveSignalScore;
-            this._logVerbose('program_rank', '▶ Running replenish_hunt_queue (max_replenish=2)...', cycleOptions);
-            const replenishRes = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt',
-              'replenish_hunt_queue',
-              repArgs,
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000, quietMcpLog: mcpQuiet }
-            ).catch((e) => ({ error: e.message || String(e) }));
-            const repLogTargets = Array.isArray(replenishRes && replenishRes.replenished_targets)
-              ? replenishRes.replenished_targets
-              : [];
-            const repLogNames = repLogTargets
-              .map((r) => path.basename(String((r && (r.local_path || r.repo_path || r.path || r.repo)) || '?')))
-              .slice(0, 5);
-            this._logVerbose(
-              'program_rank',
-              `replenish_hunt_queue done: count=${repLogTargets.length} [${repLogNames.join(', ') || 'none'}]${replenishRes && replenishRes.error ? ` (warn=${replenishRes.error})` : ''}`,
-              cycleOptions
-            );
-
-            this._logVerbose('program_rank', '▶ Running bb_freshness_watch (72h)...', cycleOptions);
-            const freshnessRes = await bridge.invokeRfcHuntMcpToolAsync(
-              'rfchunt-bugbounty',
-              'bb_freshness_watch',
-              { freshness_hours: 72 },
-              { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
-            ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
-            this._logVerbose(
-              'program_rank',
-              `bb_freshness_watch done (${freshnessRes && freshnessRes.error ? `warn=${freshnessRes.error}` : 'ok'})`,
-              cycleOptions
-            );
-
-            let freshCommitsScoreRes = null;
-            if (Array.isArray(freshnessRes && freshnessRes.candidates) && freshnessRes.candidates.length > 0) {
-              this._logVerbose(
-                'program_rank',
-                `▶ Running bb_score_fresh_commits (candidates=${freshnessRes.candidates.length})...`,
-                cycleOptions
-              );
-              freshCommitsScoreRes = await bridge.invokeRfcHuntMcpToolAsync(
-                'rfchunt-bugbounty',
-                'bb_score_fresh_commits',
-                { candidates: freshnessRes.candidates },
-                { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
-              ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
-              const scoredCnt = Array.isArray(freshCommitsScoreRes && freshCommitsScoreRes.scored)
-                ? freshCommitsScoreRes.scored.length
-                : (freshCommitsScoreRes && freshCommitsScoreRes.scored_count != null ? freshCommitsScoreRes.scored_count : freshnessRes.candidates.length);
-              this._logVerbose(
-                'program_rank',
-                `bb_score_fresh_commits done (${freshCommitsScoreRes && freshCommitsScoreRes.error ? `warn=${freshCommitsScoreRes.error}` : `scored=${scoredCnt}`})`,
-                cycleOptions
-              );
-            }
 
             // Smart real-target auto-selection with Paid Cash BBP preference & rotation across recently_audited_targets when explicitTarget === false
             const includeVdp = Boolean(cycleOptions.includeVdp || this.defaultConfig.includeVdp);
@@ -4353,24 +4595,16 @@ class DirectorDaemon {
             summary.audit_status = 'dry_run (fast_ooda + ensemble_audit)';
             stageRec.details = { planned_tool: 'bb_run_fast_ooda', target: activeTarget, program: activeProgram };
           } else {
-            const cpuCount = (os.cpus() || []).length || 4;
-            const cpuWorkers = cpuCount <= 8 ? 2 : 4;
-            const oodaArgs = {
-              target: activeTarget,
-              program: activeProgram,
-              cpu_workers: cpuWorkers,
-              trigger_browser: false,
-            };
-            if (liveSignalScore != null) oodaArgs.signal_score = liveSignalScore;
             const oodaExplicitTimeout = cycleOptions.oodaTimeoutMs != null
               ? Number(cycleOptions.oodaTimeoutMs)
               : (cycleOptions.timeoutMs != null ? Number(cycleOptions.timeoutMs) : null);
+            let oodaAdaptive = { multiplier: 1.0, cpuBusyPct: 0, reason: 'explicit_timeout' };
             let oodaTimeoutMs = 300000;
             if (oodaExplicitTimeout != null && Number.isFinite(oodaExplicitTimeout)) {
               oodaTimeoutMs = oodaExplicitTimeout;
             } else {
               const oodaCaps = inspectTargetCapabilities(activeTarget);
-              const oodaAdaptive = await computeAdaptiveTimeoutMultiplier(activeTarget, oodaCaps, cycleOptions);
+              oodaAdaptive = await computeAdaptiveTimeoutMultiplier(activeTarget, oodaCaps, cycleOptions);
               oodaTimeoutMs = Math.min(600000, Math.round(300000 * oodaAdaptive.multiplier));
               if (oodaAdaptive.multiplier > 1.0) {
                 this._logVerbose(
@@ -4380,6 +4614,20 @@ class DirectorDaemon {
                 );
               }
             }
+            const concurrencyFn = (bridge && typeof bridge.computeAdaptiveConcurrency === 'function')
+              ? bridge.computeAdaptiveConcurrency
+              : computeAdaptiveConcurrency;
+            const cpuWorkers = concurrencyFn({
+              freeRamGb: os.freemem() / (1024 ** 3),
+              cpuBusyPct: oodaAdaptive.cpuBusyPct,
+            });
+            const oodaArgs = {
+              target: activeTarget,
+              program: activeProgram,
+              cpu_workers: cpuWorkers,
+              trigger_browser: false,
+            };
+            if (liveSignalScore != null) oodaArgs.signal_score = liveSignalScore;
             this._logVerbose(
               'fast_ooda',
               `▶ Starting bb_run_fast_ooda on target=${path.basename(activeTarget)} (program=${activeProgram}, cpu_workers=${cpuWorkers}, timeout=${Math.round(oodaTimeoutMs / 1000)}s)...`,
@@ -4409,9 +4657,9 @@ class DirectorDaemon {
                 baseDelayMs: cycleOptions.retryBaseDelayMs,
                 noRetryOnRateLimit: true,
                 signal,
-                shouldStop: () => signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state),
+                shouldStop: () => signal.aborted || (!dryRun && ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)),
                 recycleFn: typeof bridge.recycleMcpLane === 'function'
-                  ? (srv, lane) => bridge.recycleMcpLane(srv, lane, { rfchuntRoot, pythonExecutable: pythonExe })
+                  ? (srv, lane, meta) => bridge.recycleMcpLane(srv, lane, Object.assign({ rfchuntRoot, pythonExecutable: pythonExe }, meta && meta.workerId !== undefined ? { workerId: meta.workerId } : {}))
                   : null,
                 onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
                   const retryMsg = `🔄 Retrying bb_run_fast_ooda (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
@@ -4579,138 +4827,129 @@ class DirectorDaemon {
             const laApprLog = Array.isArray(laPlan.approved_entries) ? laPlan.approved_entries.length : 0;
             const routeLogLine = `🧭 Dynamic tool routing: heavy_local={diff=${Boolean(hlPlan.enable_diff_review)}, codeql=${Boolean(hlPlan.enable_codeql)}, strix=${Boolean(hlPlan.enable_strix)}, codex=${Boolean(hlPlan.enable_codex_review)}} | live_active=${laDecisionLog} (authorized=${laAuthLog}, candidates=${laCandLog}, approved=${laApprLog})`;
             this._logVerbose('ensemble_audit', routeLogLine, cycleOptions);
-            this.logRouter.info('director', 'ensemble_audit', routeLogLine);
 
             const toolMaxAttempts = Number(cycleOptions.toolMaxAttempts || 3);
             const retryBaseDelayMs = cycleOptions.retryBaseDelayMs !== undefined ? Number(cycleOptions.retryBaseDelayMs) : undefined;
             const rateLimitBaseDelayMs = cycleOptions.rateLimitBaseDelayMs !== undefined ? Number(cycleOptions.rateLimitBaseDelayMs) : undefined;
-            const shouldStopRetry = () => signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state);
+            const shouldStopStage6 = () => signal.aborted || (!dryRun && ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state));
             const recycleFn = typeof bridge.recycleMcpLane === 'function'
-              ? (srv, lane) => bridge.recycleMcpLane(srv, lane, { rfchuntRoot, pythonExecutable: pythonExe })
+              ? (srv, lane, meta) => bridge.recycleMcpLane(srv, lane, Object.assign({ rfchuntRoot, pythonExecutable: pythonExe }, meta && meta.workerId !== undefined ? { workerId: meta.workerId } : {}))
               : null;
+            const stage6ConcurrencyFn = (bridge && typeof bridge.computeAdaptiveConcurrency === 'function')
+              ? bridge.computeAdaptiveConcurrency
+              : computeAdaptiveConcurrency;
+            const maxStage6Concurrent = cycleOptions.maxStage6Concurrency !== undefined && cycleOptions.maxStage6Concurrency !== null
+              ? Math.max(1, Math.floor(Number(cycleOptions.maxStage6Concurrency) || 1))
+              : stage6ConcurrencyFn({
+                  freeRamGb: os.freemem() / (1024 ** 3),
+                  cpuBusyPct: adaptiveInfo.cpuBusyPct,
+                });
 
-            for (let ti = 0; ti < plannedToolSpecs.length; ti++) {
-              const spec = plannedToolSpecs[ti];
-              if (signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
-                break;
-              }
-              const toolOrdinal = `[${ti + 1}/${plannedToolSpecs.length}]`;
-              const tierTag = spec.tier || 'sweep';
-              const effectiveTimeoutMs = Math.min(600000, Math.round(spec.timeoutMs * adaptiveInfo.multiplier));
-              const effectiveArgs = Object.assign({}, spec.args);
-              if (
-                spec.tool === 'run_ensemble_scan' &&
-                cycleOptions.autoRouteHeavyLocal !== false &&
-                routingPlan &&
-                routingPlan.heavy_local &&
-                typeof routingPlan.heavy_local === 'object'
-              ) {
-                if (routingPlan.heavy_local.enable_diff_review === true) {
-                  effectiveArgs.enable_diff_review = true;
-                }
-                if (routingPlan.heavy_local.enable_codeql === true) {
-                  effectiveArgs.enable_codeql = true;
-                }
-                if (routingPlan.heavy_local.enable_strix === true) {
-                  effectiveArgs.enable_strix = true;
-                }
-              }
-              if (MAX_DURATION_SEC_TOOLS.has(spec.tool)) {
-                effectiveArgs.max_duration_sec = Math.max(25, Math.floor((effectiveTimeoutMs / 1000) * 0.85));
-              }
-              const dedupNote = (spec.tool === 'run_ensemble_scan' && Array.isArray(effectiveArgs.disabled_tools))
-                ? `, disabled_tools=${effectiveArgs.disabled_tools.length}`
-                : '';
-              const maxDurNote = effectiveArgs.max_duration_sec != null
-                ? `, max_duration_sec=${effectiveArgs.max_duration_sec}`
-                : '';
-              this._logVerbose(
-                'stage6',
-                `${toolOrdinal} [${tierTag}] ▶ Starting ${spec.server}.${spec.tool} (priority=${spec.priority}, timeout=${Math.round(effectiveTimeoutMs / 1000)}s${dedupNote}${maxDurNote}) — ${spec.reason}`,
-                cycleOptions
-              );
-              this.logRouter.info('rfchunt', 'stage6', `Invoking ${spec.server}.${spec.tool} on ${activeTarget} (profile=${toolSelection.profile}, tier=${tierTag}, priority=${spec.priority}, timeout=${Math.round(effectiveTimeoutMs / 1000)}s${dedupNote})`);
-              const toolStartMs = Date.now();
-              try {
-                const retryOut = await runMcpToolWithDynamicRetry(
-                  {
-                    server: spec.server,
-                    tool: spec.tool,
-                    args: effectiveArgs,
-                    timeoutMs: effectiveTimeoutMs,
-                    lane: spec.lane || 'exec',
-                  },
-                  (curSpec) => this._withHeartbeat(
-                    'stage6',
-                    curSpec.tool,
-                    () => bridge.invokeRfcHuntMcpToolAsync(
-                      curSpec.server,
-                      curSpec.tool,
-                      curSpec.args,
-                      {
-                        rfchuntRoot,
-                        pythonExecutable: pythonExe,
-                        lane: curSpec.lane,
-                        timeoutMs: curSpec.timeoutMs,
-                        quietMcpLog: mcpQuiet,
-                      }
-                    ),
-                    cycleOptions
-                  ),
-                  {
-                    maxAttempts: toolMaxAttempts,
-                    baseDelayMs: retryBaseDelayMs,
-                    rateLimitBaseDelayMs,
-                    signal,
-                    shouldStop: shouldStopRetry,
-                    recycleFn,
-                    onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
-                      const retryLog = `🔄 ${toolOrdinal} [${tierTag}] Retrying ${spec.tool} (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, lane=${nextSpec.lane}, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
-                      this._logVerbose('stage6', retryLog, cycleOptions);
-                      this.logRouter.warn('rfchunt', 'stage6', retryLog);
-                    },
+            const dagResults = await runStage6Dag(
+              plannedToolSpecs,
+              async (spec, { ordinal, total }) => {
+                const toolOrdinal = `[${ordinal}/${total}]`;
+                const tierTag = spec.tier || 'sweep';
+                const effectiveTimeoutMs = Math.min(600000, Math.round(spec.timeoutMs * adaptiveInfo.multiplier));
+                const effectiveArgs = Object.assign({}, spec.args);
+                if (
+                  spec.tool === 'run_ensemble_scan' &&
+                  cycleOptions.autoRouteHeavyLocal !== false &&
+                  routingPlan &&
+                  routingPlan.heavy_local &&
+                  typeof routingPlan.heavy_local === 'object'
+                ) {
+                  if (routingPlan.heavy_local.enable_diff_review === true) {
+                    effectiveArgs.enable_diff_review = true;
                   }
+                  if (routingPlan.heavy_local.enable_codeql === true) {
+                    effectiveArgs.enable_codeql = true;
+                  }
+                  if (routingPlan.heavy_local.enable_strix === true) {
+                    effectiveArgs.enable_strix = true;
+                  }
+                }
+                if (MAX_DURATION_SEC_TOOLS.has(spec.tool)) {
+                  effectiveArgs.max_duration_sec = Math.max(25, Math.floor((effectiveTimeoutMs / 1000) * 0.85));
+                }
+                const dedupNote = (spec.tool === 'run_ensemble_scan' && Array.isArray(effectiveArgs.disabled_tools))
+                  ? `, disabled_tools=${effectiveArgs.disabled_tools.length}`
+                  : '';
+                const maxDurNote = effectiveArgs.max_duration_sec != null
+                  ? `, max_duration_sec=${effectiveArgs.max_duration_sec}`
+                  : '';
+                this._logVerbose(
+                  'stage6',
+                  `${toolOrdinal} [${tierTag}] ▶ Starting ${spec.server}.${spec.tool} (priority=${spec.priority}, timeout=${Math.round(effectiveTimeoutMs / 1000)}s${dedupNote}${maxDurNote}) — ${spec.reason}`,
+                  cycleOptions
                 );
-                const tRes = retryOut.result;
-                const attempts = retryOut.attempts;
-                const recovered = retryOut.recovered === true;
-                const executedToolName = (retryOut.usedSpec && retryOut.usedSpec.tool) || spec.tool;
-                const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
-                if (tRes && typeof tRes === 'object' && tRes.installed === false) {
-                  mcpNotInstalledCount++;
-                  mcpToolResults[spec.tool] = tRes;
-                  stage6ToolRuns.push({
-                    tool: spec.tool,
-                    executed_tool: executedToolName,
-                    tier: tierTag,
-                    status: 'not_installed',
-                    attempts,
-                    recovered: false,
-                    findings: [],
-                    error: tRes.error || 'binary missing',
-                  });
-                  this._logVerbose(
-                    'stage6',
-                    `${toolOrdinal} [${tierTag}] ℹ️ ${spec.tool} not installed (${sec}s): ${tRes.error || 'binary missing'}`,
-                    cycleOptions
+                this.logRouter.info('rfchunt', 'stage6', `Invoking ${spec.server}.${spec.tool} on ${activeTarget} (profile=${toolSelection.profile}, tier=${tierTag}, priority=${spec.priority}, timeout=${Math.round(effectiveTimeoutMs / 1000)}s${dedupNote})`);
+                const toolStartMs = Date.now();
+                try {
+                  const retryOut = await runMcpToolWithDynamicRetry(
+                    {
+                      server: spec.server,
+                      tool: spec.tool,
+                      args: effectiveArgs,
+                      timeoutMs: effectiveTimeoutMs,
+                      lane: spec.lane || 'exec',
+                    },
+                    (curSpec) => this._withHeartbeat(
+                      'stage6',
+                      curSpec.tool,
+                      () => bridge.invokeRfcHuntMcpToolAsync(
+                        curSpec.server,
+                        curSpec.tool,
+                        curSpec.args,
+                        {
+                          rfchuntRoot,
+                          pythonExecutable: pythonExe,
+                          lane: curSpec.lane,
+                          timeoutMs: curSpec.timeoutMs,
+                          quietMcpLog: mcpQuiet,
+                        }
+                      ),
+                      cycleOptions
+                    ),
+                    {
+                      maxAttempts: toolMaxAttempts,
+                      baseDelayMs: retryBaseDelayMs,
+                      rateLimitBaseDelayMs,
+                      signal,
+                      shouldStop: shouldStopStage6,
+                      recycleFn,
+                      onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
+                        const retryLog = `🔄 ${toolOrdinal} [${tierTag}] Retrying ${spec.tool} (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, lane=${nextSpec.lane}, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
+                        this._logVerbose('stage6', retryLog, cycleOptions);
+                        this.logRouter.warn('rfchunt', 'stage6', retryLog);
+                      },
+                    }
                   );
-                  this.logRouter.info('rfchunt', 'stage6', `${spec.tool} not_installed (${tRes.error || 'binary missing'})`);
-                } else {
-                  if (recovered) mcpRecoveredCount++;
-                  mcpToolResults[spec.tool] = tRes;
-                  toolsExecutedNames.push(spec.tool);
-                  mcpOkCount++;
+                  const tRes = retryOut.result;
+                  const attempts = retryOut.attempts;
+                  const recovered = retryOut.recovered === true;
+                  const executedToolName = (retryOut.usedSpec && retryOut.usedSpec.tool) || spec.tool;
+                  const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
+                  if (tRes && typeof tRes === 'object' && tRes.installed === false) {
+                    this._logVerbose(
+                      'stage6',
+                      `${toolOrdinal} [${tierTag}] ℹ️ ${spec.tool} not installed (${sec}s): ${tRes.error || 'binary missing'}`,
+                      cycleOptions
+                    );
+                    this.logRouter.info('rfchunt', 'stage6', `${spec.tool} not_installed (${tRes.error || 'binary missing'})`);
+                    return {
+                      tool: spec.tool,
+                      executed_tool: executedToolName,
+                      tier: tierTag,
+                      status: 'not_installed',
+                      attempts,
+                      recovered: false,
+                      findings: [],
+                      error: tRes.error || 'binary missing',
+                      rawResult: tRes,
+                    };
+                  }
                   const extracted = extractFindingsFromToolResult(executedToolName, tRes);
-                  stage6ToolRuns.push({
-                    tool: spec.tool,
-                    executed_tool: executedToolName,
-                    tier: tierTag,
-                    status: 'ok',
-                    attempts,
-                    recovered,
-                    findings: extracted,
-                    error: null,
-                  });
                   if (recovered) {
                     this._logVerbose('stage6', `✅ ${toolOrdinal} [${tierTag}] ${spec.tool} recovered on attempt ${attempts} in ${sec}s -> findings=${extracted.length}`, cycleOptions);
                   } else {
@@ -4727,28 +4966,57 @@ class DirectorDaemon {
                     );
                   }
                   this.logRouter.info('rfchunt', 'stage6', `${spec.tool} completed (findings=${extracted.length}, attempts=${attempts})`);
+                  return {
+                    tool: spec.tool,
+                    executed_tool: executedToolName,
+                    tier: tierTag,
+                    status: 'ok',
+                    attempts,
+                    recovered,
+                    findings: extracted,
+                    error: null,
+                    rawResult: tRes,
+                  };
+                } catch (toolErr) {
+                  const errMsg = (toolErr && toolErr.message) ? toolErr.message : String(toolErr);
+                  const isTimeout = /timed out/i.test(errMsg) || (toolErr && toolErr.errKind === 'timeout');
+                  const attempts = (toolErr && toolErr.attempts) || 1;
+                  const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
+                  this._logVerbose(
+                    'stage6',
+                    `${toolOrdinal} [${tierTag}] ⚠️ ${spec.tool} ${isTimeout ? 'timed out' : 'error'} after ${sec}s (attempts=${attempts}): ${errMsg}`,
+                    cycleOptions
+                  );
+                  this.logRouter.warn('rfchunt', 'stage6', `${spec.tool} non-fatal ${isTimeout ? 'timeout' : 'error'} (attempts=${attempts}): ${errMsg}`);
+                  return {
+                    tool: spec.tool,
+                    tier: tierTag,
+                    status: isTimeout ? 'timeout' : 'error',
+                    attempts,
+                    recovered: false,
+                    findings: [],
+                    error: errMsg,
+                    rawResult: { error: errMsg, attempts },
+                  };
                 }
-              } catch (toolErr) {
-                const errMsg = (toolErr && toolErr.message) ? toolErr.message : String(toolErr);
-                const isTimeout = /timed out/i.test(errMsg) || (toolErr && toolErr.errKind === 'timeout');
-                const attempts = (toolErr && toolErr.attempts) || 1;
-                mcpToolResults[spec.tool] = { error: errMsg, attempts };
-                stage6ToolRuns.push({
-                  tool: spec.tool,
-                  tier: tierTag,
-                  status: isTimeout ? 'timeout' : 'error',
-                  attempts,
-                  recovered: false,
-                  findings: [],
-                  error: errMsg,
-                });
-                const sec = ((Date.now() - toolStartMs) / 1000).toFixed(1);
-                this._logVerbose(
-                  'stage6',
-                  `${toolOrdinal} [${tierTag}] ⚠️ ${spec.tool} ${isTimeout ? 'timed out' : 'error'} after ${sec}s (attempts=${attempts}): ${errMsg}`,
-                  cycleOptions
-                );
-                this.logRouter.warn('rfchunt', 'stage6', `${spec.tool} non-fatal ${isTimeout ? 'timeout' : 'error'} (attempts=${attempts}): ${errMsg}`);
+              },
+              {
+                maxConcurrent: maxStage6Concurrent,
+                shouldStop: shouldStopStage6,
+              }
+            );
+
+            for (const runEntry of dagResults) {
+              if (!runEntry) continue;
+              const { rawResult, ...cleanRun } = runEntry;
+              mcpToolResults[runEntry.tool] = rawResult;
+              stage6ToolRuns.push(cleanRun);
+              if (runEntry.status === 'not_installed') {
+                mcpNotInstalledCount++;
+              } else if (runEntry.status === 'ok') {
+                if (runEntry.recovered) mcpRecoveredCount++;
+                toolsExecutedNames.push(runEntry.tool);
+                mcpOkCount++;
               }
             }
 
@@ -4954,6 +5222,21 @@ class DirectorDaemon {
           const initialEmbedded = cycleOptions.embedded !== undefined ? Boolean(cycleOptions.embedded) : isCpuOnlyHost;
           const initialNoLlm = cycleOptions.noLlm !== undefined ? Boolean(cycleOptions.noLlm) : (isCpuOnlyHost && !forceLlm);
 
+          const swarmDisabledSet = new Set();
+          for (const runRec of stage6ToolRuns) {
+            if (!runRec || runRec.status !== 'ok') continue;
+            for (const candName of [runRec.tool, runRec.executed_tool]) {
+              const engId = candName ? STAGE6_TOOL_TO_ENSEMBLE_ID[candName] : null;
+              if (engId) {
+                swarmDisabledSet.add(engId);
+                if (engId === 'js_bundle_delta') {
+                  swarmDisabledSet.add('js_bundle');
+                }
+              }
+            }
+          }
+          const swarmDisabledTools = Array.from(swarmDisabledSet).sort();
+
           let ensBuilt = bridge.buildRfcHuntEnsembleArgs({
             target: activeTarget,
             proxy,
@@ -4965,10 +5248,11 @@ class DirectorDaemon {
             swarmWorkers: 1,
             embedded: initialEmbedded,
             noLlm: initialNoLlm,
+            disabledTools: swarmDisabledTools,
           });
           this._logVerbose(
             'ensemble_audit',
-            `▶ Starting rfc_hunt_swarm (target=${path.basename(activeTarget)}, proxy=${proxy}, dryRun=${dryRun}, embedded=${initialEmbedded}, noLlm=${initialNoLlm}, timeout=${Math.round(swarmTimeoutMs / 1000)}s)...`,
+            `▶ Starting rfc_hunt_swarm (target=${path.basename(activeTarget)}, proxy=${proxy}, dryRun=${dryRun}, embedded=${initialEmbedded}, noLlm=${initialNoLlm}, disabled_tools=${swarmDisabledTools.length}, timeout=${Math.round(swarmTimeoutMs / 1000)}s)...`,
             cycleOptions
           );
           let ensRes = { status: 1, stdout: '', stderr: '' };
@@ -4999,6 +5283,7 @@ class DirectorDaemon {
                 quorum: 1,
                 embedded: true,
                 noLlm: true,
+                disabledTools: swarmDisabledTools,
               });
             }
             swarmTimedOut = false;
@@ -5585,9 +5870,9 @@ class DirectorDaemon {
                     maxAttempts: Number(cycleOptions.synthMaxAttempts || 2),
                     baseDelayMs: cycleOptions.retryBaseDelayMs,
                     signal,
-                    shouldStop: () => signal.aborted || ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state),
+                    shouldStop: () => signal.aborted || (!dryRun && ['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)),
                     recycleFn: typeof bridge.recycleMcpLane === 'function'
-                      ? (srv, lane) => bridge.recycleMcpLane(srv, lane, { rfchuntRoot, pythonExecutable: pythonExe })
+                      ? (srv, lane, meta) => bridge.recycleMcpLane(srv, lane, Object.assign({ rfchuntRoot, pythonExecutable: pythonExe }, meta && meta.workerId !== undefined ? { workerId: meta.workerId } : {}))
                       : null,
                     onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
                       const retryMsg = `🔄 Retrying bb_synthesize_and_stage_drafts (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
@@ -6449,6 +6734,12 @@ module.exports = {
   inspectTargetCapabilities,
   computeAdaptiveTimeoutMultiplier,
   MCP_NON_STAGE6_TOOL_CATALOG,
+  STAGE6_TOOL_TO_ENSEMBLE_ID,
+  DEFAULT_STAGE6_DEPENDENCIES,
+  DEFAULT_STAGE6_DB_WRITER_TOOLS,
+  DEFAULT_STAGE6_TOOL_WEIGHTS,
+  formatTrainingTier,
+  runStage6Dag,
   selectToolsForProgramAndSurface,
   normalizeCandidateFinding,
   mergeToolFindingsNonNegating,

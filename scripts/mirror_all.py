@@ -4,7 +4,20 @@ import hashlib
 import re
 
 import subprocess
+import sys
 import glob
+
+
+def _silent_kwargs():
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
 
 src = os.path.abspath("target/release/cli.exe")
 
@@ -14,7 +27,7 @@ def ensure_signed(exe_path):
     try:
         check = subprocess.run(
             ["powershell", "-NoProfile", "-Command", f"(Get-AuthenticodeSignature '{exe_path}').Status.ToString()"],
-            capture_output=True, text=True, timeout=10
+            capture_output=True, text=True, timeout=10, **_silent_kwargs()
         )
         if "Valid" in check.stdout:
             print(f"[SIGN] {exe_path} is already signed with a valid signature.")
@@ -47,7 +60,7 @@ def ensure_signed(exe_path):
             "/tr", "http://timestamp.digicert.com",
             "/td", "SHA256",
             exe_path
-        ], capture_output=True, text=True)
+        ], capture_output=True, text=True, **_silent_kwargs())
         if res.returncode == 0:
             print(f"[SIGN OK] Successfully signed {exe_path}")
             return
@@ -58,7 +71,7 @@ def ensure_signed(exe_path):
             "/p", "HugOSPassword123!",
             "/fd", "SHA256",
             exe_path
-        ], capture_output=True, text=True)
+        ], capture_output=True, text=True, **_silent_kwargs())
         if res.returncode == 0:
             print(f"[SIGN OK] Successfully signed (without timestamp) {exe_path}")
             return
@@ -70,7 +83,7 @@ def ensure_signed(exe_path):
             f"$res = Set-AuthenticodeSignature -FilePath '{exe_path}' -Certificate $cert -TimestampServer 'http://timestamp.digicert.com' -HashAlgorithm SHA256 -ErrorAction SilentlyContinue; "
             f"if (-not ($res -and $res.SignerCertificate)) {{ Set-AuthenticodeSignature -FilePath '{exe_path}' -Certificate $cert -HashAlgorithm SHA256 | Out-Null }}"
         )
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, **_silent_kwargs())
         if res.returncode == 0:
             print(f"[SIGN OK] Successfully signed {exe_path} via Set-AuthenticodeSignature")
             return
