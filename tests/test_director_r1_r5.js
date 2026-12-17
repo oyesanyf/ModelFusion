@@ -32,6 +32,7 @@ const {
   releaseDirectorLock,
   sendHttpControlRequest,
   inspectTargetCapabilities,
+  computeAdaptiveTimeoutMultiplier,
   MCP_NON_STAGE6_TOOL_CATALOG,
   selectToolsForProgramAndSurface,
   normalizeCandidateFinding,
@@ -1155,7 +1156,7 @@ async function main() {
       const aiSel = selectToolsForProgramAndSurface({ handle: 'anthropic', ai_in_scope: true, bounty_max_usd: 50000 }, aiDir, installed);
       assert.strictEqual(aiSel.profile, 'ai_llm_mcp');
       const aiToolNames = aiSel.orderedTools.map((t) => t.tool);
-      assert.ok(aiToolNames.indexOf('run_all_arxiv_research_detectors') < aiToolNames.indexOf('mantis_scan_all'));
+      assert.ok(aiToolNames.indexOf('run_all_arxiv_research_detectors') < aiToolNames.indexOf('mantis_scan'));
       assert.ok(aiToolNames.includes('cisco_scan_mcp_server') && aiToolNames.includes('cisco_scan_agent_skill'));
 
       // 2. cloud_infra_go_rust (aws_vdp + go.mod + GHA)
@@ -3495,7 +3496,7 @@ print(json.dumps({
     assert.strictEqual(resTimeoutRecov.attempts, 2);
     assert.strictEqual(resTimeoutRecov.recovered, true);
     assert.strictEqual(att2Specs.length, 2);
-    assert.strictEqual(att2Specs[1].spec.timeoutMs, 72000);
+    assert.strictEqual(att2Specs[1].spec.timeoutMs, 81000);
     assert.strictEqual(att2Specs[1].spec.args.enable_llm_verify, false);
     assert.strictEqual(att2Specs[1].spec.args.embedded, true);
     assert.strictEqual(att2Specs[1].spec.lane, 'exec');
@@ -3647,6 +3648,46 @@ print(json.dumps({
     const abortElapsedMs = Date.now() - tAbortStart;
     assert.ok(abortErrCaught, 'Aborted retry must reject');
     assert.ok(abortElapsedMs < 500, `Abort during 10s retry backoff must exit promptly (<500ms), got ${abortElapsedMs}ms`);
+
+    // 2f. Retry-cap fix: 210000 -> 378000 on attempt 2, 525000 on attempt 3, plus max_duration_sec propagation
+    const ensAtt1 = buildRetryFallbackSpec(
+      { server: 'rfchunt', tool: 'run_ensemble_scan', args: { folder: '/repo' }, timeoutMs: 210000, lane: 'exec' },
+      1,
+      'timeout'
+    );
+    assert.strictEqual(ensAtt1.timeoutMs, 210000);
+    assert.strictEqual(ensAtt1.args.max_duration_sec, Math.floor((210000 / 1000) * 0.85));
+
+    const ensAtt2 = buildRetryFallbackSpec(
+      { server: 'rfchunt', tool: 'run_ensemble_scan', args: { folder: '/repo' }, timeoutMs: 210000, lane: 'exec' },
+      2,
+      'timeout'
+    );
+    assert.strictEqual(ensAtt2.timeoutMs, 378000, 'Attempt 2 must scale 210000 -> 378000 (not stay capped at 210000)');
+    assert.strictEqual(ensAtt2.args.max_duration_sec, Math.floor((378000 / 1000) * 0.85));
+
+    const ensAtt3 = buildRetryFallbackSpec(
+      { server: 'rfchunt', tool: 'run_ensemble_scan', args: { folder: '/repo' }, timeoutMs: 210000, lane: 'exec' },
+      3,
+      'timeout'
+    );
+    assert.strictEqual(ensAtt3.timeoutMs, 525000);
+    assert.strictEqual(ensAtt3.args.max_duration_sec, Math.floor((525000 / 1000) * 0.85));
+
+    for (const durTool of ['run_replicator_shield_scan', 'run_pqc_cbom_scan', 'run_semantic_boundary_audit']) {
+      const a2 = buildRetryFallbackSpec({ server: 'rfchunt', tool: durTool, args: { folder: '/repo' }, timeoutMs: 120000 }, 2, 'timeout');
+      assert.strictEqual(a2.timeoutMs, 216000);
+      assert.strictEqual(a2.args.max_duration_sec, Math.floor((216000 / 1000) * 0.85));
+    }
+
+    const mantisAtt2 = buildRetryFallbackSpec(
+      { server: 'rfchunt', tool: 'mantis_scan', args: { folder: '/repo', mode: 'deep', use_fusion: true }, timeoutMs: 180000 },
+      2,
+      'timeout'
+    );
+    assert.strictEqual(mantisAtt2.args.mode, 'fast');
+    assert.strictEqual(mantisAtt2.args.use_fusion, false);
+    assert.strictEqual(mantisAtt2.args.depth, 20);
   });
 
   await runTest('Retry.3: Stage 6 tool configs enforce CPU-safe flags and raised timeouts', async () => {
@@ -3677,23 +3718,39 @@ print(json.dumps({
       assert.strictEqual(stride.args.use_fusion, false);
       assert.strictEqual(stride.args.embedded, true);
 
-      const mantis = byTool.get('mantis_scan_all');
+      const mantis = byTool.get('mantis_scan');
       assert.ok(mantis && mantis.timeoutMs >= 180000);
+      assert.strictEqual(byTool.has('mantis_scan_all'), false, 'mantis_scan_all must not be scheduled in Stage 6');
       assert.strictEqual(mantis.args.use_fusion, false);
-      assert.strictEqual(mantis.args.enable_ensemble, false);
-      assert.strictEqual(mantis.args.enable_external_scanners, false);
-      assert.strictEqual(mantis.args.enable_pqc_cbom, false);
-      assert.strictEqual(mantis.args.enable_stride, false);
-      assert.strictEqual(mantis.args.enable_har_hunt, false);
-      assert.strictEqual(mantis.args.enable_pe_audit, false);
-      assert.strictEqual(mantis.args.artex_rounds, 0);
-      assert.strictEqual(mantis.args.mantis_mode, 'fast');
-      assert.strictEqual(mantis.args.authorized, false);
+      assert.strictEqual(mantis.args.mode, 'fast');
 
-      for (const tName of ['run_formal_verification', 'bb_lean_formal_verify', 'raptor_scan_project', 'rea_analyze_surface']) {
+      for (const tName of ['run_replicator_shield_scan', 'run_pqc_cbom_scan', 'run_semantic_boundary_audit']) {
+        const spec = byTool.get(tName);
+        assert.ok(spec && spec.timeoutMs >= 120000, `${tName} timeoutMs must be >= 120000`);
+      }
+      assert.ok(byTool.get('run_preflight_discovery').timeoutMs >= 90000);
+      for (const tName of ['run_formal_verification', 'rea_analyze_surface', 'run_all_arxiv_research_detectors', 'bb_gha_workflow_audit']) {
+        const spec = byTool.get(tName);
+        assert.ok(spec && spec.timeoutMs >= 150000, `${tName} timeoutMs must be >= 150000`);
+      }
+      assert.ok(byTool.get('artex_run_attack_chain').timeoutMs >= 180000);
+      for (const tName of ['bb_lean_formal_verify', 'raptor_scan_project']) {
         const spec = byTool.get(tName);
         assert.ok(spec && spec.timeoutMs >= 75000, `${tName} timeoutMs must be >= 75000`);
       }
+      const ensembleSpec = byTool.get('run_ensemble_scan');
+      assert.ok(ensembleSpec && ensembleSpec.timeoutMs >= 300000, 'run_ensemble_scan timeoutMs must be >= 300000');
+      assert.ok(Array.isArray(ensembleSpec.args.disabled_tools), 'run_ensemble_scan.args.disabled_tools must be populated');
+      for (const expectedDisabled of [
+        'mantis', 'raptor', 'pqc_cbom', 'replicator_shield', 'rea', 'semantic_boundaries',
+        'artex', 'formal_z3', 'formal_lean4', 'stride_threat_model', 'graphql_openapi_authz',
+        'js_bundle_delta', 'cisco_mcp_scanner', 'cisco_skill_scanner', 'agent_skill_auditor',
+        'crlf_conformance', 'harness2', 'rogue_ai_suite', 'rogue_ai_sim', 'replicator_harness',
+        'droid_llm_hunter',
+      ]) {
+        assert.ok(ensembleSpec.args.disabled_tools.includes(expectedDisabled), `disabled_tools missing ${expectedDisabled}`);
+      }
+      assert.strictEqual(ensembleSpec.args.disabled_tools.length, 21, 'disabled_tools must deduplicate to 21 adapter IDs');
 
       const ciscoMcp = byTool.get('cisco_scan_mcp_server');
       assert.strictEqual(ciscoMcp.args.mode, 'static');
@@ -3705,7 +3762,7 @@ print(json.dumps({
     }
   });
 
-  await runTest('R6.zero_skip: all 35 safe local tools routed per program with zero silent skips and full 131-tool manifest', async () => {
+  await runTest('R6.zero_skip: all 35 safe local tools routed per program with zero silent skips and full 136-tool manifest', async () => {
     const tmpDir = makeTempDir('director-r6-zeroskip-');
     try {
       const profiles = [
@@ -3727,7 +3784,7 @@ print(json.dumps({
         'run_harness2_security_audit',
         'run_pqc_cbom_scan',
         'generate_stride_threat_model',
-        'mantis_scan_all',
+        'mantis_scan',
         'run_formal_verification',
         'bb_lean_formal_verify',
         'run_preflight_discovery',
@@ -3840,7 +3897,21 @@ print(json.dumps({
       assert.strictEqual(extCh.length, 1);
       assert.strictEqual(extCh[0].source_tool, 'artex_run_attack_chain');
 
-      // Verify full 131-tool manifest parity against MCP schema directory if present
+      // Verify full 136-tool manifest parity (131+ on-disk schemas + 5 newer Stage 2/4/7 tools)
+      assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 136);
+      assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 100);
+      assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan_all'].category, 'alias_or_subset');
+      assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan'], undefined);
+      for (const newKey of [
+        'rfchunt-bugbounty.bb_hackerone_api',
+        'rfchunt-bugbounty.bb_synthesize_and_stage_drafts',
+        'rfchunt-bugbounty.bb_save_portal_drafts',
+        'rfchunt.save_portal_drafts',
+        'rfchunt-bugbounty.bb_package_poc_archive',
+      ]) {
+        assert.ok(Object.prototype.hasOwnProperty.call(MCP_NON_STAGE6_TOOL_CATALOG, newKey), `Missing ${newKey} in MCP_NON_STAGE6_TOOL_CATALOG`);
+        assert.ok(Object.prototype.hasOwnProperty.call(harSel.toolRoutingManifest, newKey), `Missing ${newKey} in toolRoutingManifest`);
+      }
       const mcpBase = path.join(os.homedir(), '.gemini', 'antigravity', 'mcp');
       if (fs.existsSync(path.join(mcpBase, 'rfchunt')) && fs.existsSync(path.join(mcpBase, 'rfchunt-bugbounty'))) {
         const expectedKeys = [];
@@ -3850,11 +3921,9 @@ print(json.dumps({
             expectedKeys.push(`${srv}.${f.slice(0, -5)}`);
           }
         }
-        assert.strictEqual(expectedKeys.length, 131, 'Expected 131 MCP JSON schemas on disk');
+        assert.ok(expectedKeys.length >= 131 && expectedKeys.length <= 136, `Expected 131..136 MCP JSON schemas on disk, got ${expectedKeys.length}`);
         const unaccounted = expectedKeys.filter((k) => !Object.prototype.hasOwnProperty.call(harSel.toolRoutingManifest, k));
         assert.deepStrictEqual(unaccounted, [], 'Every MCP tool must be accounted for in toolRoutingManifest');
-        assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 131);
-        assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 95);
       }
 
       // Verify Stage 6 records { installed: false } as status='not_installed' and NOT in mcpOkCount
@@ -3999,7 +4068,7 @@ print(json.dumps({
       assert.strictEqual(stateS6.details.merged_findings, undefined, 'director_state.json strips merged_findings');
       assert.strictEqual(stateS6.details.mcp_findings, undefined, 'director_state.json strips mcp_findings');
       assert.ok(latestS6.details.mcp_tool_results && Object.keys(latestS6.details.mcp_tool_results).length >= 35, 'director_latest.json retains full mcp_tool_results');
-      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 131, 'director_latest.json retains full tool_routing_manifest');
+      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 136, 'director_latest.json retains full 136-entry tool_routing_manifest');
       assert.ok(Array.isArray(latestS6.details.merged_findings) && latestS6.details.merged_findings.length > 0, 'director_latest.json retains merged_findings');
 
       // 2) Manual runOnce invokes post_ready_drafts + bb_save_portal_drafts (and 24/7 opt-in autoPostDrafts: true does too)
@@ -4050,6 +4119,82 @@ print(json.dumps({
       if (daemon247) await daemon247.dispose();
       if (daemonManual) await daemonManual.dispose();
       await new Promise((r) => cdpSrv.close(() => r()));
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('R6.adaptive_timeout: computeAdaptiveTimeoutMultiplier scales & clamps, inspectTargetCapabilities counts files, Stage 6 propagates max_duration_sec & disabled_tools', async () => {
+    const tmpDir = makeTempDir('director-adaptive-');
+    try {
+      const repoDir = path.join(tmpDir, 'repo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'a.js'), '1\n', 'utf8');
+      fs.writeFileSync(path.join(repoDir, 'b.py'), '2\n', 'utf8');
+      const caps = inspectTargetCapabilities(repoDir);
+      assert.strictEqual(caps.fileCount, 2);
+      assert.strictEqual(caps.fileCountCapped, false);
+
+      const disDry = await computeAdaptiveTimeoutMultiplier(repoDir, { fileCount: 2500, fileCountCapped: true }, { dryRun: true });
+      assert.strictEqual(disDry.multiplier, 1.0);
+      assert.strictEqual(disDry.reason, 'disabled');
+
+      const disFlag = await computeAdaptiveTimeoutMultiplier(repoDir, { fileCount: 2500 }, { disableAdaptiveTimeout: true });
+      assert.strictEqual(disFlag.multiplier, 1.0);
+      assert.strictEqual(disFlag.reason, 'disabled');
+
+      const ovValid = await computeAdaptiveTimeoutMultiplier(repoDir, caps, { timeoutMultiplier: 2.5 });
+      assert.strictEqual(ovValid.multiplier, 2.5);
+      const ovHigh = await computeAdaptiveTimeoutMultiplier(repoDir, caps, { timeoutMultiplier: 9.0 });
+      assert.strictEqual(ovHigh.multiplier, 4.0);
+      const ovLow = await computeAdaptiveTimeoutMultiplier(repoDir, caps, { timeoutMultiplier: 0.3 });
+      assert.strictEqual(ovLow.multiplier, 1.0);
+
+      const midFiles = await computeAdaptiveTimeoutMultiplier(repoDir, { fileCount: 800, fileCountCapped: false }, {});
+      assert.ok(midFiles.multiplier >= 1.5 && midFiles.multiplier <= 3.0, `Expected 1.5..3.0 for 800 files, got ${midFiles.multiplier}`);
+
+      const cappedFiles = await computeAdaptiveTimeoutMultiplier(repoDir, { fileCount: 2500, fileCountCapped: true }, {});
+      assert.ok(cappedFiles.multiplier >= 2.0 && cappedFiles.multiplier <= 3.0, `Expected 2.0..3.0 for capped files, got ${cappedFiles.multiplier}`);
+
+      const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+      fs.writeFileSync(
+        path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+        'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n',
+        'utf8'
+      );
+      const observedCalls = [];
+      const mockBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs, opts) => {
+          observedCalls.push({ toolName, toolArgs, timeoutMs: opts && opts.timeoutMs });
+          return { status: 'ok', findings: [] };
+        },
+      });
+      const daemon = new DirectorDaemon({
+        logDir: path.join(tmpDir, 'logs'),
+        rfchuntRoot: tmpRfc,
+        writeFiles: true,
+        bridge: mockBridge,
+      });
+      try {
+        const rep = await daemon.runOnce({
+          target: repoDir,
+          program: 'generic',
+          stages: ['ensemble_audit'],
+          timeoutMultiplier: 2.0,
+        });
+        const s6 = rep.stages_executed.find((s) => s.stage === 'ensemble_audit');
+        assert.strictEqual(s6.status, 'ok');
+        const ensCall = observedCalls.find((c) => c.toolName === 'run_ensemble_scan');
+        assert.ok(ensCall, 'run_ensemble_scan must be invoked');
+        assert.strictEqual(ensCall.timeoutMs, 600000, '300000 * 2.0 = 600000');
+        assert.strictEqual(ensCall.toolArgs.max_duration_sec, 510, 'Math.floor(600 * 0.85) = 510');
+        assert.ok(Array.isArray(ensCall.toolArgs.disabled_tools) && ensCall.toolArgs.disabled_tools.length === 21);
+        const repShieldCall = observedCalls.find((c) => c.toolName === 'run_replicator_shield_scan');
+        assert.strictEqual(repShieldCall.timeoutMs, 240000, '120000 * 2.0 = 240000');
+        assert.strictEqual(repShieldCall.toolArgs.max_duration_sec, Math.floor(240 * 0.85));
+      } finally {
+        await daemon.dispose();
+      }
+    } finally {
       removeDirSafe(tmpDir);
     }
   });
