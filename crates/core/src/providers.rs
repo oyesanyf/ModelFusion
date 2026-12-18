@@ -6,6 +6,28 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+fn should_disable_ollama_thinking(model_tag: &str, prompt: &str) -> bool {
+    let tl = model_tag.to_ascii_lowercase();
+    if tl.contains("deepseek-r1") {
+        return false;
+    }
+    let is_thinking_family = tl.contains("glm-4.7")
+        || tl.contains("glm4.7")
+        || tl.contains("glm-4")
+        || tl.contains("gemma-4")
+        || tl.contains("gemma4")
+        || tl.contains("qwen3");
+    if !is_thinking_family {
+        return false;
+    }
+    let pl = prompt.to_ascii_lowercase();
+    pl.contains("valid json")
+        || pl.contains("json array")
+        || pl.contains("json object")
+        || pl.contains("schema:")
+        || pl.contains("expert judge model")
+}
+
 /// Locate a Python script relative to the executable, searching up to 5 parent directories.
 fn find_script(relative_path: &str) -> String {
     // Search upward from the exe directory
@@ -746,7 +768,7 @@ impl HuggingFaceProvider {
             "content": prompt
         }));
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": ollama_model,
             "messages": messages,
             "stream": false,
@@ -756,6 +778,10 @@ impl HuggingFaceProvider {
                 "repeat_penalty": 1.15
             }
         });
+        if should_disable_ollama_thinking(&ollama_model, prompt) {
+            body["think"] = serde_json::json!(false);
+            body["format"] = serde_json::json!("json");
+        }
 
         let res = client.post(&url).json(&body).send().await?;
         if res.status().is_success() {
@@ -1126,9 +1152,14 @@ impl LLMProvider for LocalProvider {
             "stream": false,
             "options": {
                 "temperature": self.config.temperature,
+                "num_predict": self.config.max_tokens,
                 "repeat_penalty": 1.15
             }
         });
+        if should_disable_ollama_thinking(&model_to_use, &clean_prompt) {
+            body["think"] = serde_json::json!(false);
+            body["format"] = serde_json::json!("json");
+        }
 
         if !images.is_empty() {
             body["images"] = serde_json::json!(images);

@@ -21895,7 +21895,7 @@ public class ShortcutHelper {
                         Err(e) => format!("{{\"error\":\"{}\"}}", e),
                     }
                 }
-                "/orchestrate" => {
+                "/orchestrate" | "/api/orchestrate" => {
                     let mut prompt = request_json["prompt"].as_str().or_else(|| request_json["task"].as_str()).unwrap_or("").to_string();
                     let images_opt = request_json.get("images").and_then(|v| v.as_array());
                     let mut strategy = request_json["selection_strategy"].as_str().unwrap_or("multi_objective").to_string();
@@ -24760,7 +24760,8 @@ sequenceDiagram
                         }
 
                         // Query the small model router for dynamic orchestration decision
-                        if !openvino && !gpu && !cpu && !ollama {
+                        let explicit_fusion_opt = request_json.get("fusion").and_then(|v| v.as_bool());
+                        if !openvino && !gpu && !cpu && !ollama && model_override.is_none() && explicit_fusion_opt != Some(false) {
                             if let Some(decision) = llm_route(&prompt).await {
                                 eprintln!("🎯 [SERVER] LLM Router decision: fusion={}, strategy={}, use_gpu={}, use_cpu={}, task={}",
                                     decision.fusion, decision.selection_strategy, decision.use_gpu, decision.use_cpu, decision.detected_task);
@@ -24797,7 +24798,9 @@ sequenceDiagram
 
                         // Classify prompt to see if fusion is actually needed:
                         // If fusion is true or is_complex is true (or when not explicitly set to false), route to fusion engine!
-                        let prompt_needs_fusion = if is_explicit_false && !is_complex {
+                        let prompt_needs_fusion = if explicit_fusion_in_json == Some(false) || fusion_models <= 1 {
+                            false
+                        } else if is_explicit_false && !is_complex {
                             false
                         } else {
                             fusion || is_complex || modelfusion_core::fusion_engine::classify_prompt(&clean_prompt)

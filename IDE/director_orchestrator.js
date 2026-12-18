@@ -3463,11 +3463,15 @@ class DirectorDaemon {
         childEnv.RFCHUNT_AUTO_INSTALL_TOOLS = '0';
       }
       if (label !== 'autoprovision' && ((os.cpus() || []).length || 4) <= 8) {
+        const freeGb = (typeof os.freemem === 'function' ? os.freemem() : 0) / (1024 ** 3);
+        const defaultCpuModel = freeGb >= 22
+          ? 'huihui_ai/glm-4.7-flash-abliterated:latest'
+          : 'huihui_ai/foundation-sec-abliterated:8b';
         if (childEnv.OLLAMA_MODEL === undefined) {
-          childEnv.OLLAMA_MODEL = 'huihui_ai/foundation-sec-abliterated:8b';
+          childEnv.OLLAMA_MODEL = defaultCpuModel;
         }
         if (childEnv.RFCHUNT_OLLAMA_MODEL === undefined) {
-          childEnv.RFCHUNT_OLLAMA_MODEL = 'huihui_ai/foundation-sec-abliterated:8b';
+          childEnv.RFCHUNT_OLLAMA_MODEL = defaultCpuModel;
         }
         if (childEnv.RFCHUNT_DISABLE_FUSION === undefined) {
           childEnv.RFCHUNT_DISABLE_FUSION = '1';
