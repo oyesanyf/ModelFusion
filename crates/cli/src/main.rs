@@ -21991,7 +21991,9 @@ public class ShortcutHelper {
                     let chunk_tokens = request_json.get("chunk_tokens").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(4096);
                     let max_loops = request_json.get("max_loops").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(32);
 
-                    if slash_enabled {
+                    let allow_slash_commands = slash_enabled
+                        && request_json.get("slash_commands").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if allow_slash_commands {
                         // Parse slash commands from incoming prompt
                         parse_slash_commands_in_prompt(&mut prompt, &mut gpu, &mut cpu, &mut openvino, &mut fusion);
                     }
@@ -22362,7 +22364,7 @@ public class ShortcutHelper {
                         }
                     }
 
-                        if !matched_cmds.is_empty() {
+                        if allow_slash_commands && !matched_cmds.is_empty() {
                             eprintln!("[SERVER] ⚡ Multi-Thread Interception: Spawning {} concurrent command thread(s) for {:?}", matched_cmds.len(), matched_cmds);
                             let db_path_arc = std::sync::Arc::new(db_path_clone.clone());
                             let prompt_arc = std::sync::Arc::new(prompt.clone());
@@ -24223,8 +24225,10 @@ sequenceDiagram
                         // Extract actual user message to check complexity.
                         // Always strip system XML blocks (attachments, environment info, memory, etc.)
                         // to isolate the actual query typed by the user.
-                        let user_msg_for_check = {
+                        let user_msg_for_check = if allow_slash_commands {
                             extract_latest_user_query(&prompt)
+                        } else {
+                            prompt.clone()
                         };
 
                         let lower = user_msg_for_check.to_lowercase();
@@ -24308,7 +24312,11 @@ sequenceDiagram
                             is_complex = false;
                         }
 
-                        let (enriched_msg, attached_applied) = enrich_prompt_with_attached_context(&prompt, &user_msg_for_check);
+                        let (enriched_msg, attached_applied) = if allow_slash_commands {
+                            enrich_prompt_with_attached_context(&prompt, &user_msg_for_check)
+                        } else {
+                            (user_msg_for_check.clone(), false)
+                        };
                         let user_msg = enriched_msg.clone();
                         let clean_prompt = enriched_msg;
                         if attached_applied {
@@ -24324,22 +24332,26 @@ sequenceDiagram
                             eprintln!("[SERVER] 🔥🪿🛡️ Default Coding & Fusion Stack Active: Recursive Flint (flint:latest 40B-A2.5B MoE) + Block Goose Agent + RAPTOR Security Guard");
                         }
 
-                        if let Some((is_search_only, topic)) = detect_natural_language_research(&user_msg_for_check) {
-                            eprintln!("[SERVER] 🌐 Intercepted natural language web & arXiv research request: is_search={}, topic={:?}", is_search_only, topic);
-                            if is_search_only {
-                                return modelfusion_core::run_web_search_only(&topic, 6).await
-                                    .map(|res| format!("🔍 **Live Web Search**\n\n{}", res))
-                                    .unwrap_or_else(|e| format!("⚠️ Web search error: {}", e));
-                            } else {
-                                return modelfusion_core::run_deep_research(&topic, 8, model_override.as_deref()).await
-                                    .map(|rep| format!("🌐 **Deep Web & arXiv Research Agent**\n\n{}", rep))
-                                    .unwrap_or_else(|e| format!("⚠️ Research agent error: {}", e));
+                        if allow_slash_commands {
+                            if let Some((is_search_only, topic)) = detect_natural_language_research(&user_msg_for_check) {
+                                eprintln!("[SERVER] 🌐 Intercepted natural language web & arXiv research request: is_search={}, topic={:?}", is_search_only, topic);
+                                if is_search_only {
+                                    return modelfusion_core::run_web_search_only(&topic, 6).await
+                                        .map(|res| format!("🔍 **Live Web Search**\n\n{}", res))
+                                        .unwrap_or_else(|e| format!("⚠️ Web search error: {}", e));
+                                } else {
+                                    return modelfusion_core::run_deep_research(&topic, 8, model_override.as_deref()).await
+                                        .map(|rep| format!("🌐 **Deep Web & arXiv Research Agent**\n\n{}", rep))
+                                        .unwrap_or_else(|e| format!("⚠️ Research agent error: {}", e));
+                                }
                             }
                         }
 
-                        if let Some((target_file, instruction)) = detect_createfile_intent(&user_msg_for_check) {
-                            eprintln!("[SERVER] 📄 Intercepted natural language file creation request: target={:?}", target_file);
-                            return execute_createfile(&target_file, &instruction, &prompt).await;
+                        if allow_slash_commands {
+                            if let Some((target_file, instruction)) = detect_createfile_intent(&user_msg_for_check) {
+                                eprintln!("[SERVER] 📄 Intercepted natural language file creation request: target={:?}", target_file);
+                                return execute_createfile(&target_file, &instruction, &prompt).await;
+                            }
                         }
 
                         let mut _heavy_permit = None;
@@ -24388,15 +24400,40 @@ sequenceDiagram
                                 && !lower.contains("review")
                                 && !lower.contains("explain");
 
-                            // Scale num_predict for long-form comprehensive responses by default, or focused 4096 tokens for direct code creation
+                            // Honor explicit caller max_tokens/temperature/system/format/think when supplied;
+                            // otherwise scale num_predict for long-form comprehensive responses by default.
                             let user_len = user_msg.len();
-                            let num_predict: u32 = if is_code_creation_query {
+                            let default_num_predict: u32 = if is_code_creation_query {
                                 4096
                             } else if user_len < 500 {
                                 8192
                             } else {
                                 12288
                             };
+                            let num_predict: u32 = request_json
+                                .get("max_tokens")
+                                .and_then(|v| v.as_u64())
+                                .map(|v| (v.min(32768) as u32).max(16))
+                                .unwrap_or(default_num_predict);
+                            let req_system_override = request_json
+                                .get("system")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty());
+                            let req_format_json = request_json
+                                .get("format")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.eq_ignore_ascii_case("json"))
+                                .unwrap_or(false)
+                                || modelfusion_core::providers::prompt_requests_json(&user_msg)
+                                || req_system_override
+                                    .map(modelfusion_core::providers::prompt_requests_json)
+                                    .unwrap_or(false);
+                            let req_think_opt = request_json.get("think").and_then(|v| v.as_bool());
+                            let disable_think = req_think_opt == Some(false)
+                                || (req_think_opt.is_none()
+                                    && req_format_json
+                                    && modelfusion_core::providers::is_thinking_ollama_model(ollama_model));
 
                             // IMPORTANT: The no-code guard below is appended to EVERY non-coding
                             // system prompt. This prevents the LLM from generating unsolicited
@@ -24405,7 +24442,11 @@ sequenceDiagram
                             const NO_CODE_GUARD: &str = " Do NOT generate, write, or suggest any code, code blocks, or programming examples unless the user explicitly asks for code.";
                             const LONG_FORM_DIRECTIVE: &str = " MANDATORY LONG-FORM COMPREHENSIVE RESPONSE RULE: Always provide a very long, exhaustive, deeply detailed, multi-section response (800 to 2,000+ words) with structured Markdown headings (###), thorough multi-paragraph explanations, foundational concepts, step-by-step reasoning, concrete real-world examples, edge cases, and practical takeaways. Never give brief or one-paragraph replies.";
 
-                            let fast_sys = if is_coding_query {
+                            let fast_sys = if let Some(sys_override) = req_system_override {
+                                sys_override.to_string()
+                            } else if req_format_json {
+                                "You are a precise JSON-only assistant. Return strictly valid JSON matching the requested schema without markdown prose or commentary.".to_string()
+                            } else if is_coding_query {
                                 if is_code_creation_query {
                                     "You are HugOS AI powered by Recursive Flint (RecursiveSI/flint 40B-A2.5B MoE), Block Goose Autonomous Developer Agent, and RAPTOR Security Guard. CRITICAL RULE: Fulfill the USER REQUEST directly. Output the complete, working, compilable, production-ready source code inside a markdown fenced code block (e.g. ```java ... ```) so Block Goose can write it directly to the file and allow saving. NEVER output generic code-review meta-commentary such as 'The code snippet provided is well-structured' or 'aligns with best practices'.".to_string()
                                 } else if lower_user.contains("review") || prompt.contains("Senior Code Reviewer") {
@@ -24529,8 +24570,9 @@ sequenceDiagram
                                 user_msg_val
                             ]);
 
-                            // Dynamic temperature: low for facts, higher for creative
-                            let temperature: f32 = if fast_sys.contains("history") || fast_sys.contains("geography")
+                            // Dynamic temperature: honor explicit request temperature, else low for facts/JSON, higher for creative
+                            let default_temperature: f32 = if req_format_json
+                                || fast_sys.contains("history") || fast_sys.contains("geography")
                                 || fast_sys.contains("science") || fast_sys.contains("math")
                                 || fast_sys.contains("health") || fast_sys.contains("finance")
                                 || fast_sys.contains("tutor") || fast_sys.contains("helpful") {
@@ -24540,8 +24582,13 @@ sequenceDiagram
                             } else {
                                 0.5  // Balanced
                             };
+                            let temperature: f32 = request_json
+                                .get("temperature")
+                                .and_then(|v| v.as_f64())
+                                .map(|v| (v as f32).clamp(0.0, 2.0))
+                                .unwrap_or(default_temperature);
 
-                            let body = serde_json::json!({
+                            let mut body = serde_json::json!({
                                 "model": ollama_model,
                                 "messages": messages,
                                 "stream": false,
@@ -24551,10 +24598,16 @@ sequenceDiagram
                                     "num_ctx": select_context_window_for_model(ollama_model)
                                 }
                             });
+                            if disable_think {
+                                body["think"] = serde_json::json!(false);
+                            }
+                            if req_format_json {
+                                body["format"] = serde_json::json!("json");
+                            }
 
-                            eprintln!("[SERVER] ⚡ Ollama fast path: model={}, user_len={}, sys_len={}, num_predict={}", 
+                            eprintln!("[SERVER] ⚡ Ollama fast path: model={}, user_len={}, sys_len={}, num_predict={}, think_off={}, json_fmt={}", 
                                 ollama_model, user_msg.len(), 
-                                fast_sys.len(), num_predict);
+                                fast_sys.len(), num_predict, disable_think, req_format_json);
 
                             let token_processing_time = user_msg.len() as u64 / 40;
                             let generation_time = num_predict as u64 / 10;
@@ -24580,7 +24633,7 @@ sequenceDiagram
                                 let actual_loops = max_loops.min(64).min((target_tokens + chunk_tokens - 1) / chunk_tokens);
 
                                 for turn in 0..actual_loops {
-                                    let turn_body = serde_json::json!({
+                                    let mut turn_body = serde_json::json!({
                                         "model": ollama_model,
                                         "messages": loop_messages,
                                         "stream": false,
@@ -24590,6 +24643,12 @@ sequenceDiagram
                                             "num_ctx": select_context_window_for_model(ollama_model)
                                         }
                                     });
+                                    if disable_think {
+                                        turn_body["think"] = serde_json::json!(false);
+                                    }
+                                    if req_format_json {
+                                        turn_body["format"] = serde_json::json!("json");
+                                    }
 
                                     match client.post(&url).json(&turn_body).send().await {
                                         Ok(res) if res.status().is_success() => {
@@ -24698,7 +24757,7 @@ sequenceDiagram
 
                                     // Safety net: for non-coding queries, strip any code blocks
                                     // the model may have generated despite the NO_CODE_GUARD instruction.
-                                    if !is_coding_query && content.contains("```") {
+                                    if !is_coding_query && !req_format_json && req_system_override.is_none() && content.contains("```") {
                                         eprintln!("[SERVER] 🧹 Stripping unsolicited code blocks from Q&A response");
                                         let mut result = String::new();
                                         let mut in_code_block = false;
@@ -30200,7 +30259,7 @@ public class Pr {
 
         #[cfg(windows)]
         {
-            let output = hidden_std_command("powershell")
+            let output = super::hidden_std_command("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-ItemProperty -Path 'HKCU:\\Environment' -Name 'GEMINI_API_KEY' -ErrorAction SilentlyContinue).GEMINI_API_KEY"])
                 .output();
             if let Ok(out) = output {

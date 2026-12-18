@@ -15,14 +15,15 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', line_buffering=True)
 
-SOURCE_EXT = r"D:\harfile\ModelFusion\IDE\vscode\extensions\copilot\dist\extension.js"
-SOURCE_AVO = r"D:\harfile\ModelFusion\IDE\vscode\extensions\copilot\avo"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SOURCE_EXT = os.path.join(SCRIPT_DIR, r"vscode\extensions\copilot\dist\extension.js")
+SOURCE_AVO = os.path.join(SCRIPT_DIR, r"vscode\extensions\copilot\avo")
 
 # Guard: Ensure SOURCE_EXT is valid and non-empty. If missing or 0 bytes, fallback/recover.
 if not os.path.isfile(SOURCE_EXT) or os.path.getsize(SOURCE_EXT) == 0:
     for _cand in [
-        r"D:\harfile\ModelFusion\IDE\VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js",
-        r"D:\harfile\ModelFusion\IDE\VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js",
+        os.path.join(SCRIPT_DIR, r"VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js"),
+        os.path.join(SCRIPT_DIR, r"VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js"),
         os.path.join(os.environ.get('LOCALAPPDATA', ''), r"HugOS IDE\resources\app\extensions\copilot\dist\extension.js"),
     ]:
         if os.path.isfile(_cand) and os.path.getsize(_cand) > 1000000:
@@ -39,12 +40,10 @@ target_files = [
     r"C:\Users\oyesanyf\AppData\Local\HugOS IDE\resources\app\extensions\copilot\dist\extension.js",
     r"C:\Users\oyesa\AppData\Local\HugOS IDE\7e7950df89\resources\app\extensions\copilot\dist\extension.js",
     r"C:\Users\oyesa\AppData\Local\HugOS IDE\resources\app\extensions\copilot\dist\extension.js",
-    r"D:\harfile\ModelFusion\IDE\VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js",
-    r"D:\harfile\ModelFusion\IDE\VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js",
-    r"d:\harfile\ModelFusion\IDE\VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js",
-    r"d:\harfile\ModelFusion\IDE\VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js",
-    r"d:\harfile\ModelFusion\IDE\vscode\extensions\copilot\dist\extension.js",
-    r"d:\harfile\ModelFusion\IDE\vscode\.build\extensions\copilot\dist\extension.js"
+    os.path.join(SCRIPT_DIR, r"VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js"),
+    os.path.join(SCRIPT_DIR, r"VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js"),
+    os.path.join(SCRIPT_DIR, r"vscode\extensions\copilot\dist\extension.js"),
+    os.path.join(SCRIPT_DIR, r"vscode\.build\extensions\copilot\dist\extension.js"),
 ]
 
 # Standard unminified block
@@ -991,6 +990,66 @@ def patch_healthcheck_watchdog(content, file_path):
             content = content.replace("      _startWatcher() {", watchdog_methods + "      _startWatcher() {", 1)
             patched = True
             print(f"  [OK] Injected watchdog methods into ModelFusionLMProvider in {file_path}")
+    else:
+        # Upgrade already-patched bundles from 2000ms unguarded Ollama probe to 5000ms + olSettled
+        legacy_ol_block = (
+            "        // 2. Probe Ollama on Port 11434 (/api/tags)\n"
+            "        try {\n"
+            "          const reqOl = http4.get(\"http://127.0.0.1:11434/api/tags\", { timeout: 2000 }, (res) => {\n"
+            "            if (res.statusCode === 200) {\n"
+            "              if (this._ollamaFailures > 0) {\n"
+            "                this._outputChannel.appendLine(\"[Watchdog] \\u2705 Ollama Engine (port 11434) is online and healthy.\");\n"
+            "                this._logService.info(\"ModelFusionProvider [Watchdog]: Ollama engine recovered.\");\n"
+            "              }\n"
+            "              this._ollamaFailures = 0;\n"
+            "            } else {\n"
+            "              this._handleOllamaFailure(`HTTP status ${res.statusCode}`);\n"
+            "            }\n"
+            "          });\n"
+            "          reqOl.on(\"error\", (err2) => {\n"
+            "            this._handleOllamaFailure(err2.message);\n"
+            "          });\n"
+            "          reqOl.on(\"timeout\", () => {\n"
+            "            reqOl.destroy();\n"
+            "            this._handleOllamaFailure(\"Probe timed out (>2000ms)\");\n"
+            "          });\n"
+            "        } catch (e4) {"
+        )
+        upgraded_ol_block = (
+            "        // 2. Probe Ollama on Port 11434 (/api/tags)\n"
+            "        try {\n"
+            "          let olSettled = false;\n"
+            "          const reqOl = http4.get(\"http://127.0.0.1:11434/api/tags\", { timeout: 5000 }, (res) => {\n"
+            "            if (olSettled) { res.resume(); return; }\n"
+            "            olSettled = true;\n"
+            "            if (res.statusCode === 200) {\n"
+            "              if (this._ollamaFailures > 0) {\n"
+            "                this._outputChannel.appendLine(\"[Watchdog] \\u2705 Ollama Engine (port 11434) is online and healthy.\");\n"
+            "                this._logService.info(\"ModelFusionProvider [Watchdog]: Ollama engine recovered.\");\n"
+            "              }\n"
+            "              this._ollamaFailures = 0;\n"
+            "            } else {\n"
+            "              this._handleOllamaFailure(`HTTP status ${res.statusCode}`);\n"
+            "            }\n"
+            "            res.resume();\n"
+            "          });\n"
+            "          reqOl.on(\"error\", (err2) => {\n"
+            "            if (olSettled) return;\n"
+            "            olSettled = true;\n"
+            "            this._handleOllamaFailure(err2.message);\n"
+            "          });\n"
+            "          reqOl.on(\"timeout\", () => {\n"
+            "            if (olSettled) return;\n"
+            "            olSettled = true;\n"
+            "            reqOl.destroy();\n"
+            "            this._handleOllamaFailure(\"Probe timed out (>5000ms)\");\n"
+            "          });\n"
+            "        } catch (e4) {"
+        )
+        if legacy_ol_block in content:
+            content = content.replace(legacy_ol_block, upgraded_ol_block, 1)
+            patched = True
+            print(f"  [OK] Upgraded existing Ollama watchdog probe (5000ms + olSettled) in {file_path}")
 
     # 4. Watchdog configuration listener
     if 'affectsConfiguration("hugos.modelfusion.watchdog")' not in content:
@@ -1438,8 +1497,8 @@ def sync_targets(targets):
     global SOURCE_EXT
     if not os.path.exists(SOURCE_EXT) or os.path.getsize(SOURCE_EXT) == 0:
         for _cand in [
-            r"D:\harfile\ModelFusion\IDE\VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js",
-            r"D:\harfile\ModelFusion\IDE\VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js",
+            os.path.join(SCRIPT_DIR, r"VSCode-win32-x64\resources\app\extensions\copilot\dist\extension.js"),
+            os.path.join(SCRIPT_DIR, r"VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot\dist\extension.js"),
             os.path.join(os.environ.get('LOCALAPPDATA', ''), r"HugOS IDE\resources\app\extensions\copilot\dist\extension.js"),
         ]:
             if os.path.isfile(_cand) and os.path.getsize(_cand) > 1000000:

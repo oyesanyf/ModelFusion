@@ -2109,12 +2109,13 @@ async function startHunt247Daemon(options = {}) {
   });
   const modelFlagIdx = argv.indexOf('--model');
   const chosenModel = (modelFlagIdx >= 0 && modelFlagIdx + 1 < argv.length) ? String(argv[modelFlagIdx + 1] || '').trim() : '';
+  const explicitModel = Boolean(options.model && String(options.model).trim());
   if (((os.cpus() || []).length || 4) <= 8) {
-    if (huntEnv.RFCHUNT_DISABLE_FUSION === undefined) huntEnv.RFCHUNT_DISABLE_FUSION = '1';
-    if (huntEnv.USE_MODEL_FUSION === undefined) huntEnv.USE_MODEL_FUSION = '0';
+    if (!String(huntEnv.RFCHUNT_DISABLE_FUSION || '').trim()) huntEnv.RFCHUNT_DISABLE_FUSION = '1';
+    if (!String(huntEnv.USE_MODEL_FUSION || '').trim()) huntEnv.USE_MODEL_FUSION = '0';
     if (chosenModel) {
-      if (huntEnv.RFCHUNT_OLLAMA_MODEL === undefined) huntEnv.RFCHUNT_OLLAMA_MODEL = chosenModel;
-      if (huntEnv.OLLAMA_MODEL === undefined) huntEnv.OLLAMA_MODEL = chosenModel;
+      if (explicitModel || !String(huntEnv.RFCHUNT_OLLAMA_MODEL || '').trim()) huntEnv.RFCHUNT_OLLAMA_MODEL = chosenModel;
+      if (explicitModel || !String(huntEnv.OLLAMA_MODEL || '').trim()) huntEnv.OLLAMA_MODEL = chosenModel;
     }
   }
   const child = spawn(pythonExe, argv, {
