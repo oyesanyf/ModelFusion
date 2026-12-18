@@ -25,6 +25,20 @@
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1"
       }
+    },
+    "raptor": {
+      "type": "stdio",
+      "command": "C:\\Python314\\python.exe",
+      "args": [
+        "C:\\harfile\\rfchunt\\raptor_mcp_server.py",
+        "--db",
+        "C:\\harfile\\rfchunt\\terminator.db"
+      ],
+      "env": {
+        "PYTHONPATH": "C:\\harfile\\rfchunt",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+      }
     }
   }
 }
