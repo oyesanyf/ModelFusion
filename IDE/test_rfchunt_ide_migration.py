@@ -41,6 +41,8 @@ def test_workbench_mcp_registry_patches() -> None:
     assert changed_u is True
     assert "d.id.endsWith('.rfchunt')" in out_u
     assert "d.label==='rfchunt-bugbounty'" in out_u
+    assert "d.id.endsWith('.raptor')" in out_u
+    assert "d.label==='raptor'" in out_u
     # Idempotent
     out_u2, changed_u2 = p.patch_workbench_mcp_registry_content(out_u)
     assert changed_u2 is False and out_u2 == out_u
@@ -51,7 +53,25 @@ def test_workbench_mcp_registry_patches() -> None:
     assert changed_m is True
     assert 't.id.endsWith(".rfchunt")' in out_m
     assert 't.label==="rfchunt-bugbounty"' in out_m
-    print("  [PASS] Workbench mcpRegistry allowlist patches (unminified + minified + idempotent)")
+    assert 't.id.endsWith(".raptor")' in out_m
+    assert 't.label==="raptor"' in out_m
+
+    # Upgrade from 2-server (.rfchunt + rfchunt-bugbounty) workbench
+    legacy_wb = (
+        'function r(e){return e.filter(t=>t.id.endsWith(".modelfusion")||t.label==="modelfusion"'
+        '||t.id.endsWith(".rfchunt")||t.id.includes(".rfchunt")||t.label==="rfchunt"'
+        '||t.id.endsWith(".rfchunt-bugbounty")||t.id.includes(".rfchunt-bugbounty")||t.label==="rfchunt-bugbounty")}'
+    )
+    up_wb, up_chg = p.patch_workbench_mcp_registry_content(legacy_wb)
+    assert up_chg is True
+    assert 't.id.endsWith(".raptor")' in up_wb
+    assert 't.label==="raptor"' in up_wb
+    up_wb2, up_chg2 = p.patch_workbench_mcp_registry_content(up_wb)
+    assert up_chg2 is False and up_wb2 == up_wb
+    print("  [PASS] Workbench mcpRegistry allowlist patches (unminified + minified + upgrade + idempotent)")
+
+
+test_workbench_mcp_registry_patch = test_workbench_mcp_registry_patches
 
 
 def test_extension_and_package_and_mcp_json_patches() -> None:
@@ -98,11 +118,14 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert (ext_dir / "dist" / "director_log_router.js").is_file()
 
         patched_ext_js = (ext_dir / "dist" / "extension.js").read_text(encoding="utf-8")
+        assert "raptor_mcp_server.py" in patched_ext_js
         assert 'createChatParticipant("hugos.rfchunt"' in patched_ext_js
         assert 'createChatParticipant("hugos.hackerone"' in patched_ext_js
         assert 'createChatParticipant("hugos.hunt247"' in patched_ext_js
         assert 'createChatParticipant("hugos.director"' in patched_ext_js
+        assert 'createChatParticipant("hugos.raptor"' in patched_ext_js
         assert 'createChatParticipant("hugos.help"' in patched_ext_js
+        assert "runRaptorChatCommandAsync" in patched_ext_js
         assert 'createOutputChannel("HugOS Hunt247")' not in patched_ext_js
         assert "HugOS Hunt247 Live" not in patched_ext_js
         assert "director_log_router.js" in patched_ext_js
@@ -136,7 +159,7 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         patched_3, chg_3 = p.patch_extension_mcp_provider_content(patched_2, Path(r"c:\harfile\rfchunt"))
         assert chg_3 is False and patched_3 == patched_2
 
-        # Verify upgrading an older 4-participant extension.js adds hugos.help without duplicating registration block
+        # Verify upgrading an older 4-participant extension.js adds hugos.raptor + hugos.help without duplicating registration block
         legacy_4_part = patched_2.replace(
             '            import_vscode41.chat.createChatParticipant("hugos.help", _makeRfHandler("help"));\n',
             "",
@@ -144,8 +167,41 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert 'createChatParticipant("hugos.help"' not in legacy_4_part
         upgraded_5, chg_up = p.patch_extension_mcp_provider_content(legacy_4_part, Path(r"c:\harfile\rfchunt"))
         assert chg_up is True
+        assert 'createChatParticipant("hugos.raptor"' in upgraded_5
         assert 'createChatParticipant("hugos.help"' in upgraded_5
         assert upgraded_5.count("globalThis.__hugosRfcHuntParticipantsRegistered = true;") == 1
+
+        # Verify upgrading a real 5-participant extension.js (with rfchunt-bugbounty but without raptor_mcp_server.py / hugos.raptor)
+        legacy_5_ext = (
+            'const serverDef = new vscode90.McpStdioServerDefinition("ModelFusion", cliPath, []);\n'
+            'const _hugosMcpDefs = [serverDef];\n'
+            'try {\n'
+            '            if (_fsRf.existsSync(_rfRoot + "\\\\bugbounty_mcp_server.py")) {\n'
+            '              _hugosMcpDefs.push(new vscode90.McpStdioServerDefinition("rfchunt-bugbounty", _rfPy, [_rfRoot + "\\\\bugbounty_mcp_server.py"], _rfEnv, "1.0.0"));\n'
+            '            }\n'
+            '            const _apScript = _rfRoot + "\\\\autoprovision.py";\n'
+            '            const _apLockPath = _rfRoot + "\\\\tools\\\\.autoprovision.lock"; // --json-stream\n'
+            '} catch (_rfErr) {}\n'
+            'this.disposable = import_vscode41.lm.registerMcpServerDefinitionProvider("modelfusion", provider);\n'
+            '        try {\n'
+            '          if (!globalThis.__hugosRfcHuntParticipantsRegistered) {\n'
+            '            globalThis.__hugosRfcHuntParticipantsRegistered = true;\n'
+            '            import_vscode41.chat.createChatParticipant("hugos.rfchunt", _makeRfHandler("rfchunt"));\n'
+            '            import_vscode41.chat.createChatParticipant("hugos.hackerone", _makeRfHandler("hackerone"));\n'
+            '            import_vscode41.chat.createChatParticipant("hugos.hunt247", _makeRfHandler("hunt247"));\n'
+            '            import_vscode41.chat.createChatParticipant("hugos.director", _makeRfHandler("director"));\n'
+            '            import_vscode41.chat.createChatParticipant("hugos.help", _makeRfHandler("help"));\n'
+            '          }\n'
+            '        } catch (_rfPartErr) {}\n'
+        )
+        up_6, up_6_chg = p.patch_extension_mcp_provider_content(legacy_5_ext, Path(r"c:\harfile\rfchunt"))
+        assert up_6_chg is True
+        assert "raptor_mcp_server.py" in up_6
+        assert 'new vscode90.McpStdioServerDefinition("raptor"' in up_6
+        assert 'createChatParticipant("hugos.raptor"' in up_6
+        assert up_6.count("globalThis.__hugosRfcHuntParticipantsRegistered = true;") == 1
+        up_6_idem, up_6_idem_chg = p.patch_extension_mcp_provider_content(up_6, Path(r"c:\harfile\rfchunt"))
+        assert up_6_idem_chg is False and up_6_idem == up_6
 
         # Verify deprecated /schedule, /unschedule, /247 (on director), and submit_approved_draft are stripped
         pkg_with_deprecated = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
@@ -167,15 +223,23 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         pkg_after = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
         p_names = {x["name"] for x in pkg_after["contributes"]["chatParticipants"]}
         p_ids = {x.get("id") for x in pkg_after["contributes"]["chatParticipants"]}
-        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names and "director" in p_names and "help" in p_names
-        assert "hugos.hunt247" in p_ids and "hugos.director" in p_ids and "hugos.help" in p_ids
+        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names and "director" in p_names and "raptor" in p_names and "help" in p_names
+        assert "hugos.hunt247" in p_ids and "hugos.director" in p_ids and "hugos.raptor" in p_ids and "hugos.help" in p_ids
         help_cmds = {
             c["name"]
             for x in pkg_after["contributes"]["chatParticipants"]
             if x.get("id") == "hugos.help"
             for c in x.get("commands", [])
         }
-        assert help_cmds == {"all", "hunt247", "director", "rfchunt", "hackerone", "agent", "cli", "shortcuts"}, f"Unexpected hugos.help commands: {help_cmds}"
+        assert help_cmds == {"all", "hunt247", "director", "rfchunt", "raptor", "hackerone", "agent", "cli", "shortcuts"}, f"Unexpected hugos.help commands: {help_cmds}"
+        raptor_part = [x for x in pkg_after["contributes"]["chatParticipants"] if x.get("id") == "hugos.raptor"]
+        assert len(raptor_part) == 1 and raptor_part[0].get("name") == "raptor"
+        raptor_cmds = {c["name"] for c in raptor_part[0].get("commands", [])}
+        expected_raptor_cmds = {
+            "url", "folder", "host", "scan", "all", "agentic", "codeql", "sca",
+            "crypto", "openant", "analyze", "binary", "describe", "doctor", "status", "findings",
+        }
+        assert raptor_cmds == expected_raptor_cmds and len(raptor_part[0].get("commands", [])) == 16, f"Unexpected hugos.raptor commands: {raptor_cmds}"
         for pid in ("hugos.hackerone", "hugos.hunt247", "hugos.rfchunt"):
             pcmds = {
                 c["name"]
@@ -220,7 +284,8 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         mcp_cfg = Path(td) / "User" / "mcp.json"
         assert p.ensure_ide_user_mcp_json(mcp_cfg, Path(r"c:\harfile\rfchunt")) is True
         cfg_data = json.loads(mcp_cfg.read_text(encoding="utf-8"))
-        assert "rfchunt" in cfg_data["servers"] and "rfchunt-bugbounty" in cfg_data["servers"]
+        assert "rfchunt" in cfg_data["servers"] and "rfchunt-bugbounty" in cfg_data["servers"] and "raptor" in cfg_data["servers"]
+        assert "raptor_mcp_server.py" in cfg_data["servers"]["raptor"]["args"][0]
         print("  [PASS] Full IDE tree patching (workbench, extension.js, package.json, bridge, mcp.json) + node --check")
 
 

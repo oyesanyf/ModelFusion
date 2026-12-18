@@ -87,17 +87,47 @@ def build_rfchunt_mcp_servers_dict(rfchunt_root: Path | None = None) -> Dict[str
                 "PYTHONUNBUFFERED": "1",
             },
         },
+        "raptor": {
+            "type": "stdio",
+            "command": py,
+            "args": [
+                str(root / "raptor_mcp_server.py"),
+                "--db",
+                str(root / "terminator.db"),
+            ],
+            "env": {
+                "PYTHONPATH": str(root),
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUNBUFFERED": "1",
+            },
+        },
     }
 
 
 def patch_workbench_mcp_registry_content(content: str) -> Tuple[str, bool]:
     """
     Idempotently patches HugOS IDE's `mcpRegistry.ts` filter inside `workbench.desktop.main.js`
-    (minified or unminified) so `rfchunt` and `rfchunt-bugbounty` MCP servers are allowed
+    (minified or unminified) so `rfchunt`, `rfchunt-bugbounty`, and `raptor` MCP servers are allowed
     alongside `modelfusion`.
     """
-    if ".rfchunt" in content and "rfchunt-bugbounty" in content:
+    if ".rfchunt" in content and "rfchunt-bugbounty" in content and ".raptor" in content:
         return content, False
+
+    if ".rfchunt" in content and "rfchunt-bugbounty" in content:
+        upgrade_pat = re.compile(
+            r"(?P<var>[A-Za-z_$][\w$]*)\.label\s*===\s*(?P<q>['\"])rfchunt-bugbounty(?P=q)"
+        )
+
+        def _up_repl(m: re.Match) -> str:
+            v = m.group("var")
+            q = m.group("q")
+            return (
+                f"{m.group(0)}"
+                f"||{v}.id.endsWith({q}.raptor{q})||{v}.id.includes({q}.raptor{q})||{v}.label==={q}raptor{q}"
+            )
+
+        new_content, count = upgrade_pat.subn(_up_repl, content)
+        return new_content, count > 0
 
     pattern = re.compile(
         r"(?P<var>[A-Za-z_$][\w$]*)\.id\.endsWith\((?P<q>['\"])\.modelfusion(?P=q)\)\s*\|\|\s*(?P=var)\.label\s*===\s*(?P<q2>['\"])modelfusion(?P=q2)"
@@ -111,6 +141,7 @@ def patch_workbench_mcp_registry_content(content: str) -> Tuple[str, bool]:
             f"||{v}.id.includes({q}.modelfusion{q})"
             f"||{v}.id.endsWith({q}.rfchunt{q})||{v}.id.includes({q}.rfchunt{q})||{v}.label==={q}rfchunt{q}"
             f"||{v}.id.endsWith({q}.rfchunt-bugbounty{q})||{v}.id.includes({q}.rfchunt-bugbounty{q})||{v}.label==={q}rfchunt-bugbounty{q}"
+            f"||{v}.id.endsWith({q}.raptor{q})||{v}.id.includes({q}.raptor{q})||{v}.label==={q}raptor{q}"
         )
 
     new_content, count = pattern.subn(_repl, content)
@@ -129,6 +160,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'createChatParticipant("hugos.hackerone"' in content
         and 'createChatParticipant("hugos.hunt247"' in content
         and 'createChatParticipant("hugos.director"' in content
+        and 'createChatParticipant("hugos.raptor"' in content
         and 'createChatParticipant("hugos.help"' in content
         and 'director_log_router.js' in content
         and 'hugos.director.showLogs' in content
@@ -214,9 +246,26 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const _pkgPath = _pathRf.resolve(__dirname, \"..\", \"package.json\");\n"
         f"                  const _md = typeof _bridge.buildHugosHelpMarkdown === \"function\"\n"
         f"                    ? _bridge.buildHugosHelpMarkdown(_topic, {{ packageJsonPath: _pkgPath }})\n"
-        f"                    : \"### HugOS IDE Help (`@help`)\\nUse `@help /all`, `@help /hunt247`, `@help /director`, `@help /rfchunt`, `@help /hackerone`, `@help /agent`, `@help /cli`, or `@help /shortcuts`.\";\n"
+        f"                    : \"### HugOS IDE Help (`@help`)\\nUse `@help /all`, `@help /hunt247`, `@help /director`, `@help /rfchunt`, `@help /raptor`, `@help /hackerone`, `@help /agent`, `@help /cli`, or `@help /shortcuts`.\";\n"
         f"                  stream.markdown(_md);\n"
         f"                  return {{ metadata: {{ command: _rawCmd || \"all\", status: \"ok\", participant: \"help\" }} }};\n"
+        f"                }}\n"
+        f"                if (participantRole === \"raptor\") {{\n"
+        f"                  const _rawCmd = cmd;\n"
+        f"                  const _rawPrompt = prompt;\n"
+        f"                  const _wsFolders = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                  const _defaultTarget = (_wsFolders[0] && _wsFolders[0].uri && _wsFolders[0].uri.fsPath) || \"\";\n"
+        f"                  const _rfRootResolved = typeof _bridge.resolveRfcHuntRoot === \"function\" ? _bridge.resolveRfcHuntRoot() : undefined;\n"
+        f"                  const _rfPyResolved = typeof _bridge.resolvePythonExecutable === \"function\" && _rfRootResolved ? _bridge.resolvePythonExecutable(_rfRootResolved) : undefined;\n"
+        f"                  stream.progress(_rawCmd ? `Running RAPTOR /${{_rawCmd}}...` : \"Running RAPTOR security audit...\");\n"
+        f"                  const res = await _bridge.runRaptorChatCommandAsync(_rawCmd, _rawPrompt, {{\n"
+        f"                    workspaceFolder: _defaultTarget,\n"
+        f"                    rfchuntRoot: _rfRootResolved,\n"
+        f"                    pythonExecutable: _rfPyResolved,\n"
+        f"                    packageJsonPath: _pathRf.resolve(__dirname, \"..\", \"package.json\"),\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: _rawCmd || (res.helpOnly ? \"help\" : (res.tool || \"raptor\")), status: res.status || \"ok\", tool: res.tool || null }} }};\n"
         f"                }}\n"
         f"                if (\n"
         f"                  cmd === \"save-portal-drafts\" ||\n"
@@ -501,6 +550,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"            {vs}.chat.createChatParticipant(\"hugos.hackerone\", _makeRfHandler(\"hackerone\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.hunt247\", _makeRfHandler(\"hunt247\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.director\", _makeRfHandler(\"director\"));\n"
+        f"            {vs}.chat.createChatParticipant(\"hugos.raptor\", _makeRfHandler(\"raptor\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.help\", _makeRfHandler(\"help\"));\n"
         f"          }}\n"
         f"        }} catch (_rfPartErr) {{}}"
@@ -590,6 +640,7 @@ def patch_extension_mcp_provider_content(content: str, rfchunt_root: Path | None
         mcp_py_json = json.dumps(str(root / "mcp_server.py"))
         db_json = json.dumps(str(root / "terminator.db"))
         bb_py_json = json.dumps(str(root / "bugbounty_mcp_server.py"))
+        raptor_py_json = json.dumps(str(root / "raptor_mcp_server.py"))
         root_json = json.dumps(str(root))
 
         # Pattern 1: Real HugOS IDE extension.js bundle:
@@ -617,6 +668,9 @@ def patch_extension_mcp_provider_content(content: str, rfchunt_root: Path | None
                 f'            if (_fsRf.existsSync(_rfRoot + "\\\\bugbounty_mcp_server.py")) {{\n'
                 f'              _hugosMcpDefs.push(new {ctor}("rfchunt-bugbounty", _rfPy, [_rfRoot + "\\\\bugbounty_mcp_server.py"], _rfEnv, "1.0.0"));\n'
                 f"            }}\n"
+                f'            if (_fsRf.existsSync(_rfRoot + "\\\\raptor_mcp_server.py")) {{\n'
+                f'              _hugosMcpDefs.push(new {ctor}("raptor", _rfPy, [_rfRoot + "\\\\raptor_mcp_server.py", "--db", _rfRoot + "\\\\terminator.db"], _rfEnv, "1.0.0"));\n'
+                f"            }}\n"
                 f"{ap_block}\n"
                 f"          }} catch (_rfErr) {{\n"
                 f'            if (this.logService) this.logService.error(`ModelFusionMcpDefinitionProvider: RFCHunt MCP notice: ${{_rfErr.message}}`);\n'
@@ -642,7 +696,11 @@ def patch_extension_mcp_provider_content(content: str, rfchunt_root: Path | None
                     f'new {ctor}("rfchunt-bugbounty",{py_json},[{bb_py_json}],'
                     f'{{PYTHONPATH:{root_json},PYTHONIOENCODING:"utf-8",PYTHONUNBUFFERED:"1"}},"1.0.0")'
                 )
-                return f"return[new {ctor}({args}),{extra_rfchunt},{extra_bb}]"
+                extra_raptor = (
+                    f'new {ctor}("raptor",{py_json},[{raptor_py_json},"--db",{db_json}],'
+                    f'{{PYTHONPATH:{root_json},PYTHONIOENCODING:"utf-8",PYTHONUNBUFFERED:"1"}},"1.0.0")'
+                )
+                return f"return[new {ctor}({args}),{extra_rfchunt},{extra_bb},{extra_raptor}]"
 
             content, count = pattern.subn(_repl, content, count=1)
             if count > 0:
@@ -654,6 +712,23 @@ def patch_extension_mcp_provider_content(content: str, rfchunt_root: Path | None
         )
         if old_ap_pat.search(content):
             content = old_ap_pat.sub(lambda _m: ap_block, content, count=1)
+            any_changed = True
+
+    if "rfchunt-bugbounty" in content and "raptor_mcp_server.py" not in content:
+        up_raptor_pat = re.compile(
+            r'(if\s*\(\s*_fsRf\.existsSync\(\s*_rfRoot\s*\+\s*["\']\\\\bugbounty_mcp_server\.py["\']\s*\)\s*\)\s*\{\s*'
+            r'_hugosMcpDefs\.push\(\s*new\s+(?P<ctor>(?:[A-Za-z_$][\w$]*\.)?McpStdioServerDefinition)\(\s*["\']rfchunt-bugbounty["\'][^;]*;\s*\})'
+        )
+        m_up = up_raptor_pat.search(content)
+        if m_up:
+            ctor = m_up.group("ctor")
+            raptor_push = (
+                f'{m_up.group(1)}\n'
+                f'            if (_fsRf.existsSync(_rfRoot + "\\\\raptor_mcp_server.py")) {{\n'
+                f'              _hugosMcpDefs.push(new {ctor}("raptor", _rfPy, [_rfRoot + "\\\\raptor_mcp_server.py", "--db", _rfRoot + "\\\\terminator.db"], _rfEnv, "1.0.0"));\n'
+                f'            }}'
+            )
+            content = content[: m_up.start()] + raptor_push + content[m_up.end() :]
             any_changed = True
 
     content, part_changed = _inject_rfchunt_chat_participants(content)
@@ -711,11 +786,31 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
     ]
 
+    raptor_commands = [
+        {"name": "url", "description": "Audit a web URL with RAPTOR (defaults authorized: false; pass --authorized to permit active checks)"},
+        {"name": "folder", "description": "Scan a local repository or folder with RAPTOR (--mode, --policy-groups, --codeql, --model)"},
+        {"name": "host", "description": "Audit a remote host/port with RAPTOR (supports host:port, --port, --http/--https, --authorized)"},
+        {"name": "scan", "description": "Alias for /folder — run a RAPTOR scan on a repository or workspace folder"},
+        {"name": "all", "description": "Run the full RAPTOR audit suite across a target folder"},
+        {"name": "agentic", "description": "Run autonomous RAPTOR agentic SAST (--no-exploits strictly enforced)"},
+        {"name": "codeql", "description": "Run CodeQL static analysis on a target folder (--languages, --extended)"},
+        {"name": "sca", "description": "Run Software Composition Analysis (dependencies & CVEs) on a target folder"},
+        {"name": "crypto", "description": "Run cryptography & post-quantum CBOM audit on a target folder"},
+        {"name": "openant", "description": "Run OpenAnt semantic security analysis on a target folder"},
+        {"name": "analyze", "description": "Analyze and triage an existing SARIF report (--sarif / .sarif path)"},
+        {"name": "binary", "description": "Audit a compiled binary (.exe, .dll, .so, .dylib, .elf, .bin, .apk)"},
+        {"name": "describe", "description": "Describe target languages, frameworks, and attack surface"},
+        {"name": "doctor", "description": "Verify RAPTOR scanners, CodeQL, and runtime tool readiness"},
+        {"name": "status", "description": "Show RAPTOR MCP server status and database stats"},
+        {"name": "findings", "description": "List stored RAPTOR security findings (--max-items / --limit)"},
+    ]
+
     help_commands = [
-        {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @hackerone, @agent, @vscode, @terminal)"},
+        {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @raptor, @hackerone, @agent, @vscode, @terminal)"},
         {"name": "hunt247", "description": "Show @hunt247 24/7 autonomous hunter commands, flags, CDP :9222 reuse, and log tips"},
         {"name": "director", "description": "Show @director 7-stage Threat Hunt Director commands, local_only=true note, and log tips"},
         {"name": "rfchunt", "description": "Show @rfchunt 15 security scanner commands and CLI/ensemble flags"},
+        {"name": "raptor", "description": "Show @raptor 16 RAPTOR audit commands, auto-routing, and --authorized/--no-exploits safety notes"},
         {"name": "hackerone", "description": "Show @hackerone 15 HackerOne HITL workflow commands, /api, /package-poc, and /save-portal-drafts"},
         {"name": "agent", "description": "Show @agent Computer Use, UI-TARS, Exam Solver, Decision Engine, and update slash commands"},
         {"name": "cli", "description": "Show Master CLI binaries (cli.exe/cliide.exe/clibrowser.exe/climcp.exe), flags, and WDSI commands"},
@@ -766,10 +861,18 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
             "commands": director_commands,
         },
         {
+            "id": "hugos.raptor",
+            "name": "raptor",
+            "fullName": "RAPTOR Security",
+            "description": "Run RAPTOR SAST, CodeQL, SCA, crypto, OpenAnt, SARIF, binary, or authorized URL/host audits",
+            "locations": ["panel"],
+            "commands": raptor_commands,
+        },
+        {
             "id": "hugos.help",
             "name": "help",
             "fullName": "HugOS Help",
-            "description": "Show commands, flags, and examples for @hunt247, @director, @rfchunt, @hackerone, @agent, and CLI",
+            "description": "Show commands, flags, and examples for @hunt247, @director, @rfchunt, @raptor, @hackerone, @agent, and CLI",
             "locations": ["panel"],
             "commands": help_commands,
         },

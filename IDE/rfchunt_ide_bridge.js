@@ -312,7 +312,7 @@ function classifyMcpLane(toolName, explicitLane = null) {
     return explicitLane;
   }
   const name = String(toolName || '').trim();
-  if (/(?:fast_ooda|linux_poc|run_all_scan|ensemble_scan|autonomous_24x7_cycle|har_threat_hunt|attack_chain|multiturn_worker|kitesurf)/i.test(name)) {
+  if (/(?:fast_ooda|linux_poc|run_all_scan|ensemble_scan|autonomous_24x7_cycle|har_threat_hunt|attack_chain|multiturn_worker|kitesurf|raptor_(?:scan_folder|scan_project|scan_all|scan_url|scan_host|agentic|codeql|sca|crypto|openant|analyze_sarif|binary))/i.test(name)) {
     return 'exec';
   }
   return 'query';
@@ -325,6 +325,13 @@ function getMcpServerScriptArgs(serverKey, rfchuntRoot) {
   if (serverKey === 'rfchunt') {
     return [
       path.join(rfchuntRoot, 'mcp_server.py'),
+      '--db',
+      path.join(rfchuntRoot, 'terminator.db'),
+    ];
+  }
+  if (serverKey === 'raptor') {
+    return [
+      path.join(rfchuntRoot, 'raptor_mcp_server.py'),
       '--db',
       path.join(rfchuntRoot, 'terminator.db'),
     ];
@@ -3059,11 +3066,721 @@ async function runSavePortalDraftsAsync(options = {}) {
   };
 }
 
+const RAPTOR_VALID_MODES = Object.freeze([
+  'scan',
+  'all',
+  'agentic',
+  'codeql',
+  'sca',
+  'crypto',
+  'openant',
+]);
+
+const RAPTOR_QUERY_TOOLS = new Set([
+  'raptor_status',
+  'raptor_doctor',
+  'raptor_list_findings',
+  'raptor_describe_target',
+]);
+
+function stripSurroundingQuotes(value) {
+  const s = String(value || '').trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function tokenizeRaptorPrompt(rawPrompt) {
+  const text = String(rawPrompt || '').trim();
+  if (!text) return [];
+  const tokens = [];
+  let current = '';
+  let quoteChar = '';
+  let hasToken = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quoteChar) {
+      if (ch === quoteChar) {
+        quoteChar = '';
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function parseRaptorIntFlag(rawVal, flagName, minVal, maxVal) {
+  const str = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
+  if (!/^-?\d+$/.test(str)) {
+    return { error: `Invalid integer value for ${flagName}: '${str}'` };
+  }
+  const num = Number(str);
+  if (!Number.isInteger(num) || num < minVal || num > maxVal) {
+    return { error: `${flagName} must be between ${minVal} and ${maxVal} (got ${str})` };
+  }
+  return { value: num };
+}
+
+function parseRaptorChatCommand(command = '', prompt = '', opts = {}) {
+  const cmd = String(command || '').trim().replace(/^\/+/, '').toLowerCase();
+  const tokens = tokenizeRaptorPrompt(prompt);
+
+  let authorized = false;
+  let explicitPort = null;
+  let explicitTls = null;
+  let includeCodeql = false;
+  let extended = false;
+  let model = '';
+  let policyGroups = '';
+  let languages = '';
+  let mode = 'scan';
+  let maxItems = 50;
+  let timeoutSec = null;
+  let targetFlag = '';
+  let sarifFlag = '';
+  let binaryFlag = '';
+  const positional = [];
+
+  const valueFlags = new Set([
+    '--port',
+    '--model',
+    '--policy-groups',
+    '--languages',
+    '--mode',
+    '--max-items',
+    '--limit',
+    '--timeout',
+    '--timeout-sec',
+    '--target',
+    '--folder',
+    '--repo',
+    '--sarif',
+    '--binary',
+  ]);
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const lower = tok.toLowerCase();
+
+    if (lower === '--authorized') {
+      authorized = true;
+      continue;
+    }
+    if (lower === '--http') {
+      explicitTls = false;
+      continue;
+    }
+    if (lower === '--https') {
+      explicitTls = true;
+      continue;
+    }
+    if (lower === '--codeql') {
+      includeCodeql = true;
+      continue;
+    }
+    if (lower === '--extended') {
+      extended = true;
+      continue;
+    }
+
+    let flagName = '';
+    let flagVal = null;
+    const eqIdx = tok.indexOf('=');
+    if (tok.startsWith('--') && eqIdx > 2) {
+      const candidateFlag = tok.slice(0, eqIdx).toLowerCase();
+      if (valueFlags.has(candidateFlag)) {
+        flagName = candidateFlag;
+        flagVal = stripSurroundingQuotes(tok.slice(eqIdx + 1));
+      }
+    } else if (valueFlags.has(lower)) {
+      flagName = lower;
+      if (i + 1 >= tokens.length) {
+        return { tool: null, args: {}, summary: '', error: `Missing value for flag ${flagName}` };
+      }
+      i += 1;
+      flagVal = stripSurroundingQuotes(tokens[i]);
+    }
+
+    if (flagName) {
+      if (flagName === '--port') {
+        const parsedPort = parseRaptorIntFlag(flagVal, '--port', 1, 65535);
+        if (parsedPort.error) return { tool: null, args: {}, summary: '', error: parsedPort.error };
+        explicitPort = parsedPort.value;
+      } else if (flagName === '--model') {
+        model = flagVal;
+      } else if (flagName === '--policy-groups') {
+        policyGroups = flagVal;
+      } else if (flagName === '--languages') {
+        languages = flagVal;
+      } else if (flagName === '--mode') {
+        const normMode = flagVal.toLowerCase();
+        if (!RAPTOR_VALID_MODES.includes(normMode)) {
+          return {
+            tool: null,
+            args: {},
+            summary: '',
+            error: `Invalid --mode '${flagVal}'. Expected one of: ${RAPTOR_VALID_MODES.join(', ')}`,
+          };
+        }
+        mode = normMode;
+      } else if (flagName === '--max-items' || flagName === '--limit') {
+        const parsedMax = parseRaptorIntFlag(flagVal, flagName, 1, 10000);
+        if (parsedMax.error) return { tool: null, args: {}, summary: '', error: parsedMax.error };
+        maxItems = parsedMax.value;
+      } else if (flagName === '--timeout' || flagName === '--timeout-sec') {
+        const parsedTo = parseRaptorIntFlag(flagVal, flagName, 1, 86400);
+        if (parsedTo.error) return { tool: null, args: {}, summary: '', error: parsedTo.error };
+        timeoutSec = parsedTo.value;
+      } else if (flagName === '--target' || flagName === '--folder' || flagName === '--repo') {
+        targetFlag = flagVal;
+      } else if (flagName === '--sarif') {
+        sarifFlag = flagVal;
+      } else if (flagName === '--binary') {
+        binaryFlag = flagVal;
+      }
+      continue;
+    }
+
+    positional.push(stripSurroundingQuotes(tok));
+  }
+
+  const positionalTarget = stripSurroundingQuotes(positional.join(' '));
+  const workspaceFallback = opts && opts.workspaceFolder ? stripSurroundingQuotes(opts.workspaceFolder) : '';
+  const existsFn = opts && typeof opts.existsSync === 'function' ? opts.existsSync : fs.existsSync;
+
+  const buildHostSpec = (rawHost) => {
+    const cleanHost = stripSurroundingQuotes(rawHost);
+    if (!cleanHost) {
+      return { error: 'Missing host for @raptor /host (e.g., @raptor /host example.com or example.com:8443).' };
+    }
+    let host = '';
+    let port = explicitPort !== null ? explicitPort : 443;
+    let schemeTls = null;
+
+    if (/^https?:\/\//i.test(cleanHost)) {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(cleanHost);
+      } catch (_) {
+        return { error: `Invalid host URL: '${cleanHost}'` };
+      }
+      host = parsedUrl.hostname;
+      schemeTls = parsedUrl.protocol.toLowerCase() === 'https:';
+      if (explicitPort === null) {
+        port = parsedUrl.port ? Number(parsedUrl.port) : (schemeTls ? 443 : 80);
+      }
+    } else {
+      const colonMatches = cleanHost.match(/:/g);
+      if (colonMatches && colonMatches.length === 1) {
+        const parts = cleanHost.split(':');
+        host = parts[0].trim();
+        if (explicitPort === null) {
+          const parsedInlinePort = parseRaptorIntFlag(parts[1], 'host port', 1, 65535);
+          if (parsedInlinePort.error) return { error: parsedInlinePort.error };
+          port = parsedInlinePort.value;
+        }
+      } else {
+        host = cleanHost.replace(/^\/+|\/+$/g, '');
+      }
+    }
+
+    if (!host) {
+      return { error: `Could not extract hostname from '${cleanHost}'` };
+    }
+    let useTls;
+    if (explicitTls !== null) {
+      useTls = explicitTls;
+    } else if (schemeTls !== null && explicitPort === null) {
+      useTls = schemeTls;
+    } else {
+      useTls = port !== 80;
+    }
+    return {
+      tool: 'raptor_scan_host',
+      args: {
+        host,
+        port,
+        use_tls: useTls,
+        authorized,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 600,
+      },
+      summary: `RAPTOR host scan on ${host}:${port} (tls=${useTls}, authorized=${authorized})`,
+    };
+  };
+
+  const buildUrlSpec = (rawUrl) => {
+    const cleanUrl = stripSurroundingQuotes(rawUrl);
+    if (!cleanUrl) {
+      return { error: 'Missing URL for @raptor /url (e.g., @raptor /url https://example.com).' };
+    }
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      return { error: `Invalid URL '${cleanUrl}': must start with http:// or https://.` };
+    }
+    return {
+      tool: 'raptor_scan_url',
+      args: {
+        url: cleanUrl,
+        authorized,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 600,
+      },
+      summary: `RAPTOR URL scan on ${cleanUrl} (authorized=${authorized})`,
+    };
+  };
+
+  const buildSarifSpec = (rawSarif, rawTarget) => {
+    const cleanSarif = stripSurroundingQuotes(rawSarif);
+    if (!cleanSarif) {
+      return { error: 'Missing SARIF path for @raptor /analyze (e.g., @raptor /analyze results.sarif).' };
+    }
+    const cleanTarget = stripSurroundingQuotes(rawTarget);
+    return {
+      tool: 'raptor_analyze_sarif',
+      args: {
+        sarif_path: cleanSarif,
+        target_path: cleanTarget,
+        model,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 900,
+      },
+      summary: `RAPTOR SARIF analysis on ${cleanSarif}`,
+    };
+  };
+
+  const buildBinarySpec = (rawBin) => {
+    const cleanBin = stripSurroundingQuotes(rawBin);
+    if (!cleanBin) {
+      return { error: 'Missing binary path for @raptor /binary (e.g., @raptor /binary C:\\path\\to\\app.exe).' };
+    }
+    return {
+      tool: 'raptor_binary',
+      args: {
+        binary_path: cleanBin,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 600,
+      },
+      summary: `RAPTOR binary analysis on ${cleanBin}`,
+    };
+  };
+
+  const resolveFolderTarget = () => stripSurroundingQuotes(targetFlag || positionalTarget || workspaceFallback);
+
+  if (cmd === 'status') {
+    return { tool: 'raptor_status', args: {}, summary: 'RAPTOR MCP status' };
+  }
+  if (cmd === 'doctor') {
+    return { tool: 'raptor_doctor', args: {}, summary: 'RAPTOR environment diagnostics' };
+  }
+  if (cmd === 'findings') {
+    return {
+      tool: 'raptor_list_findings',
+      args: { max_items: maxItems },
+      summary: `RAPTOR recorded findings (max ${maxItems})`,
+    };
+  }
+  if (cmd === 'describe') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: 'Missing target path for @raptor /describe (pass a folder or open a workspace).' };
+    }
+    return {
+      tool: 'raptor_describe_target',
+      args: { target_path: targetPath },
+      summary: `RAPTOR target inventory for ${targetPath}`,
+    };
+  }
+  if (cmd === 'folder' || cmd === 'scan') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: `Missing target folder for @raptor /${cmd} (pass a folder path or open a workspace).` };
+    }
+    return {
+      tool: 'raptor_scan_folder',
+      args: {
+        target_path: targetPath,
+        mode,
+        policy_groups: policyGroups,
+        include_codeql: includeCodeql,
+        model,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 1800,
+      },
+      summary: `RAPTOR folder scan (${mode}) on ${targetPath}`,
+    };
+  }
+  if (cmd === 'all') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: 'Missing target folder for @raptor /all (pass a folder path or open a workspace).' };
+    }
+    return {
+      tool: 'raptor_scan_all',
+      args: {
+        target_path: targetPath,
+        include_codeql: includeCodeql,
+        model,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 1800,
+      },
+      summary: `RAPTOR full-suite scan on ${targetPath}`,
+    };
+  }
+  if (cmd === 'agentic') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: 'Missing target folder for @raptor /agentic (pass a folder path or open a workspace).' };
+    }
+    return {
+      tool: 'raptor_agentic',
+      args: {
+        target_path: targetPath,
+        model,
+        policy_groups: policyGroups,
+        include_codeql: includeCodeql,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 1800,
+      },
+      summary: `RAPTOR agentic SAST (--no-exploits enforced) on ${targetPath}`,
+    };
+  }
+  if (cmd === 'codeql') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: 'Missing target folder for @raptor /codeql (pass a folder path or open a workspace).' };
+    }
+    return {
+      tool: 'raptor_codeql',
+      args: {
+        target_path: targetPath,
+        languages,
+        extended,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 1800,
+      },
+      summary: `RAPTOR CodeQL analysis on ${targetPath}`,
+    };
+  }
+  if (cmd === 'sca') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: 'Missing target folder for @raptor /sca (pass a folder path or open a workspace).' };
+    }
+    return {
+      tool: 'raptor_sca',
+      args: {
+        target_path: targetPath,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 600,
+      },
+      summary: `RAPTOR SCA dependency audit on ${targetPath}`,
+    };
+  }
+  if (cmd === 'crypto') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: 'Missing target folder for @raptor /crypto (pass a folder path or open a workspace).' };
+    }
+    return {
+      tool: 'raptor_crypto',
+      args: {
+        target_path: targetPath,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 600,
+      },
+      summary: `RAPTOR cryptography / CBOM audit on ${targetPath}`,
+    };
+  }
+  if (cmd === 'openant') {
+    const targetPath = resolveFolderTarget();
+    if (!targetPath) {
+      return { tool: null, args: {}, summary: '', error: 'Missing target folder for @raptor /openant (pass a folder path or open a workspace).' };
+    }
+    return {
+      tool: 'raptor_openant',
+      args: {
+        target_path: targetPath,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 900,
+      },
+      summary: `RAPTOR OpenAnt semantic audit on ${targetPath}`,
+    };
+  }
+  if (cmd === 'analyze') {
+    const sarifPath = sarifFlag || positionalTarget;
+    const targetPath = targetFlag || (sarifFlag ? positionalTarget : '');
+    const resSpec = buildSarifSpec(sarifPath, targetPath);
+    if (resSpec.error) return Object.assign({ tool: null, args: {}, summary: '' }, resSpec);
+    return resSpec;
+  }
+  if (cmd === 'binary') {
+    const binPath = binaryFlag || positionalTarget;
+    const resSpec = buildBinarySpec(binPath);
+    if (resSpec.error) return Object.assign({ tool: null, args: {}, summary: '' }, resSpec);
+    return resSpec;
+  }
+  if (cmd === 'url') {
+    const resSpec = buildUrlSpec(targetFlag || positionalTarget);
+    if (resSpec.error) return Object.assign({ tool: null, args: {}, summary: '' }, resSpec);
+    return resSpec;
+  }
+  if (cmd === 'host') {
+    const resSpec = buildHostSpec(targetFlag || positionalTarget);
+    if (resSpec.error) return Object.assign({ tool: null, args: {}, summary: '' }, resSpec);
+    return resSpec;
+  }
+
+  if (cmd === '') {
+    const autoTarget = stripSurroundingQuotes(sarifFlag || binaryFlag || targetFlag || positionalTarget);
+    if (!autoTarget) {
+      return { tool: null, args: {}, summary: 'RAPTOR Help', helpOnly: true };
+    }
+    if (sarifFlag || /\.sarif(?:\.json)?$/i.test(autoTarget)) {
+      const resSpec = buildSarifSpec(sarifFlag || autoTarget, targetFlag || '');
+      return resSpec.error ? Object.assign({ tool: null, args: {}, summary: '' }, resSpec) : resSpec;
+    }
+    if (binaryFlag || /\.(?:exe|dll|so|dylib|elf|bin|apk)$/i.test(autoTarget)) {
+      const resSpec = buildBinarySpec(binaryFlag || autoTarget);
+      return resSpec.error ? Object.assign({ tool: null, args: {}, summary: '' }, resSpec) : resSpec;
+    }
+    if (/^https?:\/\//i.test(autoTarget)) {
+      const resSpec = buildUrlSpec(autoTarget);
+      return resSpec.error ? Object.assign({ tool: null, args: {}, summary: '' }, resSpec) : resSpec;
+    }
+    const looksLikePath = (
+      autoTarget === '.'
+      || autoTarget.startsWith('./')
+      || autoTarget.startsWith('../')
+      || autoTarget.startsWith('.\\')
+      || autoTarget.startsWith('..\\')
+      || /^[A-Za-z]:[\\/]/.test(autoTarget)
+      || autoTarget.includes('\\')
+      || autoTarget.startsWith('/')
+      || Boolean(existsFn && existsFn(autoTarget))
+    );
+    if (looksLikePath) {
+      return {
+        tool: 'raptor_scan_folder',
+        args: {
+          target_path: autoTarget,
+          mode,
+          policy_groups: policyGroups,
+          include_codeql: includeCodeql,
+          model,
+          timeout_sec: timeoutSec !== null ? timeoutSec : 1800,
+        },
+        summary: `RAPTOR folder scan (${mode}) on ${autoTarget}`,
+      };
+    }
+    if (/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(autoTarget)) {
+      const resSpec = buildHostSpec(autoTarget);
+      return resSpec.error ? Object.assign({ tool: null, args: {}, summary: '' }, resSpec) : resSpec;
+    }
+    return {
+      tool: 'raptor_scan_folder',
+      args: {
+        target_path: autoTarget,
+        mode,
+        policy_groups: policyGroups,
+        include_codeql: includeCodeql,
+        model,
+        timeout_sec: timeoutSec !== null ? timeoutSec : 1800,
+      },
+      summary: `RAPTOR folder scan (${mode}) on ${autoTarget}`,
+    };
+  }
+
+  return {
+    tool: null,
+    args: {},
+    summary: '',
+    error: `Unknown @raptor command '/${cmd}'. Run \`@raptor\` or \`@help /raptor\` for supported commands.`,
+  };
+}
+
+function sanitizeMarkdownCell(value, maxLen = 140) {
+  const clean = String(value === undefined || value === null ? '' : value)
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\|/g, '\\|')
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 3)}...`;
+}
+
+function formatRaptorToolResultMarkdown(parsed, res) {
+  const p = parsed && typeof parsed === 'object' ? parsed : {};
+  const toolName = String(p.tool || 'raptor');
+  const args = p.args && typeof p.args === 'object' ? p.args : {};
+  const data = res && typeof res === 'object' ? res : { raw_text: String(res || '') };
+
+  if (data.error) {
+    const errText = String(data.error).trim();
+    const needsAuth = /(?:authorized|PermissionError|authorization)/i.test(errText);
+    const lines = [
+      needsAuth
+        ? `### 🔒 RAPTOR Authorization Required (\`${toolName}\`)`
+        : `### ❌ RAPTOR Error (\`${toolName}\`)`,
+      '',
+      `- **Error:** ${errText}`,
+    ];
+    if (needsAuth) {
+      lines.push(
+        '',
+        '> **Authorization Required:** Remote URL and host audits default to `authorized: false` for safety. Confirm you have explicit written authorization for the target, then re-run with `--authorized` (e.g., `@raptor /url https://example.com --authorized`).'
+      );
+    }
+    return lines.join('\n');
+  }
+
+  const statusVal = String(data.status || (data.ok === false ? 'error' : 'ok'));
+  const modeVal = data.mode || args.mode || '';
+  const targetVal = data.target_path || data.target || data.url || data.sarif_path || data.binary_path
+    || (data.host ? `${data.host}:${data.port || args.port || 443}` : '')
+    || args.target_path || args.url || args.sarif_path || args.binary_path
+    || (args.host ? `${args.host}:${args.port || 443}` : '');
+  const durationVal = data.duration_sec !== undefined
+    ? `${data.duration_sec}s`
+    : (data.duration_ms !== undefined ? `${data.duration_ms}ms` : '');
+
+  const findings = Array.isArray(data.findings)
+    ? data.findings
+    : (Array.isArray(data.items) ? data.items : (Array.isArray(data.results) ? data.results : []));
+  const findingsCount = data.findings_count !== undefined
+    ? Number(data.findings_count)
+    : (data.total_findings !== undefined ? Number(data.total_findings) : (findings.length > 0 ? findings.length : null));
+
+  const lines = [
+    `### 🦅 RAPTOR Security (\`${toolName}\`)`,
+    '',
+    `- **Status:** \`${statusVal}\`${modeVal ? ` · **Mode:** \`${modeVal}\`` : ''}${data.returncode !== undefined ? ` · **Exit:** \`${data.returncode}\`` : ''}${durationVal ? ` · **Duration:** \`${durationVal}\`` : ''}`,
+  ];
+  if (targetVal) {
+    lines.push(`- **Target:** \`${targetVal}\``);
+  }
+  if (findingsCount !== null && Number.isFinite(findingsCount)) {
+    lines.push(`- **Findings:** \`${findingsCount}\``);
+  }
+  if (data.sarif_path && data.sarif_path !== targetVal) {
+    lines.push(`- **SARIF:** \`${data.sarif_path}\``);
+  }
+
+  if (findings.length > 0) {
+    const top = findings.slice(0, 15);
+    lines.push(
+      '',
+      '| # | Severity | Finding / Rule | Location |',
+      '|---|---|---|---|'
+    );
+    top.forEach((f, idx) => {
+      const item = f && typeof f === 'object' ? f : { title: String(f) };
+      const sev = sanitizeMarkdownCell(item.severity || item.level || item.risk || 'info', 24);
+      const title = sanitizeMarkdownCell(item.title || item.rule_id || item.rule || item.name || item.message || 'Finding', 90);
+      const loc = item.file || item.path || item.location || item.uri || item.url || '';
+      const lineNo = item.line || item.start_line || '';
+      const locText = sanitizeMarkdownCell(lineNo && loc ? `${loc}:${lineNo}` : (loc || '-'), 90);
+      lines.push(`| ${idx + 1} | \`${sev}\` | ${title} | \`${locText}\` |`);
+    });
+    if (findings.length > 15) {
+      lines.push('', `_...and ${findings.length - 15} more finding(s)._`);
+    }
+  } else {
+    const previewObj = Object.assign({}, data);
+    delete previewObj.status;
+    const keys = Object.keys(previewObj);
+    if (keys.length > 0) {
+      let jsonStr = JSON.stringify(previewObj, null, 2);
+      if (jsonStr.length > 2400) {
+        jsonStr = `${jsonStr.slice(0, 2400)}\n... (truncated)`;
+      }
+      lines.push('', '```json', jsonStr, '```');
+    }
+  }
+
+  return lines.join('\n');
+}
+
+async function runRaptorChatCommandAsync(command = '', prompt = '', opts = {}) {
+  const parsed = parseRaptorChatCommand(command, prompt, opts);
+  if (parsed.helpOnly) {
+    return {
+      status: 'ok',
+      helpOnly: true,
+      tool: null,
+      args: {},
+      markdown: buildHugosHelpMarkdown('raptor', { packageJsonPath: opts.packageJsonPath }),
+    };
+  }
+  if (parsed.error) {
+    return {
+      status: 'error',
+      error: parsed.error,
+      tool: null,
+      args: {},
+      markdown: [
+        '### ❌ RAPTOR Command Error',
+        '',
+        `- **Error:** ${parsed.error}`,
+        '',
+        'Run `@raptor` or `@help /raptor` for supported commands, flags, and auto-routing examples.',
+      ].join('\n'),
+    };
+  }
+
+  const lane = RAPTOR_QUERY_TOOLS.has(parsed.tool) ? 'query' : 'exec';
+  const argTimeoutMs = parsed.args && parsed.args.timeout_sec ? Number(parsed.args.timeout_sec) * 1000 : 0;
+  const timeoutMs = Number(
+    opts.timeoutMs || (argTimeoutMs > 0 ? Math.max(argTimeoutMs + 15000, 30000) : (lane === 'query' ? 30000 : 1800000))
+  );
+  const invokeMcp = typeof opts.invokeMcpOverride === 'function'
+    ? opts.invokeMcpOverride
+    : invokeRfcHuntMcpToolAsync;
+
+  const invokeOpts = Object.assign({}, opts, {
+    lane,
+    timeoutMs,
+  });
+
+  try {
+    const res = await invokeMcp('raptor', parsed.tool, parsed.args, invokeOpts);
+    const markdown = formatRaptorToolResultMarkdown(parsed, res);
+    return {
+      status: res && res.error ? 'error' : 'ok',
+      tool: parsed.tool,
+      args: parsed.args,
+      data: res,
+      markdown,
+    };
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : String(err);
+    const markdown = formatRaptorToolResultMarkdown(parsed, { error: errMsg });
+    return {
+      status: 'error',
+      error: errMsg,
+      tool: parsed.tool,
+      args: parsed.args,
+      markdown,
+    };
+  }
+}
+
 const HUGOS_HELP_TOPICS = Object.freeze([
   'all',
   'hunt247',
   'director',
   'rfchunt',
+  'raptor',
   'hackerone',
   'agent',
   'cli',
@@ -3088,6 +3805,11 @@ const HELP_TOPIC_ALIASES = Object.freeze({
   rfc: 'rfchunt',
   scan: 'rfchunt',
   scanner: 'rfchunt',
+  raptor: 'raptor',
+  codeql: 'raptor',
+  sca: 'raptor',
+  crypto: 'raptor',
+  openant: 'raptor',
   hackerone: 'hackerone',
   h1: 'hackerone',
   bounty: 'hackerone',
@@ -3155,6 +3877,40 @@ const HUNT247_FLAGS = Object.freeze([
   { flag: '--model <name>', description: 'Override LLM model tag for autonomous triage' },
   { flag: '--restart', description: 'Cleanly restart the running @hunt247 daemon with updated configuration' },
   { flag: '--force-rescan', description: 'Bypass recent scan cache and re-run full target analysis' },
+]);
+
+const FALLBACK_RAPTOR_COMMANDS = Object.freeze([
+  { name: 'url', description: 'Audit a web URL (authorized: false by default; pass --authorized to permit active checks)' },
+  { name: 'folder', description: 'Scan a local repository or folder (supports --mode, --policy-groups, --codeql, --model)' },
+  { name: 'host', description: 'Audit a remote host/port (supports host:port, --port, --http/--https, --authorized)' },
+  { name: 'scan', description: 'Alias for /folder — run a RAPTOR scan on a repository or workspace folder' },
+  { name: 'all', description: 'Run the full RAPTOR audit suite across a target folder' },
+  { name: 'agentic', description: 'Run autonomous RAPTOR agentic SAST (--no-exploits strictly enforced)' },
+  { name: 'codeql', description: 'Run CodeQL static analysis on a target folder (--languages, --extended)' },
+  { name: 'sca', description: 'Run Software Composition Analysis (dependencies & CVEs) on a target folder' },
+  { name: 'crypto', description: 'Run cryptography & post-quantum CBOM audit on a target folder' },
+  { name: 'openant', description: 'Run OpenAnt semantic security analysis on a target folder' },
+  { name: 'analyze', description: 'Analyze and triage an existing SARIF report (--sarif / .sarif path)' },
+  { name: 'binary', description: 'Audit a compiled binary (.exe, .dll, .so, .dylib, .elf, .bin, .apk)' },
+  { name: 'describe', description: 'Describe target languages, frameworks, and attack surface' },
+  { name: 'doctor', description: 'Verify RAPTOR scanners, CodeQL, and runtime tool readiness' },
+  { name: 'status', description: 'Show RAPTOR MCP server status and database stats' },
+  { name: 'findings', description: 'List stored RAPTOR security findings (--max-items / --limit)' },
+]);
+
+const RAPTOR_FLAGS = Object.freeze([
+  { flag: '--authorized', description: 'Explicitly confirm authorization for /url or /host scans (default: authorized=false)' },
+  { flag: '--port <N>', description: 'Target port (1-65535) for /host scans' },
+  { flag: '--http / --https', description: 'Select plaintext HTTP (use_tls=false) or TLS (use_tls=true) for /host' },
+  { flag: '--codeql', description: 'Include CodeQL analysis in /folder, /all, or /agentic scans' },
+  { flag: '--extended', description: 'Enable extended CodeQL query suites in /codeql' },
+  { flag: '--model <name>', description: 'Override LLM model for /folder, /all, /agentic, or /analyze' },
+  { flag: '--policy-groups <csv>', description: 'Filter policy groups for /folder or /agentic' },
+  { flag: '--languages <csv>', description: 'Comma-separated languages for /codeql' },
+  { flag: '--mode <scan|all|agentic|codeql|sca|crypto|openant>', description: 'Select scan mode for /folder' },
+  { flag: '--max-items <N> / --limit <N>', description: 'Limit number of findings returned by /findings (default 50)' },
+  { flag: '--timeout <sec> / --timeout-sec <sec>', description: 'Override MCP execution timeout in seconds' },
+  { flag: '--target / --folder / --repo / --sarif / --binary', description: 'Explicit target path flag' },
 ]);
 
 const RFCHUNT_FLAGS = Object.freeze([
@@ -3303,6 +4059,15 @@ function buildSearchCatalog(pkgInfo) {
     pushEntry('rfchunt', `@rfchunt ${f.flag}`, f.description);
   }
 
+  for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.raptor', 'raptor', FALLBACK_RAPTOR_COMMANDS)) {
+    pushEntry('raptor', `@raptor /${c.name}`, c.description);
+  }
+  for (const f of RAPTOR_FLAGS) {
+    pushEntry('raptor', `@raptor ${f.flag}`, f.description);
+  }
+  pushEntry('raptor', 'authorized=false default', 'Remote /url and /host calls default authorized: false unless --authorized is passed');
+  pushEntry('raptor', '--no-exploits', '@raptor /agentic strictly enforces --no-exploits');
+
   for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.hackerone', 'hackerone', FALLBACK_H1_RFCHUNT_COMMANDS)) {
     pushEntry('hackerone', `@hackerone /${c.name}`, c.description);
   }
@@ -3326,6 +4091,7 @@ function buildSearchCatalog(pkgInfo) {
       if (lowerName === 'hunt247') topic = 'hunt247';
       else if (lowerName === 'director') topic = 'director';
       else if (lowerName === 'rfchunt') topic = 'rfchunt';
+      else if (lowerName === 'raptor') topic = 'raptor';
       else if (lowerName === 'hackerone') topic = 'hackerone';
       else if (lowerName === 'help') topic = 'all';
       else if (lowerName === 'terminal') topic = 'cli';
@@ -3341,16 +4107,18 @@ function formatTopicMarkdown(topic, pkgInfo) {
     const h247Count = resolveCommandsForParticipant(pkgInfo, 'hugos.hunt247', 'hunt247', FALLBACK_HUNT247_COMMANDS).length;
     const dirCount = resolveCommandsForParticipant(pkgInfo, 'hugos.director', 'director', FALLBACK_DIRECTOR_COMMANDS).length;
     const rfcCount = resolveCommandsForParticipant(pkgInfo, 'hugos.rfchunt', 'rfchunt', FALLBACK_H1_RFCHUNT_COMMANDS).length;
+    const raptorCount = resolveCommandsForParticipant(pkgInfo, 'hugos.raptor', 'raptor', FALLBACK_RAPTOR_COMMANDS).length;
     const h1Count = resolveCommandsForParticipant(pkgInfo, 'hugos.hackerone', 'hackerone', FALLBACK_H1_RFCHUNT_COMMANDS).length;
     return [
       '### HugOS IDE Chat & CLI Reference (`@help`)',
       '',
       '| Participant | Role | Key Commands / Scope |',
       '|---|---|---|',
-      '| `@help` | Offline instant command & flag guide | `/all`, `/hunt247`, `/director`, `/rfchunt`, `/hackerone`, `/agent`, `/cli`, `/shortcuts` |',
+      '| `@help` | Offline instant command & flag guide | `/all`, `/hunt247`, `/director`, `/rfchunt`, `/raptor`, `/hackerone`, `/agent`, `/cli`, `/shortcuts` |',
       `| \`@hunt247\` | 24/7 autonomous RFCHunt + HackerOne hunter | ${h247Count} commands (\`/start\`, \`/status\`, \`/stop\`, \`/once\`, \`/inbox\`, \`/vision\`, \`/gmail\`, \`/direct\`) |`,
       `| \`@director\` | 7-stage Threat Hunt Director orchestrator | ${dirCount} commands (\`/run\`, \`/start\`, \`/pause\`, \`/resume\`, \`/stop\`, \`/plan\`, \`/status\`, \`/sync-drafts\`) |`,
       `| \`@rfchunt\` | RFCHunt MCP security & ensemble scanner | ${rfcCount} commands (\`/rfchunt-all\`, \`/rfchunt-ensemble\`, \`/autoprovision\`, \`/package-poc\`, ...) |`,
+      `| \`@raptor\` | RAPTOR SAST, CodeQL, SCA, crypto, OpenAnt, SARIF, binary & URL/host audits | ${raptorCount} commands (\`/folder\`, \`/url\`, \`/host\`, \`/agentic\`, \`/codeql\`, \`/sca\`, \`/crypto\`, \`/openant\`, ...) |`,
       `| \`@hackerone\` | HackerOne interactive HITL Computer Use | ${h1Count} commands (\`/api\`, \`/check_inbox\`, \`/inspect_scope\`, \`/stage_draft\`, \`/save-portal-drafts\`, \`/package-poc\`) |`,
       '| `@agent` | ModelFusion AI coding, Computer Use & Decision Engine | `/computer-use`, `ui-tars`, `/exam-solver`, `/decision`, `/update`, `/rfchunt`, `/hackerone` |',
       '| `@vscode` | Built-in VS Code / HugOS workbench assistant | Editor, settings, workspace search, commands |',
@@ -3409,6 +4177,30 @@ function formatTopicMarkdown(topic, pkgInfo) {
       '',
       '**Key CLI & Ensemble Scan Flags:**',
       ...RFCHUNT_FLAGS.map((f) => `- \`${f.flag}\` — ${f.description}`),
+    ].join('\n');
+  }
+
+  if (topic === 'raptor') {
+    const cmds = resolveCommandsForParticipant(pkgInfo, 'hugos.raptor', 'raptor', FALLBACK_RAPTOR_COMMANDS);
+    return [
+      `### \`@raptor\` — RAPTOR Security Audits (${cmds.length} Commands)`,
+      '',
+      '**Slash Commands:**',
+      ...cmds.map((c) => `- \`@raptor /${c.name}\` — ${c.description}`),
+      '',
+      '**Supported Flags:**',
+      ...RAPTOR_FLAGS.map((f) => `- \`${f.flag}\` — ${f.description}`),
+      '',
+      '**Smart Auto-Routing (no slash command needed):**',
+      '- `@raptor https://example.com --authorized` — Routes `http(s)://` URLs to `raptor_scan_url`',
+      '- `@raptor C:\\path\\to\\repo` or `@raptor ./src` — Routes paths to `raptor_scan_folder`',
+      '- `@raptor example.com:8443 --authorized` — Routes hostnames/`host:port` to `raptor_scan_host`',
+      '- `@raptor report.sarif` — Routes `.sarif` / `.sarif.json` to `raptor_analyze_sarif`',
+      '- `@raptor app.exe` — Routes binaries (`.exe`, `.dll`, `.so`, `.dylib`, `.elf`, `.bin`, `.apk`) to `raptor_binary`',
+      '',
+      '**Safety Invariants:**',
+      '- Remote `/url` and `/host` calls default to `authorized: false` — only pass `--authorized` when you have explicit authorization.',
+      '- `@raptor /agentic` strictly enforces `--no-exploits` (no exploit generation).',
     ].join('\n');
   }
 
@@ -3508,7 +4300,7 @@ function buildHugosHelpMarkdown(topicOrQuery = '', opts = {}) {
   return [
     `### \`@help\` — No matching commands or flags for \`${cleaned || String(topicOrQuery || '').trim()}\``,
     '',
-    'Try `@help /all` for the complete overview, or pick one of the 8 help topics:',
+    `Try \`@help /all\` for the complete overview, or pick one of the ${HUGOS_HELP_TOPICS.length} help topics:`,
     ...HUGOS_HELP_TOPICS.map((t) => `- \`@help /${t}\``),
   ].join('\n');
 }
@@ -3516,6 +4308,11 @@ function buildHugosHelpMarkdown(topicOrQuery = '', opts = {}) {
 module.exports = {
   HUGOS_HELP_TOPICS,
   buildHugosHelpMarkdown,
+  RAPTOR_VALID_MODES,
+  getMcpServerScriptArgs,
+  parseRaptorChatCommand,
+  formatRaptorToolResultMarkdown,
+  runRaptorChatCommandAsync,
   VALID_ACTIONS,
   HACKERONE_API_ACTIONS,
   HITL_INVARIANTS,

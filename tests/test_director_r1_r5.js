@@ -5073,16 +5073,16 @@ print(json.dumps({
   // -------------------------------------------------------------------------
   // P7: @help (hugos.help) Offline Reference & Searchable Markdown Builder
   // -------------------------------------------------------------------------
-  await runTest('P7.1: buildHugosHelpMarkdown renders overview, all 8 topics, aliases, keyword search, topic+subquery, fallback, and dynamic package.json', async () => {
+  await runTest('P7.1: buildHugosHelpMarkdown renders overview, all 9 topics (incl. @raptor), aliases, keyword search, topic+subquery, fallback, and dynamic package.json', async () => {
     assert.deepStrictEqual(
       bridge.HUGOS_HELP_TOPICS,
-      ['all', 'hunt247', 'director', 'rfchunt', 'hackerone', 'agent', 'cli', 'shortcuts']
+      ['all', 'hunt247', 'director', 'rfchunt', 'raptor', 'hackerone', 'agent', 'cli', 'shortcuts']
     );
 
     const overviewEmpty = bridge.buildHugosHelpMarkdown('');
     const overviewSlash = bridge.buildHugosHelpMarkdown('/all');
     assert.strictEqual(overviewEmpty, overviewSlash);
-    for (const part of ['@help', '@hunt247', '@director', '@rfchunt', '@hackerone', '@agent', '@vscode', '@terminal', '@rl', 'submission_allowed: false']) {
+    for (const part of ['@help', '@hunt247', '@director', '@rfchunt', '@raptor', '@hackerone', '@agent', '@vscode', '@terminal', '@rl', 'submission_allowed: false']) {
       assert.ok(overviewEmpty.includes(part), `Overview missing ${part}`);
     }
 
@@ -5099,6 +5099,11 @@ print(json.dumps({
     const mdRfc = bridge.buildHugosHelpMarkdown('rfchunt');
     for (const tok of ['inspect_scope', 'rfchunt-all', 'rfchunt-ensemble', 'save-portal-drafts', '--all', '--ensemble', '--disabled-tools', '--max-duration']) {
       assert.ok(mdRfc.includes(tok), `rfchunt help missing ${tok}`);
+    }
+
+    const mdRaptor = bridge.buildHugosHelpMarkdown('raptor');
+    for (const tok of ['/url', '/folder', '/host', '/scan', '/all', '/agentic', '/codeql', '/sca', '/crypto', '/openant', '/analyze', '/binary', '/describe', '/doctor', '/status', '/findings', '--authorized', '--no-exploits']) {
+      assert.ok(mdRaptor.includes(tok), `raptor help missing ${tok}`);
     }
 
     const mdH1 = bridge.buildHugosHelpMarkdown('hackerone');
@@ -5126,6 +5131,10 @@ print(json.dumps({
     assert.strictEqual(bridge.buildHugosHelpMarkdown('dir'), mdDirector);
     assert.strictEqual(bridge.buildHugosHelpMarkdown('hunt'), mdHunt);
     assert.strictEqual(bridge.buildHugosHelpMarkdown('247'), mdHunt);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('codeql'), mdRaptor);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('sca'), mdRaptor);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('crypto'), mdRaptor);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('openant'), mdRaptor);
 
     // Keyword search
     const searchPoc = bridge.buildHugosHelpMarkdown('package-poc');
@@ -5172,6 +5181,175 @@ print(json.dumps({
     } finally {
       removeDirSafe(tmpDir);
     }
+  });
+
+  await runTest('P7.2: @raptor parseRaptorChatCommand (16 commands + auto-routing + safety) & formatRaptorToolResultMarkdown', async () => {
+    const scriptArgs = bridge.getMcpServerScriptArgs('raptor', 'c:\\harfile\\rfchunt');
+    assert.strictEqual(path.basename(scriptArgs[0]), 'raptor_mcp_server.py');
+    assert.strictEqual(scriptArgs[1], '--db');
+    assert.strictEqual(path.basename(scriptArgs[2]), 'terminator.db');
+
+    // All 16 slash commands
+    assert.strictEqual(bridge.parseRaptorChatCommand('status', '').tool, 'raptor_status');
+    assert.strictEqual(bridge.parseRaptorChatCommand('/doctor', '').tool, 'raptor_doctor');
+
+    const pFindings = bridge.parseRaptorChatCommand('findings', '--max-items 25');
+    assert.strictEqual(pFindings.tool, 'raptor_list_findings');
+    assert.strictEqual(pFindings.args.max_items, 25);
+
+    const pDesc = bridge.parseRaptorChatCommand('describe', '', { workspaceFolder: 'C:\\repo' });
+    assert.strictEqual(pDesc.tool, 'raptor_describe_target');
+    assert.strictEqual(pDesc.args.target_path, 'C:\\repo');
+
+    const pFolder = bridge.parseRaptorChatCommand('folder', '"C:\\my repo" --mode agentic --codeql --model qwen2.5:32b --policy-groups owasp');
+    assert.strictEqual(pFolder.tool, 'raptor_scan_folder');
+    assert.strictEqual(pFolder.args.target_path, 'C:\\my repo');
+    assert.strictEqual(pFolder.args.mode, 'agentic');
+    assert.strictEqual(pFolder.args.include_codeql, true);
+    assert.strictEqual(pFolder.args.model, 'qwen2.5:32b');
+    assert.strictEqual(pFolder.args.policy_groups, 'owasp');
+
+    const pScan = bridge.parseRaptorChatCommand('scan', '', { workspaceFolder: 'C:\\ws' });
+    assert.strictEqual(pScan.tool, 'raptor_scan_folder');
+    assert.strictEqual(pScan.args.target_path, 'C:\\ws');
+
+    const pAll = bridge.parseRaptorChatCommand('all', 'C:\\repo --codeql');
+    assert.strictEqual(pAll.tool, 'raptor_scan_all');
+    assert.strictEqual(pAll.args.include_codeql, true);
+
+    const pAgentic = bridge.parseRaptorChatCommand('agentic', 'C:\\repo --policy-groups cwe');
+    assert.strictEqual(pAgentic.tool, 'raptor_agentic');
+    assert.strictEqual(pAgentic.args.policy_groups, 'cwe');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(pAgentic.args, 'exploits'), false);
+
+    const pCodeql = bridge.parseRaptorChatCommand('codeql', 'C:\\repo --languages python,js --extended');
+    assert.strictEqual(pCodeql.tool, 'raptor_codeql');
+    assert.strictEqual(pCodeql.args.languages, 'python,js');
+    assert.strictEqual(pCodeql.args.extended, true);
+
+    assert.strictEqual(bridge.parseRaptorChatCommand('sca', 'C:\\repo').tool, 'raptor_sca');
+    assert.strictEqual(bridge.parseRaptorChatCommand('crypto', 'C:\\repo').tool, 'raptor_crypto');
+    assert.strictEqual(bridge.parseRaptorChatCommand('openant', 'C:\\repo').tool, 'raptor_openant');
+
+    const pAnalyze = bridge.parseRaptorChatCommand('analyze', 'results.sarif --target C:\\repo --model qwen2.5:14b');
+    assert.strictEqual(pAnalyze.tool, 'raptor_analyze_sarif');
+    assert.strictEqual(pAnalyze.args.sarif_path, 'results.sarif');
+    assert.strictEqual(pAnalyze.args.target_path, 'C:\\repo');
+
+    const pBin = bridge.parseRaptorChatCommand('binary', 'C:\\bin\\app.exe');
+    assert.strictEqual(pBin.tool, 'raptor_binary');
+    assert.strictEqual(pBin.args.binary_path, 'C:\\bin\\app.exe');
+
+    const pUrlDefault = bridge.parseRaptorChatCommand('url', 'https://example.com');
+    assert.strictEqual(pUrlDefault.tool, 'raptor_scan_url');
+    assert.strictEqual(pUrlDefault.args.url, 'https://example.com');
+    assert.strictEqual(pUrlDefault.args.authorized, false);
+
+    const pUrlAuth = bridge.parseRaptorChatCommand('url', 'https://example.com --authorized --timeout 300');
+    assert.strictEqual(pUrlAuth.args.authorized, true);
+    assert.strictEqual(pUrlAuth.args.timeout_sec, 300);
+
+    const pHostDefault = bridge.parseRaptorChatCommand('host', 'https://example.com:8443/path');
+    assert.strictEqual(pHostDefault.tool, 'raptor_scan_host');
+    assert.strictEqual(pHostDefault.args.host, 'example.com');
+    assert.strictEqual(pHostDefault.args.port, 8443);
+    assert.strictEqual(pHostDefault.args.use_tls, true);
+    assert.strictEqual(pHostDefault.args.authorized, false);
+
+    const pHostHttp = bridge.parseRaptorChatCommand('host', 'example.com --port 80 --authorized');
+    assert.strictEqual(pHostHttp.args.port, 80);
+    assert.strictEqual(pHostHttp.args.use_tls, false);
+    assert.strictEqual(pHostHttp.args.authorized, true);
+
+    // Smart auto-routing (command === '')
+    assert.strictEqual(bridge.parseRaptorChatCommand('', '').helpOnly, true);
+    assert.strictEqual(bridge.parseRaptorChatCommand('', '').tool, null);
+
+    const autoUrl = bridge.parseRaptorChatCommand('', 'https://example.com');
+    assert.strictEqual(autoUrl.tool, 'raptor_scan_url');
+    assert.strictEqual(autoUrl.args.authorized, false);
+
+    const autoWinDir = bridge.parseRaptorChatCommand('', 'C:\\repo');
+    assert.strictEqual(autoWinDir.tool, 'raptor_scan_folder');
+    assert.strictEqual(autoWinDir.args.target_path, 'C:\\repo');
+
+    const autoRelDir = bridge.parseRaptorChatCommand('', './dir');
+    assert.strictEqual(autoRelDir.tool, 'raptor_scan_folder');
+    assert.strictEqual(autoRelDir.args.target_path, './dir');
+
+    const autoHost = bridge.parseRaptorChatCommand('', 'example.com');
+    assert.strictEqual(autoHost.tool, 'raptor_scan_host');
+    assert.strictEqual(autoHost.args.host, 'example.com');
+    assert.strictEqual(autoHost.args.port, 443);
+    assert.strictEqual(autoHost.args.authorized, false);
+
+    const autoHostPort = bridge.parseRaptorChatCommand('', 'example.com:8443 --authorized');
+    assert.strictEqual(autoHostPort.tool, 'raptor_scan_host');
+    assert.strictEqual(autoHostPort.args.host, 'example.com');
+    assert.strictEqual(autoHostPort.args.port, 8443);
+    assert.strictEqual(autoHostPort.args.authorized, true);
+
+    const autoSarif = bridge.parseRaptorChatCommand('', 'report.sarif');
+    assert.strictEqual(autoSarif.tool, 'raptor_analyze_sarif');
+    assert.strictEqual(autoSarif.args.sarif_path, 'report.sarif');
+
+    const autoBin = bridge.parseRaptorChatCommand('', 'app.exe');
+    assert.strictEqual(autoBin.tool, 'raptor_binary');
+    assert.strictEqual(autoBin.args.binary_path, 'app.exe');
+
+    // Missing target & invalid URL errors
+    for (const [badCmd, badPrompt] of [
+      ['url', ''],
+      ['url', 'example.com'],
+      ['host', ''],
+      ['analyze', ''],
+      ['binary', ''],
+      ['folder', ''],
+      ['scan', ''],
+    ]) {
+      const errParsed = bridge.parseRaptorChatCommand(badCmd, badPrompt);
+      assert.ok(errParsed.error && errParsed.tool === null, `Expected error for ${badCmd} '${badPrompt}'`);
+    }
+
+    // formatRaptorToolResultMarkdown
+    const mdStatus = bridge.formatRaptorToolResultMarkdown(
+      { tool: 'raptor_status', args: {} },
+      { status: 'ok', version: '1.0.0', tools_count: 16 }
+    );
+    assert.ok(mdStatus.includes('raptor_status') && mdStatus.includes('tools_count'));
+
+    const manyFindings = Array.from({ length: 18 }, (_, i) => ({
+      severity: 'HIGH',
+      title: `Finding ${i + 1}`,
+      file: `src/f${i + 1}.py`,
+      line: i + 10,
+    }));
+    const mdFindings = bridge.formatRaptorToolResultMarkdown(
+      { tool: 'raptor_list_findings', args: { max_items: 50 } },
+      { status: 'ok', findings_count: 18, findings: manyFindings }
+    );
+    assert.ok(mdFindings.includes('Finding 15') && !mdFindings.includes('Finding 16') && mdFindings.includes('and 3 more'));
+
+    const mdAuthErr = bridge.formatRaptorToolResultMarkdown(
+      { tool: 'raptor_scan_url', args: { url: 'https://example.com', authorized: false } },
+      { error: 'PermissionError: authorized=true required' }
+    );
+    assert.ok(mdAuthErr.includes('Authorization Required') && mdAuthErr.includes('--authorized'));
+
+    // runRaptorChatCommandAsync routing & lane selection
+    const helpRes = await bridge.runRaptorChatCommandAsync('', '');
+    assert.strictEqual(helpRes.helpOnly, true);
+    assert.ok(helpRes.markdown.includes('@raptor'));
+
+    const calls = [];
+    const runRes = await bridge.runRaptorChatCommandAsync('status', '', {
+      invokeMcpOverride: async (srv, tool, args, opt) => {
+        calls.push({ srv, tool, args, lane: opt.lane });
+        return { status: 'ok', db: 'terminator.db' };
+      },
+    });
+    assert.strictEqual(runRes.status, 'ok');
+    assert.deepStrictEqual(calls[0], { srv: 'raptor', tool: 'raptor_status', args: {}, lane: 'query' });
   });
 
   // -------------------------------------------------------------------------
