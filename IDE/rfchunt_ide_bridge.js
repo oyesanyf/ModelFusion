@@ -1576,7 +1576,7 @@ function buildRfcHuntEnsembleArgs(options = {}) {
   const cpuCount = (os.cpus() || []).length || 4;
   let effectiveModel = options.model && String(options.model).trim() ? String(options.model).trim() : '';
   if (!effectiveModel && options.cpuAware && cpuCount <= 8 && !options.noLlm) {
-    effectiveModel = 'huihui_ai/foundation-sec-abliterated:8b';
+    effectiveModel = pickDefaultCpuOllamaModel();
   }
   if (effectiveModel) {
     if (effectiveModel.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(effectiveModel)) {
@@ -1834,6 +1834,13 @@ async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
   return result;
 }
 
+function pickDefaultCpuOllamaModel() {
+  const freeGb = (typeof os.freemem === 'function' ? os.freemem() : 0) / (1024 ** 3);
+  return freeGb >= 22
+    ? 'huihui_ai/glm-4.7-flash-abliterated:latest'
+    : 'huihui_ai/foundation-sec-abliterated:8b';
+}
+
 function getHunt247StatePaths(explicitRoot) {
   const rfchuntRoot = resolveRfcHuntRoot(explicitRoot);
   const localApp = (process.env.LOCALAPPDATA && process.env.LOCALAPPDATA.trim()) || os.homedir();
@@ -1917,7 +1924,7 @@ function buildHunt247Argv(options = {}) {
     argv.push('--target', tgt);
   }
   const effectiveModel = (options.model && String(options.model).trim())
-    || (cpuCount <= 8 ? 'huihui_ai/foundation-sec-abliterated:8b' : '');
+    || (cpuCount <= 8 ? pickDefaultCpuOllamaModel() : '');
   if (effectiveModel) {
     if (effectiveModel.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(effectiveModel)) {
       throw new Error(`Invalid model '${effectiveModel}'`);
@@ -2095,17 +2102,28 @@ async function startHunt247Daemon(options = {}) {
   fs.mkdirSync(paths.logDir, { recursive: true });
   fs.mkdirSync(paths.profileDir, { recursive: true });
 
+  const huntEnv = Object.assign({}, process.env, {
+    PYTHONPATH: rfchuntRoot,
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUNBUFFERED: '1',
+  });
+  const modelFlagIdx = argv.indexOf('--model');
+  const chosenModel = (modelFlagIdx >= 0 && modelFlagIdx + 1 < argv.length) ? String(argv[modelFlagIdx + 1] || '').trim() : '';
+  if (((os.cpus() || []).length || 4) <= 8) {
+    if (huntEnv.RFCHUNT_DISABLE_FUSION === undefined) huntEnv.RFCHUNT_DISABLE_FUSION = '1';
+    if (huntEnv.USE_MODEL_FUSION === undefined) huntEnv.USE_MODEL_FUSION = '0';
+    if (chosenModel) {
+      if (huntEnv.RFCHUNT_OLLAMA_MODEL === undefined) huntEnv.RFCHUNT_OLLAMA_MODEL = chosenModel;
+      if (huntEnv.OLLAMA_MODEL === undefined) huntEnv.OLLAMA_MODEL = chosenModel;
+    }
+  }
   const child = spawn(pythonExe, argv, {
     cwd: rfchuntRoot,
     detached: false,
     windowsHide: true,
     shell: false,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: Object.assign({}, process.env, {
-      PYTHONPATH: rfchuntRoot,
-      PYTHONIOENCODING: 'utf-8',
-      PYTHONUNBUFFERED: '1',
-    }),
+    env: huntEnv,
   });
   const router = getBridgeLogRouter();
   if (router) {
