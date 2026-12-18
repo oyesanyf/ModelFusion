@@ -5071,6 +5071,110 @@ print(json.dumps({
   });
 
   // -------------------------------------------------------------------------
+  // P7: @help (hugos.help) Offline Reference & Searchable Markdown Builder
+  // -------------------------------------------------------------------------
+  await runTest('P7.1: buildHugosHelpMarkdown renders overview, all 8 topics, aliases, keyword search, topic+subquery, fallback, and dynamic package.json', async () => {
+    assert.deepStrictEqual(
+      bridge.HUGOS_HELP_TOPICS,
+      ['all', 'hunt247', 'director', 'rfchunt', 'hackerone', 'agent', 'cli', 'shortcuts']
+    );
+
+    const overviewEmpty = bridge.buildHugosHelpMarkdown('');
+    const overviewSlash = bridge.buildHugosHelpMarkdown('/all');
+    assert.strictEqual(overviewEmpty, overviewSlash);
+    for (const part of ['@help', '@hunt247', '@director', '@rfchunt', '@hackerone', '@agent', '@vscode', '@terminal', '@rl', 'submission_allowed: false']) {
+      assert.ok(overviewEmpty.includes(part), `Overview missing ${part}`);
+    }
+
+    const mdHunt = bridge.buildHugosHelpMarkdown('hunt247');
+    for (const tok of ['/start', '/status', '/stop', '/once', '/inbox', '/vision', '/gmail', '/direct', '--dry-run', '--headless-only', '--no-browser-hunt', '--program', '--target', '--model', '--restart', '--force-rescan', ':9222', 'View -> Output -> ModelFusion Director']) {
+      assert.ok(mdHunt.includes(tok), `hunt247 help missing ${tok}`);
+    }
+
+    const mdDirector = bridge.buildHugosHelpMarkdown('/director');
+    for (const tok of ['/run', '/start', '/pause', '/resume', '/stop', '/plan', '/status', '/sync-drafts', 'local_only=true', 'View -> Output -> ModelFusion Director']) {
+      assert.ok(mdDirector.includes(tok), `director help missing ${tok}`);
+    }
+
+    const mdRfc = bridge.buildHugosHelpMarkdown('rfchunt');
+    for (const tok of ['inspect_scope', 'rfchunt-all', 'rfchunt-ensemble', 'save-portal-drafts', '--all', '--ensemble', '--disabled-tools', '--max-duration']) {
+      assert.ok(mdRfc.includes(tok), `rfchunt help missing ${tok}`);
+    }
+
+    const mdH1 = bridge.buildHugosHelpMarkdown('hackerone');
+    for (const tok of ['/api', '/package-poc', '/save-portal-drafts', 'submission_allowed: false', 'auto_submit_forbidden: true']) {
+      assert.ok(mdH1.includes(tok), `hackerone help missing ${tok}`);
+    }
+
+    const mdAgent = bridge.buildHugosHelpMarkdown('agent');
+    for (const tok of ['computer-use', 'ui-tars', 'exam-solver', 'map-directions', 'shopping', 'ticket-booking', 'decision', '/update', '/rfchunt', '/hackerone']) {
+      assert.ok(mdAgent.includes(tok), `agent help missing ${tok}`);
+    }
+
+    const mdCli = bridge.buildHugosHelpMarkdown('cli');
+    for (const tok of ['cli.exe', 'cliide.exe', 'clibrowser.exe', 'climcp.exe', '--sys-info', '--update', '--updatedb', '--decision', 'submit_to_wdsi.py --all --no-launch', '--interactive']) {
+      assert.ok(mdCli.includes(tok), `cli help missing ${tok}`);
+    }
+
+    const mdShortcuts = bridge.buildHugosHelpMarkdown('shortcuts');
+    for (const tok of ['Start hunting', 'Restart after update', 'Stage verified drafts', 'Check live logs', 'Package a PoC zip', 'Submit to WDSI interactively', 'Update HF model catalog']) {
+      assert.ok(mdShortcuts.includes(tok), `shortcuts help missing ${tok}`);
+    }
+
+    // Aliases
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('h1'), mdH1);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('dir'), mdDirector);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('hunt'), mdHunt);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('247'), mdHunt);
+
+    // Keyword search
+    const searchPoc = bridge.buildHugosHelpMarkdown('package-poc');
+    assert.ok(searchPoc.includes('package-poc') && searchPoc.includes('Search Results'), 'Keyword search finds package-poc');
+    const searchSync = bridge.buildHugosHelpMarkdown('sync-drafts');
+    assert.ok(searchSync.includes('sync-drafts') && searchSync.includes('@director'), 'Keyword search finds sync-drafts');
+    const searchWdsi = bridge.buildHugosHelpMarkdown('wdsi');
+    assert.ok(searchWdsi.includes('submit_to_wdsi.py'), 'Keyword search finds wdsi');
+
+    // Topic + subquery
+    const subHunt = bridge.buildHugosHelpMarkdown('hunt247 restart');
+    assert.ok(subHunt.includes('--restart') && subHunt.includes('hunt247: restart'), 'Topic+subquery finds --restart under hunt247');
+
+    // Unknown query fallback
+    const unknownMd = bridge.buildHugosHelpMarkdown('totally_unknown_xyz_command_999');
+    assert.ok(unknownMd.includes('@help /all'), 'Unknown query fallback suggests @help /all');
+    for (const t of bridge.HUGOS_HELP_TOPICS) {
+      assert.ok(unknownMd.includes(`/${t}`), `Fallback lists topic /${t}`);
+    }
+
+    // Dynamic package.json loading + GitHubCopilot deduplication + unreadable fallback
+    const tmpDir = makeTempDir('help-pkg-');
+    try {
+      const tmpPkg = path.join(tmpDir, 'package.json');
+      fs.writeFileSync(tmpPkg, JSON.stringify({
+        contributes: {
+          chatParticipants: [
+            { id: 'github.copilot.default', name: 'GitHubCopilot', commands: [{ name: 'dyn_unique_cmd', description: 'Dynamic copilot tool' }] },
+            { id: 'github.copilot.editingSession', name: 'GitHubCopilot', commands: [{ name: 'dyn_unique_cmd', description: 'Duplicate editor copy' }] },
+            { id: 'hugos.rfchunt', name: 'rfchunt', commands: [{ name: 'dyn_rfchunt_cmd', description: 'Live rfchunt cmd' }] },
+          ],
+        },
+      }), 'utf8');
+
+      const dynRfc = bridge.buildHugosHelpMarkdown('rfchunt', { packageJsonPath: tmpPkg });
+      assert.ok(dynRfc.includes('/dyn_rfchunt_cmd'), 'Dynamic package.json loads live participant commands');
+
+      const dynSearch = bridge.buildHugosHelpMarkdown('dyn_unique_cmd', { packageJsonPath: tmpPkg });
+      const hits = dynSearch.split('@GitHubCopilot /dyn_unique_cmd').length - 1;
+      assert.strictEqual(hits, 1, 'Duplicate GitHubCopilot editor/notebook commands are deduplicated');
+
+      const missingPkgMd = bridge.buildHugosHelpMarkdown('director', { packageJsonPath: path.join(tmpDir, 'missing.json') });
+      assert.ok(missingPkgMd.includes('/sync-drafts'), 'Missing packageJsonPath falls back cleanly');
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // R5: Static Safety Gate Across All Touched ModelFusion Production Files
   // -------------------------------------------------------------------------
   await runTest('R5: Static Safety Gate across all 13 touched ModelFusion files (incl. submit_to_wdsi.py) & IDE/HugOS.wxs', async () => {

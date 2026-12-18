@@ -102,6 +102,7 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert 'createChatParticipant("hugos.hackerone"' in patched_ext_js
         assert 'createChatParticipant("hugos.hunt247"' in patched_ext_js
         assert 'createChatParticipant("hugos.director"' in patched_ext_js
+        assert 'createChatParticipant("hugos.help"' in patched_ext_js
         assert 'createOutputChannel("HugOS Hunt247")' not in patched_ext_js
         assert "HugOS Hunt247 Live" not in patched_ext_js
         assert "director_log_router.js" in patched_ext_js
@@ -129,10 +130,22 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert 'createChatParticipant("hugos.hackerone"' in patched_2
         assert 'createChatParticipant("hugos.hunt247"' in patched_2
         assert 'createChatParticipant("hugos.director"' in patched_2
+        assert 'createChatParticipant("hugos.help"' in patched_2
         assert "director_log_router.js" in patched_2
         assert 'createOutputChannel("HugOS Hunt247")' not in patched_2
         patched_3, chg_3 = p.patch_extension_mcp_provider_content(patched_2, Path(r"c:\harfile\rfchunt"))
         assert chg_3 is False and patched_3 == patched_2
+
+        # Verify upgrading an older 4-participant extension.js adds hugos.help without duplicating registration block
+        legacy_4_part = patched_2.replace(
+            '            import_vscode41.chat.createChatParticipant("hugos.help", _makeRfHandler("help"));\n',
+            "",
+        )
+        assert 'createChatParticipant("hugos.help"' not in legacy_4_part
+        upgraded_5, chg_up = p.patch_extension_mcp_provider_content(legacy_4_part, Path(r"c:\harfile\rfchunt"))
+        assert chg_up is True
+        assert 'createChatParticipant("hugos.help"' in upgraded_5
+        assert upgraded_5.count("globalThis.__hugosRfcHuntParticipantsRegistered = true;") == 1
 
         # Verify deprecated /schedule, /unschedule, /247 (on director), and submit_approved_draft are stripped
         pkg_with_deprecated = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
@@ -154,8 +167,15 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         pkg_after = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
         p_names = {x["name"] for x in pkg_after["contributes"]["chatParticipants"]}
         p_ids = {x.get("id") for x in pkg_after["contributes"]["chatParticipants"]}
-        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names and "director" in p_names
-        assert "hugos.hunt247" in p_ids and "hugos.director" in p_ids
+        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names and "director" in p_names and "help" in p_names
+        assert "hugos.hunt247" in p_ids and "hugos.director" in p_ids and "hugos.help" in p_ids
+        help_cmds = {
+            c["name"]
+            for x in pkg_after["contributes"]["chatParticipants"]
+            if x.get("id") == "hugos.help"
+            for c in x.get("commands", [])
+        }
+        assert help_cmds == {"all", "hunt247", "director", "rfchunt", "hackerone", "agent", "cli", "shortcuts"}, f"Unexpected hugos.help commands: {help_cmds}"
         for pid in ("hugos.hackerone", "hugos.hunt247", "hugos.rfchunt"):
             pcmds = {
                 c["name"]

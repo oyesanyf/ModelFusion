@@ -3059,7 +3059,463 @@ async function runSavePortalDraftsAsync(options = {}) {
   };
 }
 
+const HUGOS_HELP_TOPICS = Object.freeze([
+  'all',
+  'hunt247',
+  'director',
+  'rfchunt',
+  'hackerone',
+  'agent',
+  'cli',
+  'shortcuts',
+]);
+
+const HELP_TOPIC_ALIASES = Object.freeze({
+  '': 'all',
+  all: 'all',
+  help: 'all',
+  overview: 'all',
+  commands: 'all',
+  list: 'all',
+  hunt247: 'hunt247',
+  hunt: 'hunt247',
+  '247': 'hunt247',
+  h247: 'hunt247',
+  autonomous: 'hunt247',
+  director: 'director',
+  dir: 'director',
+  rfchunt: 'rfchunt',
+  rfc: 'rfchunt',
+  scan: 'rfchunt',
+  scanner: 'rfchunt',
+  hackerone: 'hackerone',
+  h1: 'hackerone',
+  bounty: 'hackerone',
+  agent: 'agent',
+  copilot: 'agent',
+  'computer-use': 'agent',
+  decision: 'agent',
+  cli: 'cli',
+  wdsi: 'cli',
+  ollama: 'cli',
+  db: 'cli',
+  shortcuts: 'shortcuts',
+  workflow: 'shortcuts',
+  workflows: 'shortcuts',
+  tips: 'shortcuts',
+  examples: 'shortcuts',
+});
+
+const FALLBACK_HUNT247_COMMANDS = Object.freeze([
+  { name: 'start', description: 'Start 24/7 continuous autonomous hunt (API sync + clone unlocked + --all --ensemble + QA + draft staging)' },
+  { name: 'status', description: 'Show live 24/7 daemon status, tool count, and READY_TO_CLICK_SUBMIT drafts' },
+  { name: 'stop', description: 'Stop the running 24/7 autonomous hunt daemon cleanly' },
+  { name: 'once', description: 'Run one full end-to-end autonomous hunt cycle (supports --dry-run)' },
+  { name: 'inbox', description: 'Open/attach live CDP (:9222) HackerOne Inbox and list ready drafts' },
+  { name: 'vision', description: 'Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)' },
+  { name: 'gmail', description: 'Read-only sync of Gmail HackerOne private invites & triage RL outcomes' },
+  { name: 'direct', description: 'Run the 7-stage Threat Hunt Director sequence (@director)' },
+]);
+
+const FALLBACK_DIRECTOR_COMMANDS = Object.freeze([
+  { name: 'run', description: 'Run one 7-stage Threat Hunt Director cycle (streams to ModelFusion Director OutputChannel)' },
+  { name: 'start', description: 'Start the continuous 24/7 Threat Hunt Director daemon inside HugOS IDE (local_only=true)' },
+  { name: 'pause', description: 'Cooperatively pause the 24/7 Threat Hunt Director loop (persists checkpoint)' },
+  { name: 'resume', description: 'Resume the Threat Hunt Director loop from saved checkpoint or HITL pause' },
+  { name: 'stop', description: 'Stop the 24/7 Threat Hunt Director daemon and clean up child processes' },
+  { name: 'plan', description: 'Preview and validate all 7 Threat Hunt Director stages in dry-run mode (--dry-run)' },
+  { name: 'status', description: 'Show live 24/7 Director state, cycle count, queued targets, and stage summary' },
+  { name: 'sync-drafts', description: 'Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)' },
+]);
+
+const FALLBACK_H1_RFCHUNT_COMMANDS = Object.freeze([
+  { name: 'inspect_scope', description: 'Inspect HackerOne program scope, max severities, and rules of engagement' },
+  { name: 'check_inbox', description: 'Triage HackerOne inbox report statuses with HITL controls' },
+  { name: 'stage_draft', description: 'Validate RFCHunt staged draft JSON and populate HackerOne draft fields (HITL safe)' },
+  { name: 'computer-use', description: 'Run ModelFusion UI-TARS Computer Use for interactive HackerOne workflows' },
+  { name: 'autoprovision', description: 'Run RFCHunt autoprovision.py to auto-provision all security scanners and MCP tools' },
+  { name: 'rfchunt-all', description: 'Run RFCHunt rfc_hunt_swarm.py --all --ensemble --proxy security audit' },
+  { name: 'rfchunt-ensemble', description: 'Run RFCHunt --all --ensemble --proxy multi-engine security audit' },
+  { name: 'ensemble-audit', description: 'Alias for /rfchunt-ensemble (--all --ensemble --proxy)' },
+  { name: '247', description: 'Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)' },
+  { name: 'vision', description: 'Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)' },
+  { name: 'gmail', description: 'Read-only sync of Gmail HackerOne private invites & triage RL outcomes' },
+  { name: 'direct', description: 'Run the 7-stage Threat Hunt Director sequence (@director)' },
+  { name: 'api', description: 'Query HackerOne Hacker API v1 (balance, notifications, needs_action_reports, hacktivity, scope_exclusions, report_intents)' },
+  { name: 'package-poc', description: 'Create a redacted offline .zip verification archive for a staged draft' },
+  { name: 'save-portal-drafts', description: 'Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)' },
+]);
+
+const HUNT247_FLAGS = Object.freeze([
+  { flag: '--dry-run', description: 'Plan/validate without mutating state or spawning full exploit sweeps' },
+  { flag: '--headless-only', description: 'Run autonomous hunt without visible browser window launches' },
+  { flag: '--no-browser-hunt', description: 'Disable browser-based hunt steps and stay API/CLI-only' },
+  { flag: '--program <handle>', description: 'Scope autonomous hunt to a specific HackerOne program handle' },
+  { flag: '--target <path>', description: 'Explicit local repository or target path to audit' },
+  { flag: '--model <name>', description: 'Override LLM model tag for autonomous triage' },
+  { flag: '--restart', description: 'Cleanly restart the running @hunt247 daemon with updated configuration' },
+  { flag: '--force-rescan', description: 'Bypass recent scan cache and re-run full target analysis' },
+]);
+
+const RFCHUNT_FLAGS = Object.freeze([
+  { flag: '--all', description: 'Enable all RFCHunt security audit engines across the target' },
+  { flag: '--ensemble', description: 'Run multi-engine ensemble verification and cross-checking' },
+  { flag: '--disabled-tools <csv>', description: 'Comma-separated scanner IDs to exclude (e.g., already completed tools)' },
+  { flag: '--max-duration <sec>', description: 'Upper wall-clock timeout per scan/stage in seconds' },
+  { flag: '--proxy <auto|none|http://127.0.0.1:...>', description: 'Loopback proxy setting (non-loopback proxies are rejected)' },
+  { flag: '--dry-run', description: 'Preview argv and scan plan without executing external tools' },
+]);
+
+const AGENT_CURATED_COMMANDS = Object.freeze([
+  { name: 'computer-use', label: '@agent computer-use <goal>', description: 'Autonomous Computer Use & Web Navigation (UI-TARS)' },
+  { name: 'ui-tars', label: '@agent ui-tars <goal>', description: 'Autonomous UI-TARS perception-action desktop/web loop' },
+  { name: 'exam-solver', label: '@agent exam-solver <url/exam>', description: 'Autonomous Exam & Quiz Solver with HITL workspace' },
+  { name: 'map-directions', label: '@agent map-directions <route>', description: 'Map directions & route planning via Computer Use' },
+  { name: 'shopping', label: '@agent shopping <item>', description: 'Price comparison & shopping assistant' },
+  { name: 'ticket-booking', label: '@agent ticket-booking <details>', description: 'Flight & event ticket booking assistant' },
+  { name: 'desktop-click', label: '@agent desktop-click <coords>', description: 'OS mouse click at grounded coordinates' },
+  { name: 'desktop-type', label: '@agent desktop-type <text>', description: 'OS keyboard typing & hotkeys' },
+  { name: 'desktop-scroll', label: '@agent desktop-scroll <delta>', description: 'OS window scrolling' },
+  { name: 'screen-grounding', label: '@agent screen-grounding', description: 'Perceive & ground interactive elements on screen' },
+  { name: 'decision', label: '@agent decision "<query>" --choices "A, B, C"', description: 'Hybrid Decision Engine (Strands Decider 2B + Cloudflare Clef-Flash)' },
+  { name: 'update', label: '@agent /update', description: 'Update curated ~6,500 HF models across 45 tasks & provision Ollama tier' },
+  { name: 'rfchunt', label: '@agent /rfchunt', description: 'Invoke RFCHunt security & bug bounty workflows inside HugOS IDE' },
+  { name: 'hackerone', label: '@agent /hackerone', description: 'Interactive HackerOne scope inspection, inbox triage, and draft staging' },
+  { name: 'hackerone-interactive', label: '@agent /hackerone-interactive', description: 'HackerOne interactive Computer Use workflow with HITL safety gates' },
+]);
+
+const CLI_CURATED_ENTRIES = Object.freeze([
+  { label: 'cli.exe', description: 'Authoritative ModelFusion Master CLI binary (target/release/cli.exe)' },
+  { label: 'cliide.exe', description: 'Dedicated HugOS IDE execution binary (prioritized by extension.js)' },
+  { label: 'clibrowser.exe', description: 'Dedicated HugOS Browser execution binary for Computer Use & UI-TARS' },
+  { label: 'climcp.exe', description: 'Dedicated HugOS MCP Server execution binary' },
+  { label: 'cli.exe --sys-info', description: 'Inspect available runtime RAM, free VRAM, GPU, and Ollama model tier' },
+  { label: 'cli.exe --update --db-path "IDE/db/hf_models.db"', description: 'Fast curated engine: ingest ~6,500 top workhorse models & provision Ollama' },
+  { label: 'cli.exe --updatedb --db-path "IDE/db/hf_models.db"', description: 'Full registry crawler: ingest all 2M+ Hugging Face models (optional --max-models <N>)' },
+  { label: 'cli.exe --decision "<query>" --choices "A, B, C"', description: 'Hybrid Decision Engine (--decision-mode hybrid|strands|clef|fast)' },
+  { label: 'python scripts/submit_to_wdsi.py --all --no-launch', description: 'Submit all Authenticode-signed binaries & MSIs to Microsoft WDSI headlessly' },
+  { label: 'python scripts/submit_to_wdsi.py --all --interactive', description: 'Submit Authenticode-signed binaries & MSIs to Microsoft WDSI interactively' },
+]);
+
+const SHORTCUT_ENTRIES = Object.freeze([
+  { task: 'Start hunting', command: '@hunt247 /start  or  @director /start', notes: 'Starts 24/7 autonomous hunt or 7-stage Director daemon' },
+  { task: 'Restart after update', command: '@hunt247 /start --restart', notes: 'Cleanly restarts @hunt247 daemon to pick up patched scripts' },
+  { task: 'Stage verified drafts', command: '@hackerone /save-portal-drafts  or  @director /sync-drafts', notes: 'Saves verified drafts to HackerOne More -> Draft (Draft-Only HITL)' },
+  { task: 'Check live logs', command: 'View -> Output -> ModelFusion Director', notes: 'Also inspect rfchunt and rfchunt Provisioning OutputChannels' },
+  { task: 'Package a PoC zip', command: '@hackerone /package-poc  or  @rfchunt /package-poc', notes: 'Creates a redacted offline .zip verification archive' },
+  { task: 'Submit to WDSI interactively', command: 'python scripts/submit_to_wdsi.py --all --interactive', notes: 'Use --all --no-launch for headless WDSI submission' },
+  { task: 'Update HF model catalog', command: '@agent /update  or  cli.exe --update --db-path "IDE/db/hf_models.db"', notes: 'Refreshes ~6,500 curated models and provisions Ollama' },
+]);
+
+function loadHelpPackageParticipants(packageJsonPath) {
+  if (!packageJsonPath) return null;
+  try {
+    if (!fs.existsSync(packageJsonPath)) return null;
+    const raw = fs.readFileSync(packageJsonPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const list = parsed && parsed.contributes && Array.isArray(parsed.contributes.chatParticipants)
+      ? parsed.contributes.chatParticipants
+      : null;
+    if (!list) return null;
+
+    const byId = new Map();
+    const byName = new Map();
+    const seenDedupe = new Set();
+    const dedupedCommands = [];
+
+    for (const p of list) {
+      if (!p || typeof p !== 'object') continue;
+      const pid = String(p.id || '').trim();
+      const pname = String(p.name || '').trim();
+      const cmds = Array.isArray(p.commands) ? p.commands : [];
+      const normCmds = cmds
+        .filter((c) => c && typeof c === 'object' && c.name)
+        .map((c) => ({
+          name: String(c.name).trim(),
+          description: String(c.description || '').trim(),
+        }));
+      if (pid) byId.set(pid, normCmds);
+      if (pname && !byName.has(pname)) byName.set(pname, normCmds);
+
+      for (const c of normCmds) {
+        const dedupeKey = `@${(pname || pid).toLowerCase()} /${c.name.toLowerCase()}`;
+        if (seenDedupe.has(dedupeKey)) continue;
+        seenDedupe.add(dedupeKey);
+        dedupedCommands.push({
+          participantId: pid,
+          participantName: pname || pid,
+          command: c.name,
+          description: c.description,
+        });
+      }
+    }
+
+    return { byId, byName, dedupedCommands };
+  } catch (_) {
+    return null;
+  }
+}
+
+function resolveCommandsForParticipant(pkgInfo, participantId, participantName, fallbackList) {
+  if (pkgInfo) {
+    const fromId = participantId ? pkgInfo.byId.get(participantId) : null;
+    if (Array.isArray(fromId) && fromId.length > 0) return fromId;
+    const fromName = participantName ? pkgInfo.byName.get(participantName) : null;
+    if (Array.isArray(fromName) && fromName.length > 0) return fromName;
+  }
+  return fallbackList;
+}
+
+function buildSearchCatalog(pkgInfo) {
+  const entries = [];
+  const seen = new Set();
+  const pushEntry = (topic, label, description) => {
+    const key = `${topic}::${label.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    entries.push({
+      topic,
+      label,
+      description: String(description || '').trim(),
+      haystack: `${topic} ${label} ${description || ''}`.toLowerCase(),
+    });
+  };
+
+  for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.hunt247', 'hunt247', FALLBACK_HUNT247_COMMANDS)) {
+    pushEntry('hunt247', `@hunt247 /${c.name}`, c.description);
+  }
+  for (const f of HUNT247_FLAGS) {
+    pushEntry('hunt247', `@hunt247 ${f.flag}`, f.description);
+  }
+  pushEntry('hunt247', 'CDP :9222', 'Reuses authenticated Chrome/Chromium CDP session on port 9222 (HITL-safe)');
+  pushEntry('hunt247', 'View -> Output -> ModelFusion Director', 'Live OutputChannel logs for @hunt247 and @director');
+
+  for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.director', 'director', FALLBACK_DIRECTOR_COMMANDS)) {
+    pushEntry('director', `@director /${c.name}`, c.description);
+  }
+  pushEntry('director', 'local_only=true', '24/7 Threat Hunt Director cycles enforce local_only=true & Draft-Only HITL');
+  pushEntry('director', 'View -> Output -> ModelFusion Director', 'Live 7-stage logs (also rfchunt and rfchunt Provisioning)');
+
+  for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.rfchunt', 'rfchunt', FALLBACK_H1_RFCHUNT_COMMANDS)) {
+    pushEntry('rfchunt', `@rfchunt /${c.name}`, c.description);
+  }
+  for (const f of RFCHUNT_FLAGS) {
+    pushEntry('rfchunt', `@rfchunt ${f.flag}`, f.description);
+  }
+
+  for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.hackerone', 'hackerone', FALLBACK_H1_RFCHUNT_COMMANDS)) {
+    pushEntry('hackerone', `@hackerone /${c.name}`, c.description);
+  }
+  pushEntry('hackerone', 'Draft-Only HITL', 'submission_allowed: false, auto_submit_forbidden: true — never auto-submits');
+
+  for (const c of AGENT_CURATED_COMMANDS) {
+    pushEntry('agent', c.label, c.description);
+  }
+  for (const c of CLI_CURATED_ENTRIES) {
+    pushEntry('cli', c.label, c.description);
+  }
+  for (const s of SHORTCUT_ENTRIES) {
+    pushEntry('shortcuts', `${s.task}: ${s.command}`, s.notes);
+  }
+
+  if (pkgInfo && Array.isArray(pkgInfo.dedupedCommands)) {
+    for (const item of pkgInfo.dedupedCommands) {
+      const pname = String(item.participantName || '');
+      const lowerName = pname.toLowerCase();
+      let topic = 'agent';
+      if (lowerName === 'hunt247') topic = 'hunt247';
+      else if (lowerName === 'director') topic = 'director';
+      else if (lowerName === 'rfchunt') topic = 'rfchunt';
+      else if (lowerName === 'hackerone') topic = 'hackerone';
+      else if (lowerName === 'help') topic = 'all';
+      else if (lowerName === 'terminal') topic = 'cli';
+      pushEntry(topic, `@${pname} /${item.command}`, item.description);
+    }
+  }
+
+  return entries;
+}
+
+function formatTopicMarkdown(topic, pkgInfo) {
+  if (topic === 'all') {
+    const h247Count = resolveCommandsForParticipant(pkgInfo, 'hugos.hunt247', 'hunt247', FALLBACK_HUNT247_COMMANDS).length;
+    const dirCount = resolveCommandsForParticipant(pkgInfo, 'hugos.director', 'director', FALLBACK_DIRECTOR_COMMANDS).length;
+    const rfcCount = resolveCommandsForParticipant(pkgInfo, 'hugos.rfchunt', 'rfchunt', FALLBACK_H1_RFCHUNT_COMMANDS).length;
+    const h1Count = resolveCommandsForParticipant(pkgInfo, 'hugos.hackerone', 'hackerone', FALLBACK_H1_RFCHUNT_COMMANDS).length;
+    return [
+      '### HugOS IDE Chat & CLI Reference (`@help`)',
+      '',
+      '| Participant | Role | Key Commands / Scope |',
+      '|---|---|---|',
+      '| `@help` | Offline instant command & flag guide | `/all`, `/hunt247`, `/director`, `/rfchunt`, `/hackerone`, `/agent`, `/cli`, `/shortcuts` |',
+      `| \`@hunt247\` | 24/7 autonomous RFCHunt + HackerOne hunter | ${h247Count} commands (\`/start\`, \`/status\`, \`/stop\`, \`/once\`, \`/inbox\`, \`/vision\`, \`/gmail\`, \`/direct\`) |`,
+      `| \`@director\` | 7-stage Threat Hunt Director orchestrator | ${dirCount} commands (\`/run\`, \`/start\`, \`/pause\`, \`/resume\`, \`/stop\`, \`/plan\`, \`/status\`, \`/sync-drafts\`) |`,
+      `| \`@rfchunt\` | RFCHunt MCP security & ensemble scanner | ${rfcCount} commands (\`/rfchunt-all\`, \`/rfchunt-ensemble\`, \`/autoprovision\`, \`/package-poc\`, ...) |`,
+      `| \`@hackerone\` | HackerOne interactive HITL Computer Use | ${h1Count} commands (\`/api\`, \`/check_inbox\`, \`/inspect_scope\`, \`/stage_draft\`, \`/save-portal-drafts\`, \`/package-poc\`) |`,
+      '| `@agent` | ModelFusion AI coding, Computer Use & Decision Engine | `/computer-use`, `ui-tars`, `/exam-solver`, `/decision`, `/update`, `/rfchunt`, `/hackerone` |',
+      '| `@vscode` | Built-in VS Code / HugOS workbench assistant | Editor, settings, workspace search, commands |',
+      '| `@terminal` | Integrated terminal command assistant | Shell commands, build/test diagnostics, CLI flags |',
+      '',
+      '> **Note:** `@rl` / `@restrl` are declared in `package.json` without an active chat handler yet.',
+      '',
+      '**Quick-Start Examples:**',
+      '- `@hunt247 /start --program github` — Start 24/7 autonomous hunt with live CDP (`:9222`) reuse',
+      '- `@director /plan` — Preview all 7 Threat Hunt Director stages (`--dry-run`)',
+      '- `@hackerone /save-portal-drafts` — Sync verified drafts to HackerOne More -> Draft',
+      '- `@agent /update` — Refresh curated HF model catalog & provision local Ollama tier',
+      '',
+      '**Draft-Only HITL Invariant:** `submission_allowed: false`, `auto_submit_forbidden: true` — never auto-submits reports and never bypasses Turnstile, CAPTCHA, 2FA, or login prompts.',
+      '',
+      `Run \`@help <topic>\` (\`${HUGOS_HELP_TOPICS.join('`, `')}\`) or \`@help <keyword>\` to search any command or flag.`,
+    ].join('\n');
+  }
+
+  if (topic === 'hunt247') {
+    const cmds = resolveCommandsForParticipant(pkgInfo, 'hugos.hunt247', 'hunt247', FALLBACK_HUNT247_COMMANDS);
+    return [
+      '### `@hunt247` — 24/7 Autonomous Bug Bounty Hunter',
+      '',
+      '**Slash Commands (8):**',
+      ...cmds.map((c) => `- \`@hunt247 /${c.name}\` — ${c.description}`),
+      '',
+      '**Supported Flags:**',
+      ...HUNT247_FLAGS.map((f) => `- \`${f.flag}\` — ${f.description}`),
+      '',
+      '- **CDP `:9222` Session Reuse:** Attaches to existing authenticated Chrome/Chromium on port `9222` (pauses for HITL on Turnstile/CAPTCHA/2FA/login).',
+      '- **Live Logs Tip:** Open `View -> Output -> ModelFusion Director` (plus sibling `rfchunt` and `rfchunt Provisioning` channels).',
+    ].join('\n');
+  }
+
+  if (topic === 'director') {
+    const cmds = resolveCommandsForParticipant(pkgInfo, 'hugos.director', 'director', FALLBACK_DIRECTOR_COMMANDS);
+    return [
+      '### `@director` — 7-Stage Threat Hunt Director',
+      '',
+      '**Slash Commands (8):**',
+      ...cmds.map((c) => `- \`@director /${c.name}\` — ${c.description}`),
+      '',
+      '- **24/7 Safety (`local_only=true`):** Continuous 24/7 Director cycles enforce `local_only=true` with Draft-Only HITL (`submission_allowed: false`, `auto_submit_forbidden: true`).',
+      '- **Live Logs Tip:** Open `View -> Output -> ModelFusion Director` (or run `hugos.director.showLogs`).',
+    ].join('\n');
+  }
+
+  if (topic === 'rfchunt') {
+    const cmds = resolveCommandsForParticipant(pkgInfo, 'hugos.rfchunt', 'rfchunt', FALLBACK_H1_RFCHUNT_COMMANDS);
+    return [
+      `### \`@rfchunt\` — RFCHunt Security & Bug Bounty (${cmds.length} Commands)`,
+      '',
+      '**Slash Commands:**',
+      ...cmds.map((c) => `- \`@rfchunt /${c.name}\` — ${c.description}`),
+      '',
+      '**Key CLI & Ensemble Scan Flags:**',
+      ...RFCHUNT_FLAGS.map((f) => `- \`${f.flag}\` — ${f.description}`),
+    ].join('\n');
+  }
+
+  if (topic === 'hackerone') {
+    const cmds = resolveCommandsForParticipant(pkgInfo, 'hugos.hackerone', 'hackerone', FALLBACK_H1_RFCHUNT_COMMANDS);
+    return [
+      `### \`@hackerone\` — HackerOne Interactive HITL (${cmds.length} Commands)`,
+      '',
+      '**Slash Commands:**',
+      ...cmds.map((c) => `- \`@hackerone /${c.name}\` — ${c.description}`),
+      '',
+      '**Key Portal & API Workflows:**',
+      '- `@hackerone /api` — Query HackerOne Hacker API v1 (`balance`, `notifications`, `needs_action_reports`, `hacktivity`, `scope_exclusions`, `report_intents`)',
+      '- `@hackerone /package-poc` — Build a redacted offline `.zip` verification archive ready for manual portal upload',
+      '- `@hackerone /save-portal-drafts` — Sync verified drafts & API intents into HackerOne More -> Draft',
+      '',
+      '**Draft-Only HITL Enforced:** `submission_allowed: false`, `auto_submit_forbidden: true` — human review & manual click required for submission.',
+    ].join('\n');
+  }
+
+  if (topic === 'agent') {
+    return [
+      '### `@agent` — Computer Use, UI-TARS, Decision Engine & Catalog',
+      '',
+      '**Key Slash Commands & Tools:**',
+      ...AGENT_CURATED_COMMANDS.map((c) => `- \`${c.label}\` — ${c.description}`),
+    ].join('\n');
+  }
+
+  if (topic === 'cli') {
+    return [
+      '### ModelFusion Master CLI & WDSI Commands',
+      '',
+      '**18-Way Parity Binaries & Key Invocations:**',
+      ...CLI_CURATED_ENTRIES.map((c) => `- \`${c.label}\` — ${c.description}`),
+    ].join('\n');
+  }
+
+  // shortcuts
+  return [
+    '### HugOS IDE & Bug Bounty Cheat Sheet (`@help /shortcuts`)',
+    '',
+    '| Task | Command | Notes |',
+    '|---|---|---|',
+    ...SHORTCUT_ENTRIES.map((s) => `| ${s.task} | \`${s.command}\` | ${s.notes} |`),
+  ].join('\n');
+}
+
+function buildHugosHelpMarkdown(topicOrQuery = '', opts = {}) {
+  const pkgInfo = loadHelpPackageParticipants(opts && opts.packageJsonPath);
+  const cleaned = String(topicOrQuery || '')
+    .trim()
+    .replace(/^[@/]+/, '')
+    .trim()
+    .toLowerCase();
+
+  const tokens = cleaned ? cleaned.split(/\s+/) : [];
+  const rawTopic = tokens[0] || '';
+  const subQuery = tokens.slice(1).join(' ');
+  const resolvedTopic = Object.prototype.hasOwnProperty.call(HELP_TOPIC_ALIASES, rawTopic)
+    ? HELP_TOPIC_ALIASES[rawTopic]
+    : null;
+
+  if (resolvedTopic && !subQuery) {
+    return formatTopicMarkdown(resolvedTopic, pkgInfo);
+  }
+
+  const catalog = buildSearchCatalog(pkgInfo);
+  const maxResults = 25;
+  let matches = [];
+
+  if (cleaned) {
+    matches = catalog.filter((entry) => entry.haystack.includes(cleaned));
+  }
+  if (matches.length === 0 && resolvedTopic && subQuery) {
+    const cleanSub = subQuery.replace(/^[@/]+/, '').trim();
+    if (cleanSub) {
+      matches = catalog.filter(
+        (entry) => entry.topic === resolvedTopic && entry.haystack.includes(cleanSub)
+      );
+    }
+  }
+
+  if (matches.length > 0) {
+    const shown = matches.slice(0, maxResults);
+    const scopeLabel = resolvedTopic && subQuery ? `${resolvedTopic}: ${subQuery}` : cleaned;
+    const lines = [
+      `### \`@help\` Search Results for \`${scopeLabel}\` (${matches.length} match${matches.length === 1 ? '' : 'es'}${matches.length > maxResults ? `, showing first ${maxResults}` : ''})`,
+      '',
+      ...shown.map((m) => `- **[${m.topic}]** \`${m.label}\`${m.description ? ` — ${m.description}` : ''}`),
+      '',
+      `Run \`@help /all\` for the full participant overview or \`@help <topic>\` (\`${HUGOS_HELP_TOPICS.join('`, `')}\`).`,
+    ];
+    return lines.join('\n');
+  }
+
+  return [
+    `### \`@help\` — No matching commands or flags for \`${cleaned || String(topicOrQuery || '').trim()}\``,
+    '',
+    'Try `@help /all` for the complete overview, or pick one of the 8 help topics:',
+    ...HUGOS_HELP_TOPICS.map((t) => `- \`@help /${t}\``),
+  ].join('\n');
+}
+
 module.exports = {
+  HUGOS_HELP_TOPICS,
+  buildHugosHelpMarkdown,
   VALID_ACTIONS,
   HACKERONE_API_ACTIONS,
   HITL_INVARIANTS,
