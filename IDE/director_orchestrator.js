@@ -3467,13 +3467,13 @@ class DirectorDaemon {
         const defaultCpuModel = freeGb >= 22
           ? 'huihui_ai/glm-4.7-flash-abliterated:latest'
           : 'huihui_ai/foundation-sec-abliterated:8b';
-        if (childEnv.OLLAMA_MODEL === undefined) {
+        if (!String(childEnv.OLLAMA_MODEL || '').trim()) {
           childEnv.OLLAMA_MODEL = defaultCpuModel;
         }
-        if (childEnv.RFCHUNT_OLLAMA_MODEL === undefined) {
+        if (!String(childEnv.RFCHUNT_OLLAMA_MODEL || '').trim()) {
           childEnv.RFCHUNT_OLLAMA_MODEL = defaultCpuModel;
         }
-        if (childEnv.RFCHUNT_DISABLE_FUSION === undefined) {
+        if (!String(childEnv.RFCHUNT_DISABLE_FUSION || '').trim()) {
           childEnv.RFCHUNT_DISABLE_FUSION = '1';
         }
       }

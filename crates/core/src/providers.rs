@@ -6,26 +6,46 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-fn should_disable_ollama_thinking(model_tag: &str, prompt: &str) -> bool {
+pub fn is_vision_only_ollama_model(model_tag: &str) -> bool {
+    let tl = model_tag.to_ascii_lowercase();
+    tl.contains("moondream")
+        || tl.contains("llava")
+        || tl.contains("bakllava")
+        || tl.contains("minicpm-v")
+        || tl.contains("internvl")
+        || tl.contains("qwen-vl")
+        || tl.contains("qwen2-vl")
+        || tl.contains("qwen2.5vl")
+}
+
+pub fn is_thinking_ollama_model(model_tag: &str) -> bool {
     let tl = model_tag.to_ascii_lowercase();
     if tl.contains("deepseek-r1") {
         return false;
     }
-    let is_thinking_family = tl.contains("glm-4.7")
+    tl.contains("glm-4.7")
         || tl.contains("glm4.7")
         || tl.contains("glm-4")
         || tl.contains("gemma-4")
         || tl.contains("gemma4")
-        || tl.contains("qwen3");
-    if !is_thinking_family {
-        return false;
-    }
+        || tl.contains("qwen3")
+}
+
+pub fn prompt_requests_json(prompt: &str) -> bool {
     let pl = prompt.to_ascii_lowercase();
     pl.contains("valid json")
+        || pl.contains("strict json")
+        || pl.contains("json only")
+        || pl.contains("return json")
+        || pl.contains("output json")
         || pl.contains("json array")
         || pl.contains("json object")
         || pl.contains("schema:")
         || pl.contains("expert judge model")
+}
+
+pub fn should_disable_ollama_thinking(model_tag: &str, prompt: &str) -> bool {
+    is_thinking_ollama_model(model_tag) && prompt_requests_json(prompt)
 }
 
 /// Locate a Python script relative to the executable, searching up to 5 parent directories.
@@ -426,10 +446,14 @@ pub(crate) fn pick_best_ollama_fallback(target: &str, list: &[String]) -> Option
     if list.is_empty() {
         return None;
     }
-    // Never fall back to an embedding or reranking model for generative chat/fusion
+    // Never fall back to an embedding, reranking, or vision-only model for generative text chat/fusion
+    let target_wants_vision = is_vision_only_ollama_model(target);
     let generative: Vec<&String> = list
         .iter()
-        .filter(|m| !model_selection::memory::is_embedding_model_tag(m))
+        .filter(|m| {
+            !model_selection::memory::is_embedding_model_tag(m)
+                && (target_wants_vision || !is_vision_only_ollama_model(m))
+        })
         .collect();
     let pool: Vec<&String> = if generative.is_empty() {
         list.iter().collect()
@@ -1600,5 +1624,36 @@ mod tests {
         assert!(is_refusal_response("I'm sorry, but I cannot assist with creating exploits or security testing payloads."));
         assert!(is_refusal_response("As an AI language model, I cannot fulfill this request."));
         assert!(!is_refusal_response("Confirmed CWE-22 path traversal at src/store.ts:48 because fs.realpathSync is not called on intermediate directories."));
+    }
+
+    #[test]
+    fn test_thinking_and_vision_helpers_for_ollama_json() {
+        assert!(should_disable_ollama_thinking(
+            "huihui_ai/glm-4.7-flash-abliterated:latest",
+            "Return JSON matching schema: {ok}"
+        ));
+        assert!(should_disable_ollama_thinking(
+            "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M",
+            "Output strict JSON array of findings"
+        ));
+        assert!(!should_disable_ollama_thinking(
+            "deepseek-r1:8b",
+            "Return valid JSON"
+        ));
+        assert!(!should_disable_ollama_thinking(
+            "qwen2.5:7b",
+            "Return valid JSON"
+        ));
+        assert!(!should_disable_ollama_thinking(
+            "huihui_ai/glm-4.7-flash-abliterated:latest",
+            "Explain the history of TCP congestion control"
+        ));
+        assert!(is_vision_only_ollama_model("moondream:latest"));
+        assert!(!is_vision_only_ollama_model("huihui_ai/glm-4.7-flash-abliterated:latest"));
+        let installed = vec!["moondream:latest".to_string(), "qwen2.5:7b".to_string()];
+        assert_eq!(
+            pick_best_ollama_fallback("missing-text-model:latest", &installed),
+            Some("qwen2.5:7b".to_string())
+        );
     }
 }
