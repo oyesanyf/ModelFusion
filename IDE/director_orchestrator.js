@@ -1503,6 +1503,238 @@ function getSeverityRank(sev) {
   return SEVERITY_RANK[s] !== undefined ? SEVERITY_RANK[s] : 1;
 }
 
+function isTelemetryNotFinding(item) {
+  if (!item || typeof item !== 'object') return true;
+  const hasLoc = Boolean(String(item.file_path || item.file || item.path || '').trim());
+  const hasId = Boolean(String(item.title || item.name || item.summary || item.rule_id || item.rule || '').trim());
+  if (!hasLoc && !hasId) return true;
+  if (
+    typeof item.status === 'string' &&
+    /^skipped_/i.test(item.status) &&
+    (item.findings === 0 || typeof item.findings === 'number' || Boolean(item.telemetry)) &&
+    !hasLoc
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractStage3Findings(stage3Results) {
+  if (!Array.isArray(stage3Results)) return [];
+  const out = [];
+  for (const item of stage3Results) {
+    if (!item || typeof item !== 'object') continue;
+    if (Array.isArray(item.findings)) {
+      for (const sub of item.findings) {
+        if (sub && typeof sub === 'object' && !isTelemetryNotFinding(sub)) {
+          out.push(sub);
+        }
+      }
+      continue;
+    }
+    if (item.finding && typeof item.finding === 'object') {
+      if (!isTelemetryNotFinding(item.finding)) {
+        out.push(item.finding);
+      }
+      continue;
+    }
+    if (!isTelemetryNotFinding(item)) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function getVerifySeverityScore(sev) {
+  const s = String(sev || '').trim().toUpperCase();
+  if (s === 'CRITICAL') return 5;
+  if (s === 'HIGH') return 4;
+  if (s === 'MEDIUM' || s === 'MODERATE') return 3;
+  if (s === 'LOW') return 2;
+  if (s === 'INFO' || s === 'INFORMATIONAL') return 1;
+  return 0;
+}
+
+function selectTopVerifiableCandidates(candidates, opts = {}) {
+  if (!Array.isArray(candidates)) return [];
+  const { limit = 6, repoRoot = '' } = opts || {};
+  const maxLimit = Number(limit);
+  if (!Number.isFinite(maxLimit) || maxLimit <= 0) return [];
+
+  const repoRootAbs = typeof repoRoot === 'string' && repoRoot.trim()
+    ? path.resolve(repoRoot.trim())
+    : '';
+  const checkFileExists = Boolean(repoRootAbs && fs.existsSync(repoRootAbs));
+  const normCmp = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
+
+  const ranked = [];
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const c = candidates[idx];
+    if (!c || typeof c !== 'object' || isTelemetryNotFinding(c)) continue;
+
+    const filePath = String(c.file_path || c.file || c.path || '').trim();
+    if (!filePath) continue;
+
+    const identity = String(c.title || c.name || c.summary || c.rule_id || c.rule || '').trim();
+    if (!identity) continue;
+
+    if (c.false_positive === true || String(c.epistemic_status || '').trim().toUpperCase() === 'REFUTED') {
+      continue;
+    }
+
+    if (!c.severity && !c.calibrated_severity && !c.severity_rating && !c.rule_id && !c.cwe && !c.weakness_cwe) {
+      continue;
+    }
+
+    if (
+      /(?:^|[\\/])(?:tests?|__tests__|fixtures?|mocks?|examples?|node_modules|vendor)(?:[\\/]|$)/i.test(filePath) ||
+      /(?:\.test|\.spec|\.d)\.[jt]sx?$/i.test(filePath) ||
+      /\.(?:md|markdown|rst|txt|lock)$/i.test(filePath)
+    ) {
+      continue;
+    }
+
+    const resolvedPath = path.isAbsolute(filePath)
+      ? path.resolve(filePath)
+      : (repoRootAbs ? path.resolve(repoRootAbs, filePath) : '');
+
+    if (repoRootAbs && resolvedPath) {
+      const rel = path.relative(normCmp(repoRootAbs), normCmp(resolvedPath));
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+        continue;
+      }
+    }
+
+    if (checkFileExists && resolvedPath && !fs.existsSync(resolvedPath)) {
+      continue;
+    }
+
+    const sevScore = getVerifySeverityScore(c.calibrated_severity || c.severity || c.severity_rating);
+    const hasPocCmd = Array.isArray(c.poc_cmd) && c.poc_cmd.length > 0 ? 1 : 0;
+    const hasCwe = (c.cwe || c.weakness_cwe || c.cwe_id) ? 1 : 0;
+    const lineNum = Number(c.line || c.line_number || c.start_line || 0);
+    const hasLine = Number.isFinite(lineNum) && lineNum > 0 ? 1 : 0;
+    const poeLevel = Number.isFinite(Number(c.poe_level)) ? Number(c.poe_level) : 0;
+
+    ranked.push({
+      cand: c,
+      idx,
+      sevScore,
+      hasPocCmd,
+      hasCwe,
+      hasLine,
+      poeLevel,
+    });
+  }
+
+  ranked.sort((a, b) => {
+    if (b.sevScore !== a.sevScore) return b.sevScore - a.sevScore;
+    if (b.hasPocCmd !== a.hasPocCmd) return b.hasPocCmd - a.hasPocCmd;
+    if (b.hasCwe !== a.hasCwe) return b.hasCwe - a.hasCwe;
+    if (b.hasLine !== a.hasLine) return b.hasLine - a.hasLine;
+    if (b.poeLevel !== a.poeLevel) return b.poeLevel - a.poeLevel;
+    return a.idx - b.idx;
+  });
+
+  return ranked.slice(0, Math.floor(maxLimit)).map((entry) => entry.cand);
+}
+
+function mergeEvidenceVerifierResult(cand, evRes) {
+  if (!cand || typeof cand !== 'object' || !evRes || typeof evRes !== 'object') {
+    return cand;
+  }
+  const evResult = (evRes.result && typeof evRes.result === 'object') ? evRes.result : evRes;
+  cand.evidence_verifier_result = evResult;
+
+  const af = (evRes.annotated_finding && typeof evRes.annotated_finding === 'object')
+    ? evRes.annotated_finding
+    : null;
+  const evStatus = String(evResult.status || (af && af.verification_status) || '').trim().toLowerCase();
+  const isConfirmedRuntime = (
+    evStatus === 'reproduced_counterexample' ||
+    evStatus === 'confirmed_runtime' ||
+    evStatus === 'verified_runtime'
+  ) && !evResult.flaky;
+  const isRefuted = (
+    evStatus === 'refuted_false_positive' ||
+    evStatus === 'refuted' ||
+    (af && String(af.epistemic_status || '').trim().toUpperCase() === 'REFUTED')
+  );
+
+  const isNonEmptyVal = (v) => v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '');
+  const candEpistemic = String(cand.epistemic_status || '').trim().toUpperCase();
+
+  if (af) {
+    for (const key of [
+      'evidence_verifier',
+      'independent_oracle_id',
+      'verifier_counterexample',
+      'verification_backend',
+      'verification_status',
+      'poc_transcript',
+      'counterexample_witness',
+      'evidence_lane',
+      'status_justification',
+    ]) {
+      if (isNonEmptyVal(af[key]) && !isNonEmptyVal(cand[key])) {
+        cand[key] = af[key];
+      }
+    }
+
+    if (Array.isArray(af.independent_oracles) && af.independent_oracles.length > 0) {
+      const existingOracles = Array.isArray(cand.independent_oracles) ? cand.independent_oracles : [];
+      cand.independent_oracles = Array.from(new Set([...existingOracles, ...af.independent_oracles].filter(Boolean)));
+    }
+
+    if (af.poe_level !== undefined && af.poe_level !== null) {
+      const nextPoeRaw = Number(af.poe_level);
+      if (Number.isFinite(nextPoeRaw)) {
+        const nextPoe = isConfirmedRuntime ? nextPoeRaw : Math.min(nextPoeRaw, 2);
+        cand.poe_level = Math.max(Number(cand.poe_level || 0), nextPoe);
+      }
+    }
+
+    for (const boolKey of [
+      'poc_verified_runtime',
+      'has_independent_runtime_oracle',
+      'runtime_boundary_test_passed',
+      'runtime_poc_passed',
+    ]) {
+      if (isConfirmedRuntime && af[boolKey] === true) {
+        cand[boolKey] = true;
+      }
+    }
+
+    const afEpistemic = String(af.epistemic_status || '').trim().toUpperCase();
+    if (isConfirmedRuntime && (afEpistemic === 'PROVEN_RUNTIME' || af.poc_verified_runtime === true)) {
+      cand.epistemic_status = 'PROVEN_RUNTIME';
+    } else if (isRefuted && candEpistemic !== 'PROVEN_RUNTIME') {
+      cand.epistemic_status = 'REFUTED';
+      cand.false_positive = true;
+    } else if (afEpistemic === 'PROVEN_STATIC_INVARIANT' && candEpistemic !== 'PROVEN_RUNTIME') {
+      cand.epistemic_status = 'PROVEN_STATIC_INVARIANT';
+    }
+  } else if (isRefuted && candEpistemic !== 'PROVEN_RUNTIME') {
+    cand.epistemic_status = 'REFUTED';
+    cand.false_positive = true;
+  }
+
+  if (isConfirmedRuntime && !isNonEmptyVal(cand.poc_transcript)) {
+    const rawTranscript = evResult.transcript || evResult.stdout || evResult.counterexample;
+    if (isNonEmptyVal(rawTranscript)) {
+      cand.poc_transcript = typeof rawTranscript === 'string' ? rawTranscript : JSON.stringify(rawTranscript);
+    }
+  }
+
+  return cand;
+}
+
+function countReadyDraftsMarkdown(rawReady) {
+  if (!rawReady || typeof rawReady !== 'string' || !rawReady.trim()) return 0;
+  const headingMatches = rawReady.match(/^#{2,3}\s+/gm);
+  return headingMatches ? headingMatches.length : 0;
+}
+
 function normalizeCandidateFinding(rawF, toolName = '') {
   if (!rawF || typeof rawF !== 'object') return rawF;
   const norm = Object.assign({}, rawF);
@@ -4671,6 +4903,7 @@ class DirectorDaemon {
             oodaOutput = oodaRetry.result;
             const topCands = Array.isArray(oodaOutput && oodaOutput.top_candidates) ? oodaOutput.top_candidates : [];
             const s3Res = Array.isArray(oodaOutput && oodaOutput.stage3_results) ? oodaOutput.stage3_results : [];
+            const s3Findings = extractStage3Findings(s3Res);
             const clustersArr = Array.isArray(oodaOutput && oodaOutput.clusters) ? oodaOutput.clusters : [];
             const factsArr = Array.isArray(oodaOutput && oodaOutput.facts) ? oodaOutput.facts : [];
             const s1ProdCount = Number(
@@ -4678,19 +4911,28 @@ class DirectorDaemon {
               (oodaOutput && oodaOutput.stage1 && oodaOutput.stage1.production_count) ??
               0
             ) || 0;
+            const rawPreviewSource = topCands.length > 0
+              ? topCands
+              : (s3Findings.length > 0 ? s3Findings : clustersArr);
+            const cleanPreviewPool = rawPreviewSource
+              .map((item) => normalizeCandidateFinding(item, 'bb_run_fast_ooda'))
+              .filter((item) => !isTelemetryNotFinding(item));
+            const verifyRepoRootS5 = /^https?:\/\//i.test(String(activeTarget || '')) ? '' : String(activeTarget || '');
+            const rankedPreview = selectTopVerifiableCandidates(cleanPreviewPool, { limit: 5, repoRoot: verifyRepoRootS5 });
+            const previewCands = rankedPreview.length > 0 ? rankedPreview : cleanPreviewPool.slice(0, 5);
             const candCount = topCands.length > 0
-              ? topCands.length
-              : (s3Res.length > 0
-                ? s3Res.length
+              ? cleanPreviewPool.length
+              : (s3Findings.length > 0
+                ? s3Findings.length
                 : (clustersArr.length > 0
                   ? clustersArr.length
                   : (oodaOutput && oodaOutput.findings_count != null ? Number(oodaOutput.findings_count) : s1ProdCount)));
+            const s3TelPart = s3Res.length > 0 ? `, stage3_telemetry=${s3Res.length}` : '';
             this._logVerbose(
               'fast_ooda',
-              `bb_run_fast_ooda complete: s1_prod=${s1ProdCount}, clusters=${clustersArr.length}, facts=${factsArr.length}, candidates=${candCount}`,
+              `bb_run_fast_ooda complete: s1_prod=${s1ProdCount}, clusters=${clustersArr.length}, facts=${factsArr.length}, candidates=${candCount}${s3TelPart}`,
               cycleOptions
             );
-            const previewCands = (topCands.length > 0 ? topCands : (s3Res.length > 0 ? s3Res : clustersArr)).slice(0, 5);
             for (let ci = 0; ci < previewCands.length; ci++) {
               const cand = previewCands[ci] || {};
               const sev = String(cand.severity || cand.severity_rating || 'info').toLowerCase();
@@ -5553,10 +5795,11 @@ class DirectorDaemon {
           if (oodaOutput && typeof oodaOutput === 'object') {
             const oodaRaw = []
               .concat(Array.isArray(oodaOutput.top_candidates) ? oodaOutput.top_candidates : [])
-              .concat(Array.isArray(oodaOutput.stage3_results) ? oodaOutput.stage3_results : [])
+              .concat(extractStage3Findings(oodaOutput.stage3_results))
               .concat(Array.isArray(oodaOutput.clusters) ? oodaOutput.clusters : [])
               .concat(oodaOutput.stage1 && Array.isArray(oodaOutput.stage1.findings) ? oodaOutput.stage1.findings : [])
-              .map((item) => normalizeCandidateFinding(item, 'bb_run_fast_ooda'));
+              .map((item) => normalizeCandidateFinding(item, 'bb_run_fast_ooda'))
+              .filter((item) => !isTelemetryNotFinding(item));
             allToolRuns.push({
               tool: 'bb_run_fast_ooda',
               status: oodaOutput.error ? 'error' : 'ok',
@@ -5718,7 +5961,11 @@ class DirectorDaemon {
                 { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
               ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
 
-              const topVerifyCandidates = candidates.slice(0, 5);
+              const verifyRepoRoot = /^https?:\/\//i.test(String(activeTarget || '')) ? '' : String(activeTarget || '');
+              const topVerifyCandidates = selectTopVerifiableCandidates(candidates, {
+                limit: 6,
+                repoRoot: verifyRepoRoot,
+              });
               preStagingVerification.candidates_inspected = topVerifyCandidates.length;
               const logLean4QualityGate = (gateObj, contextLabel = '') => {
                 if (!gateObj || typeof gateObj !== 'object') return;
@@ -5767,16 +6014,8 @@ class DirectorDaemon {
                   { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
                 ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
                 if (evRes && !evRes.error) {
-                  cand.evidence_verifier_result = evRes.result || evRes;
+                  mergeEvidenceVerifierResult(cand, evRes);
                   preStagingVerification.evidence_verifiers_count++;
-                  // Monotonically attach verifier metadata without downgrading or dropping candidate
-                  if (evRes.annotated_finding && typeof evRes.annotated_finding === 'object') {
-                    for (const enrichKey of ['evidence_verifier', 'independent_oracle_id', 'verifier_counterexample']) {
-                      if (evRes.annotated_finding[enrichKey] !== undefined && cand[enrichKey] === undefined) {
-                        cand[enrichKey] = evRes.annotated_finding[enrichKey];
-                      }
-                    }
-                  }
                 }
 
                 const oracleSpec = mapCandidateToProofOracleSpec(cand);
@@ -6384,8 +6623,7 @@ class DirectorDaemon {
             try {
               const rawReady = fs.readFileSync(paths.readyMd, 'utf8');
               readyPreview = rawReady.slice(0, 1500).trim();
-              const headingMatches = rawReady.match(/^#{2,3}\s+/gm);
-              readyDraftsCount = headingMatches ? headingMatches.length : (rawReady.trim() ? 1 : 0);
+              readyDraftsCount = countReadyDraftsMarkdown(rawReady);
             } catch (_) {}
           }
           const finalSynthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
@@ -6742,6 +6980,11 @@ module.exports = {
   runStage6Dag,
   selectToolsForProgramAndSurface,
   normalizeCandidateFinding,
+  isTelemetryNotFinding,
+  extractStage3Findings,
+  selectTopVerifiableCandidates,
+  mergeEvidenceVerifierResult,
+  countReadyDraftsMarkdown,
   mergeToolFindingsNonNegating,
   extractFindingsFromToolResult,
   mapCandidateToProofOracleSpec,

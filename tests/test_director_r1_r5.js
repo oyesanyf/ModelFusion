@@ -36,6 +36,11 @@ const {
   MCP_NON_STAGE6_TOOL_CATALOG,
   selectToolsForProgramAndSurface,
   normalizeCandidateFinding,
+  isTelemetryNotFinding,
+  extractStage3Findings,
+  selectTopVerifiableCandidates,
+  mergeEvidenceVerifierResult,
+  countReadyDraftsMarkdown,
   mergeToolFindingsNonNegating,
   extractFindingsFromToolResult,
   mapCandidateToProofOracleSpec,
@@ -2788,6 +2793,9 @@ async function main() {
 
     const tmpDir = makeTempDir('director-r3-s7-');
     const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    fs.mkdirSync(path.join(tmpRfc, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRfc, 'src', 'redirect.js'), '// redirect mock\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'src', 'render.js'), '// render mock\n', 'utf8');
     const logDir = path.join(tmpDir, 'logs');
     fs.writeFileSync(
       path.join(tmpRfc, 'rfc_hunt_swarm.py'),
@@ -4831,6 +4839,235 @@ print(json.dumps({
     } finally {
       removeDirSafe(tmpDir);
     }
+  });
+
+  await runTest('P6.1: isTelemetryNotFinding & extractStage3Findings filter stage3 telemetry dicts while preserving real & nested findings', async () => {
+    const telemetryItem = { candidate: 'TRUFFLEHOG-008', status: 'skipped_circuit_open', findings: 0, telemetry: {} };
+    assert.strictEqual(isTelemetryNotFinding(telemetryItem), true);
+    assert.strictEqual(isTelemetryNotFinding(null), true);
+    assert.strictEqual(isTelemetryNotFinding({}), true);
+    assert.strictEqual(isTelemetryNotFinding({ title: 'Triage skipped', status: 'skipped_budget', findings: 0 }), true);
+    assert.strictEqual(isTelemetryNotFinding({ file: 'src/auth.js', rule: 'auth.missing' }), false);
+
+    const extracted = extractStage3Findings([
+      telemetryItem,
+      { candidate: 'SEMGREP-001', status: 'skipped_timeout', findings: 0, telemetry: { ms: 5000 } },
+      { candidate: 'WRAP-ARR', findings: [{ title: 'Nested SQLi', file_path: 'src/db.js', severity: 'HIGH' }, telemetryItem] },
+      { candidate: 'WRAP-OBJ', finding: { title: 'Nested XSS', file: 'src/view.js', severity: 'MEDIUM' } },
+      { title: 'Direct S3 Finding', file_path: 'src/api.js', severity: 'CRITICAL' },
+    ]);
+    assert.strictEqual(extracted.length, 3);
+    assert.deepStrictEqual(
+      extracted.map((x) => x.title),
+      ['Nested SQLi', 'Nested XSS', 'Direct S3 Finding']
+    );
+
+    // End-to-end check: stage3 telemetry dicts do not pollute Stage 5 logs or Stage 7 candidates
+    const tmpDir = makeTempDir('director-p6-s3-');
+    const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+    const logDir = path.join(tmpDir, 'logs');
+    const calls = [];
+    const s3Bridge = Object.assign({}, createMockBridge(tmpRfc), {
+      invokeRfcHuntMcpToolAsync: async (_srv, toolName, toolArgs) => {
+        calls.push({ tool: toolName, args: toolArgs || {} });
+        if (toolName === 'bb_run_fast_ooda') {
+          return {
+            status: 'completed',
+            stage1_production_count: 1,
+            top_candidates: [],
+            stage3_results: [
+              { candidate: 'TRUFFLEHOG-001', status: 'skipped_circuit_open', findings: 0, telemetry: {} },
+              { candidate: 'TRUFFLEHOG-002', status: 'skipped_circuit_open', findings: 0, telemetry: {} },
+              { candidate: 'TRUFFLEHOG-003', status: 'skipped_circuit_open', findings: 0, telemetry: {} },
+              { candidate: 'TRUFFLEHOG-004', status: 'skipped_circuit_open', findings: 0, telemetry: {} },
+              { candidate: 'TRUFFLEHOG-008', status: 'skipped_circuit_open', findings: 0, telemetry: {} },
+            ],
+            clusters: [{ title: 'Cluster Auth Bug', severity: 'high', file: 'src/auth.js', line: 42 }],
+          };
+        }
+        if (toolName === 'bb_synthesize_and_stage_drafts') {
+          return { status: 'completed', qa_passed_count: 0, staged_count: 0, filtered_noise_count: 0, staged_drafts: [] };
+        }
+        return { status: 'ok', findings: [] };
+      },
+    });
+    const daemon = new DirectorDaemon({ logDir, rfchuntRoot: tmpRfc, writeFiles: true, bridge: s3Bridge });
+    try {
+      const rep = await daemon.runOnce({
+        target: tmpRfc,
+        program: 'acme',
+        stages: ['fast_ooda', 'qa_and_handoff'],
+      });
+      assert.strictEqual(rep.status, 'ok');
+      const synthCall = calls.find((c) => c.tool === 'bb_synthesize_and_stage_drafts');
+      assert.strictEqual(synthCall.args.findings.length, 1, 'Only real cluster finding reaches Stage 7 (telemetry dropped)');
+      assert.strictEqual(synthCall.args.findings[0].title, 'Cluster Auth Bug');
+      daemon.logRouter.flushAll();
+      const dirLog = fs.readFileSync(path.join(logDir, 'director.log'), 'utf8');
+      assert.ok(dirLog.includes('stage3_telemetry=5'), 'Stage 5 logs stage3_telemetry count');
+      assert.ok(dirLog.includes('Candidate 1/1: [high] Cluster Auth Bug (auth.js:42)'), 'Stage 5 logs real candidate title');
+    } finally {
+      await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('P6.2: selectTopVerifiableCandidates filters noise/out-of-repo/metric rows and ranks CRITICAL > HIGH > MEDIUM with poc_cmd priority', async () => {
+    const repoRoot = path.join(os.tmpdir(), 'p6-repo-root');
+    const outsideFile = path.join(os.tmpdir(), 'outside-other-repo', 'leak.js');
+    const insideFile = path.join(repoRoot, 'src', 'handler.js');
+
+    const input = [
+      { candidate: 'TRUFFLEHOG-008', status: 'skipped_circuit_open', findings: 0, telemetry: {} },
+      { title: 'Metric Row', file_path: 'src/metrics.js', severity: null },
+      { title: 'Types File', file_path: 'src/types.d.ts', severity: 'HIGH', cwe: 'CWE-79' },
+      { title: 'Readme Note', file_path: 'docs/README.md', severity: 'HIGH', cwe: 'CWE-79' },
+      { title: 'Test File', file_path: 'tests/auth.test.js', severity: 'CRITICAL', cwe: 'CWE-89' },
+      { title: 'Example File', file_path: 'examples/demo.js', severity: 'CRITICAL', cwe: 'CWE-89' },
+      { title: 'Refuted Bug', file_path: 'src/a.js', severity: 'CRITICAL', epistemic_status: 'REFUTED' },
+      { title: 'FP Bug', file_path: 'src/b.js', severity: 'CRITICAL', false_positive: true },
+      { title: 'Outside Repo', file_path: outsideFile, severity: 'CRITICAL', cwe: 'CWE-78' },
+      { title: 'Med With Line', file_path: 'src/m.js', severity: 'MEDIUM', cwe: 'CWE-20', line: 15 },
+      { title: 'High Plain', file_path: 'src/h1.js', severity: 'HIGH', rule_id: 'r1' },
+      { title: 'High With PoC', file_path: 'src/h2.js', severity: 'HIGH', poc_cmd: ['node', 'poc.js'], cwe: 'CWE-79', line: 8 },
+      { title: 'Critical Inside', file_path: insideFile, calibrated_severity: 'CRITICAL', cwe: 'CWE-89', line: 33 },
+    ];
+
+    const selected = selectTopVerifiableCandidates(input, { limit: 3, repoRoot });
+    assert.strictEqual(selected.length, 3);
+    assert.deepStrictEqual(
+      selected.map((c) => c.title),
+      ['Critical Inside', 'High With PoC', 'High Plain']
+    );
+
+    const allValid = selectTopVerifiableCandidates(input, { limit: 10, repoRoot });
+    assert.strictEqual(allValid.length, 4);
+    assert.strictEqual(allValid[3].title, 'Med With Line');
+
+    const realRepoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'p6-real-repo-'));
+    try {
+      const realSrcDir = path.join(realRepoRoot, 'src');
+      fs.mkdirSync(realSrcDir, { recursive: true });
+      fs.writeFileSync(path.join(realSrcDir, 'present.js'), 'module.exports = {};\n', 'utf8');
+      const realInput = [
+        { title: 'Missing Relative', file_path: 'src/missing.js', severity: 'CRITICAL', cwe: 'CWE-89' },
+        { title: 'Traversal Relative', file_path: '../outside.js', severity: 'CRITICAL', cwe: 'CWE-89' },
+        { title: 'Present Relative', file_path: 'src/present.js', severity: 'HIGH', cwe: 'CWE-79' },
+      ];
+      const realSelected = selectTopVerifiableCandidates(realInput, { limit: 10, repoRoot: realRepoRoot });
+      assert.deepStrictEqual(realSelected.map((c) => c.title), ['Present Relative']);
+    } finally {
+      fs.rmSync(realRepoRoot, { recursive: true, force: true });
+    }
+  });
+
+  await runTest('P6.3: mergeEvidenceVerifierResult promotes confirmed runtime PoC, blocks unconfirmed/flaky poe>=3, preserves PROVEN_RUNTIME, and handles REFUTED', async () => {
+    // 1. Confirmed runtime PoC promotes poe_level=3, PROVEN_RUNTIME, flags & transcript without overwriting existing fields
+    const cand1 = {
+      title: 'SSRF',
+      poe_level: 1,
+      verification_backend: 'existing_docker',
+      independent_oracles: ['oracle_a'],
+    };
+    mergeEvidenceVerifierResult(cand1, {
+      result: { status: 'reproduced_counterexample', flaky: false, stdout: 'STDOUT_TX' },
+      annotated_finding: {
+        poe_level: 3,
+        epistemic_status: 'PROVEN_RUNTIME',
+        poc_verified_runtime: true,
+        has_independent_runtime_oracle: true,
+        runtime_boundary_test_passed: true,
+        runtime_poc_passed: true,
+        verification_backend: 'should_not_overwrite',
+        verification_status: 'reproduced_counterexample',
+        poc_transcript: 'AF_TRANSCRIPT',
+        independent_oracles: ['oracle_a', 'oracle_b'],
+        evidence_lane: 'runtime',
+      },
+    });
+    assert.strictEqual(cand1.poe_level, 3);
+    assert.strictEqual(cand1.epistemic_status, 'PROVEN_RUNTIME');
+    assert.strictEqual(cand1.poc_verified_runtime, true);
+    assert.strictEqual(cand1.has_independent_runtime_oracle, true);
+    assert.strictEqual(cand1.runtime_boundary_test_passed, true);
+    assert.strictEqual(cand1.runtime_poc_passed, true);
+    assert.strictEqual(cand1.verification_backend, 'existing_docker', 'Does not overwrite existing non-empty value');
+    assert.strictEqual(cand1.poc_transcript, 'AF_TRANSCRIPT');
+    assert.strictEqual(cand1.evidence_lane, 'runtime');
+    assert.deepStrictEqual(cand1.independent_oracles, ['oracle_a', 'oracle_b']);
+
+    // 2. Fallback transcript from evResult.stdout when af.poc_transcript missing
+    const cand1b = { title: 'RCE' };
+    mergeEvidenceVerifierResult(cand1b, {
+      status: 'confirmed_runtime',
+      stdout: 'RAW_STDOUT_WITNESS',
+    });
+    assert.strictEqual(cand1b.poc_transcript, 'RAW_STDOUT_WITNESS');
+
+    // 3. Unconfirmed & flaky refuse poe_level >= 3 and runtime flags
+    const cand2 = { title: 'Unconfirmed', poe_level: 1 };
+    mergeEvidenceVerifierResult(cand2, {
+      status: 'unconfirmed_not_reproduced',
+      annotated_finding: {
+        poe_level: 3,
+        epistemic_status: 'PROVEN_RUNTIME',
+        poc_verified_runtime: true,
+      },
+    });
+    assert.strictEqual(cand2.poe_level, 2, 'Caps unconfirmed poe_level at 2');
+    assert.notStrictEqual(cand2.epistemic_status, 'PROVEN_RUNTIME');
+    assert.strictEqual(cand2.poc_verified_runtime, undefined);
+
+    const cand3 = { title: 'Flaky', poe_level: 1 };
+    mergeEvidenceVerifierResult(cand3, {
+      status: 'reproduced_counterexample',
+      flaky: true,
+      annotated_finding: {
+        poe_level: 3,
+        epistemic_status: 'PROVEN_RUNTIME',
+        poc_verified_runtime: true,
+      },
+    });
+    assert.strictEqual(cand3.poe_level, 2, 'Caps flaky runtime poe_level at 2');
+    assert.notStrictEqual(cand3.epistemic_status, 'PROVEN_RUNTIME');
+    assert.strictEqual(cand3.poc_verified_runtime, undefined);
+
+    // 4. Never downgrades existing PROVEN_RUNTIME
+    mergeEvidenceVerifierResult(cand1, {
+      status: 'refuted_false_positive',
+      annotated_finding: { poe_level: 0, epistemic_status: 'REFUTED', poc_verified_runtime: false },
+    });
+    assert.strictEqual(cand1.poe_level, 3);
+    assert.strictEqual(cand1.epistemic_status, 'PROVEN_RUNTIME');
+    assert.strictEqual(cand1.poc_verified_runtime, true);
+
+    // 5. Marks refuted_false_positive on un-proven candidate as REFUTED
+    const cand4 = { title: 'FP', poe_level: 1 };
+    mergeEvidenceVerifierResult(cand4, {
+      status: 'refuted_false_positive',
+      annotated_finding: { epistemic_status: 'REFUTED' },
+    });
+    assert.strictEqual(cand4.epistemic_status, 'REFUTED');
+    assert.strictEqual(cand4.false_positive, true);
+  });
+
+  await runTest('P6.4: countReadyDraftsMarkdown returns 0 for empty or placeholder READY_TO_CLICK_SUBMIT.md and counts ##/### headings', async () => {
+    assert.strictEqual(countReadyDraftsMarkdown(''), 0);
+    assert.strictEqual(countReadyDraftsMarkdown(null), 0);
+    assert.strictEqual(countReadyDraftsMarkdown('   \n  '), 0);
+
+    const cycle3Placeholder = [
+      '# READY_TO_CLICK_SUBMIT',
+      '',
+      'Program: `acme`',
+      'Cycle: `3`',
+      'Status: No new QA-verified findings ready to submit.',
+      'Auto-submit: DISABLED (Human-in-the-loop required).',
+    ].join('\n');
+    assert.strictEqual(countReadyDraftsMarkdown(cycle3Placeholder), 0);
+
+    assert.strictEqual(countReadyDraftsMarkdown('# Header\n\n## Draft One\nbody\n\n## Draft Two\nbody\n'), 2);
+    assert.strictEqual(countReadyDraftsMarkdown('# Header\n\n## Draft One\n### Sub Finding A\n## Draft Two\n'), 3);
   });
 
   // -------------------------------------------------------------------------
