@@ -121,14 +121,15 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
     """
     Idempotently injects `DirectorLogRouter` (3 sibling OutputChannels:
     `ModelFusion Director`, `rfchunt`, `rfchunt Provisioning`), `hugos.director.showLogs`,
-    and the 4 chat participants (`hugos.rfchunt`, `hugos.hackerone`, `hugos.hunt247`,
-    `hugos.director`) right after `registerMcpServerDefinitionProvider("modelfusion", provider);`.
+    and the 5 chat participants (`hugos.rfchunt`, `hugos.hackerone`, `hugos.hunt247`,
+    `hugos.director`, `hugos.help`) right after `registerMcpServerDefinitionProvider("modelfusion", provider);`.
     """
     if (
         'createChatParticipant("hugos.rfchunt"' in content
         and 'createChatParticipant("hugos.hackerone"' in content
         and 'createChatParticipant("hugos.hunt247"' in content
         and 'createChatParticipant("hugos.director"' in content
+        and 'createChatParticipant("hugos.help"' in content
         and 'director_log_router.js' in content
         and 'hugos.director.showLogs' in content
         and 'controlDirectorDaemonAsync' in content
@@ -206,6 +207,17 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                return {{ metadata: {{ command: cmd, status: \"error\" }} }};\n"
         f"              }}\n"
         f"              try {{\n"
+        f"                if (participantRole === \"help\") {{\n"
+        f"                  const _rawCmd = cmd;\n"
+        f"                  const _rawPrompt = prompt;\n"
+        f"                  const _topic = _rawCmd ? (_rawPrompt ? _rawCmd + \" \" + _rawPrompt : _rawCmd) : _rawPrompt;\n"
+        f"                  const _pkgPath = _pathRf.resolve(__dirname, \"..\", \"package.json\");\n"
+        f"                  const _md = typeof _bridge.buildHugosHelpMarkdown === \"function\"\n"
+        f"                    ? _bridge.buildHugosHelpMarkdown(_topic, {{ packageJsonPath: _pkgPath }})\n"
+        f"                    : \"### HugOS IDE Help (`@help`)\\nUse `@help /all`, `@help /hunt247`, `@help /director`, `@help /rfchunt`, `@help /hackerone`, `@help /agent`, `@help /cli`, or `@help /shortcuts`.\";\n"
+        f"                  stream.markdown(_md);\n"
+        f"                  return {{ metadata: {{ command: _rawCmd || \"all\", status: \"ok\", participant: \"help\" }} }};\n"
+        f"                }}\n"
         f"                if (\n"
         f"                  cmd === \"save-portal-drafts\" ||\n"
         f"                  cmd === \"sync-drafts\" ||\n"
@@ -489,6 +501,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"            {vs}.chat.createChatParticipant(\"hugos.hackerone\", _makeRfHandler(\"hackerone\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.hunt247\", _makeRfHandler(\"hunt247\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.director\", _makeRfHandler(\"director\"));\n"
+        f"            {vs}.chat.createChatParticipant(\"hugos.help\", _makeRfHandler(\"help\"));\n"
         f"          }}\n"
         f"        }} catch (_rfPartErr) {{}}"
     )
@@ -698,6 +711,17 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
     ]
 
+    help_commands = [
+        {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @hackerone, @agent, @vscode, @terminal)"},
+        {"name": "hunt247", "description": "Show @hunt247 24/7 autonomous hunter commands, flags, CDP :9222 reuse, and log tips"},
+        {"name": "director", "description": "Show @director 7-stage Threat Hunt Director commands, local_only=true note, and log tips"},
+        {"name": "rfchunt", "description": "Show @rfchunt 15 security scanner commands and CLI/ensemble flags"},
+        {"name": "hackerone", "description": "Show @hackerone 15 HackerOne HITL workflow commands, /api, /package-poc, and /save-portal-drafts"},
+        {"name": "agent", "description": "Show @agent Computer Use, UI-TARS, Exam Solver, Decision Engine, and update slash commands"},
+        {"name": "cli", "description": "Show Master CLI binaries (cli.exe/cliide.exe/clibrowser.exe/climcp.exe), flags, and WDSI commands"},
+        {"name": "shortcuts", "description": "Cheat sheet of common HugOS IDE & bug bounty workflows"},
+    ]
+
     deprecated_cmds_by_id = {
         "hugos.rfchunt": {"submit_approved_draft"},
         "hugos.hackerone": {"submit_approved_draft"},
@@ -740,6 +764,14 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
             "description": "Sequenced 7-stage Threat Hunt Director orchestrator (preflight -> Gmail RL -> Vision CDP -> Rank -> Fast OODA -> Ensemble -> QA/HITL)",
             "locations": ["panel"],
             "commands": director_commands,
+        },
+        {
+            "id": "hugos.help",
+            "name": "help",
+            "fullName": "HugOS Help",
+            "description": "Show commands, flags, and examples for @hunt247, @director, @rfchunt, @hackerone, @agent, and CLI",
+            "locations": ["panel"],
+            "commands": help_commands,
         },
     ]:
         if np["name"] not in existing_names and np["id"] not in existing_ids:
