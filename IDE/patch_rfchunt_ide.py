@@ -161,7 +161,11 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'createChatParticipant("hugos.hunt247"' in content
         and 'createChatParticipant("hugos.director"' in content
         and 'createChatParticipant("hugos.raptor"' in content
+        and 'createChatParticipant("hugos.formal"' in content
         and 'createChatParticipant("hugos.help"' in content
+        and 'runFormalChatCommandAsync' in content
+        and 'monorepoDiffFirst' in content
+        and 'monorepoFullTreeFallback' in content
         and 'director_log_router.js' in content
         and 'hugos.director.showLogs' in content
         and 'controlDirectorDaemonAsync' in content
@@ -246,7 +250,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const _pkgPath = _pathRf.resolve(__dirname, \"..\", \"package.json\");\n"
         f"                  const _md = typeof _bridge.buildHugosHelpMarkdown === \"function\"\n"
         f"                    ? _bridge.buildHugosHelpMarkdown(_topic, {{ packageJsonPath: _pkgPath }})\n"
-        f"                    : \"### HugOS IDE Help (`@help`)\\nUse `@help /all`, `@help /hunt247`, `@help /director`, `@help /rfchunt`, `@help /raptor`, `@help /hackerone`, `@help /agent`, `@help /cli`, or `@help /shortcuts`.\";\n"
+        f"                    : \"### HugOS IDE Help (`@help`)\\nUse `@help /all`, `@help /hunt247`, `@help /director`, `@help /rfchunt`, `@help /raptor`, `@help /formal`, `@help /hackerone`, `@help /agent`, `@help /cli`, or `@help /shortcuts`.\";\n"
         f"                  stream.markdown(_md);\n"
         f"                  return {{ metadata: {{ command: _rawCmd || \"all\", status: \"ok\", participant: \"help\" }} }};\n"
         f"                }}\n"
@@ -266,6 +270,23 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  }});\n"
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: _rawCmd || (res.helpOnly ? \"help\" : (res.tool || \"raptor\")), status: res.status || \"ok\", tool: res.tool || null }} }};\n"
+        f"                }}\n"
+        f"                if (participantRole === \"formal\") {{\n"
+        f"                  const _rawCmd = cmd;\n"
+        f"                  const _rawPrompt = prompt;\n"
+        f"                  const _wsFolders = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                  const _defaultTarget = (_wsFolders[0] && _wsFolders[0].uri && _wsFolders[0].uri.fsPath) || \"\";\n"
+        f"                  const _rfRootResolved = typeof _bridge.resolveRfcHuntRoot === \"function\" ? _bridge.resolveRfcHuntRoot() : undefined;\n"
+        f"                  const _rfPyResolved = typeof _bridge.resolvePythonExecutable === \"function\" && _rfRootResolved ? _bridge.resolvePythonExecutable(_rfRootResolved) : undefined;\n"
+        f"                  stream.progress(_rawCmd ? `Running Formal Verification /${{_rawCmd}}...` : \"Running Multi-Prover Formal Verification...\");\n"
+        f"                  const res = await _bridge.runFormalChatCommandAsync(_rawCmd, _rawPrompt, {{\n"
+        f"                    workspaceFolder: _defaultTarget,\n"
+        f"                    rfchuntRoot: _rfRootResolved,\n"
+        f"                    pythonExecutable: _rfPyResolved,\n"
+        f"                    packageJsonPath: _pathRf.resolve(__dirname, \"..\", \"package.json\"),\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: _rawCmd || (res.helpOnly ? \"help\" : (res.action || \"formal\")), status: res.status || \"ok\", tool: res.tool || null, proverId: res.proverId || null }} }};\n"
         f"                }}\n"
         f"                if (\n"
         f"                  cmd === \"save-portal-drafts\" ||\n"
@@ -312,7 +333,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const maxCycM = prompt.match(/--max-cycles(?:=|\\s+)(\\d+)/i);\n"
         f"                  const cleanedDirPrompt = prompt\n"
         f"                    .replace(/--(?:proxy|program|hackerone-url|url|stages|target|cdp-port|interval-minutes|max-cycles)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
-        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|include-vdp|no-poc-zip|no-sandbox|verbose|quiet)\\b/gi, \"\")\n"
+        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|include-vdp|no-poc-zip|no-sandbox|no-monorepo-diff-first|monorepo-full-tree-fallback|verbose|quiet)\\b/gi, \"\")\n"
         f"                    .replace(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/gi, \"\")\n"
         f"                    .trim();\n"
         f"                  const posTokens = cleanedDirPrompt.split(/\\s+/).filter((t) => t && !t.startsWith(\"-\") && ![\"run\", \"start\", \"resume\", \"plan\", \"direct\"].includes(t.toLowerCase()));\n"
@@ -332,6 +353,8 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    includeVdp: /--include-vdp\\b/i.test(prompt),\n"
         f"                    createVerificationZip: !/--no-poc-zip\\b/i.test(prompt),\n"
         f"                    runSandboxVerification: !/--no-sandbox\\b/i.test(prompt),\n"
+        f"                    monorepoDiffFirst: !/--no-monorepo-diff-first\\b/i.test(prompt),\n"
+        f"                    monorepoFullTreeFallback: /--monorepo-full-tree-fallback\\b/i.test(prompt),\n"
         f"                    verbose: !/--quiet\\b/i.test(prompt),\n"
         f"                    cdpPort: cdpM ? Number(cdpM[1]) : 9222,\n"
         f"                    intervalMinutes: intM ? Number(intM[1]) : undefined,\n"
@@ -427,6 +450,9 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    target: tgtM ? tgtM[1] : undefined,\n"
         f"                    model: modelM ? modelM[1] : undefined,\n"
         f"                    restart: /--restart\\b/i.test(prompt),\n"
+        f"                    forceRescan: /--force-rescan\\b/i.test(prompt),\n"
+        f"                    noMonorepoDiffFirst: /--no-monorepo-diff-first\\b/i.test(prompt),\n"
+        f"                    monorepoFullTreeFallback: /--monorepo-full-tree-fallback\\b/i.test(prompt),\n"
         f"                  }};\n"
         f"                  if (subCmd === \"status\") {{\n"
         f"                    const st = _bridge.getHunt247Status();\n"
@@ -551,6 +577,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"            {vs}.chat.createChatParticipant(\"hugos.hunt247\", _makeRfHandler(\"hunt247\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.director\", _makeRfHandler(\"director\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.raptor\", _makeRfHandler(\"raptor\"));\n"
+        f"            {vs}.chat.createChatParticipant(\"hugos.formal\", _makeRfHandler(\"formal\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.help\", _makeRfHandler(\"help\"));\n"
         f"          }}\n"
         f"        }} catch (_rfPartErr) {{}}"
@@ -831,7 +858,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "kani", "description": "Validate Rust code with Kani bounded model checker"},
         {"name": "aeneas", "description": "Translate & verify Rust via Charon MIR->LLBC + Aeneas->Lean 4"},
         {"name": "all", "description": "Run all applicable formal provers on a file or repository"},
-        {"name": "diff-fuzz", "description": "Run formal-spec differential fuzzer (RFC 9112, JWT/OIDC, HACL* crypto, path confinement)"},
+        {"name": "diff-fuzz", "description": "Run formal-spec differential fuzzer across Python/JS/TS/HTTP + PatchDelta (RFC 9112, JWT/OIDC, HACL* crypto, path confinement)"},
         {"name": "signal-shield", "description": "Run Formal Signal Shield prover-backed false-positive refutation & anti-cheat verification"},
     ]
 

@@ -3772,7 +3772,7 @@ print(json.dumps({
     }
   });
 
-  await runTest('R6.zero_skip: all 35 safe local tools routed per program with zero silent skips and full 137-tool manifest', async () => {
+  await runTest('R6.zero_skip: all 35 safe local tools routed per program with zero silent skips and full 143-tool manifest', async () => {
     const tmpDir = makeTempDir('director-r6-zeroskip-');
     try {
       const profiles = [
@@ -3945,7 +3945,8 @@ print(json.dumps({
             expectedKeys.push(`${srv}.${f.slice(0, -5)}`);
           }
         }
-        assert.ok(expectedKeys.length >= 131 && expectedKeys.length <= 137, `Expected 131..137 MCP JSON schemas on disk, got ${expectedKeys.length}`);
+        const manifestSize = Object.keys(harSel.toolRoutingManifest).length;
+        assert.ok(expectedKeys.length >= 131 && expectedKeys.length <= manifestSize, `Expected 131..${manifestSize} MCP JSON schemas on disk, got ${expectedKeys.length}`);
         const unaccounted = expectedKeys.filter((k) => !Object.prototype.hasOwnProperty.call(harSel.toolRoutingManifest, k));
         assert.deepStrictEqual(unaccounted, [], 'Every MCP tool must be accounted for in toolRoutingManifest');
       }
@@ -5684,6 +5685,542 @@ print(json.dumps({
     const evIdxAfterMp = orchSrc.indexOf("'run_evidence_verifier'", mpPos);
     assert.ok(mpPos > 0 && evIdxAfterMp > mpPos, 'Stage 7 must invoke run_multi_prover_validation BEFORE run_evidence_verifier for Upgrade 1 witness handoff');
     assert.ok(orchSrc.includes('(mpRes.result && typeof mpRes.result === \'object\') ? mpRes.result : mpRes'), 'Stage 7 must unwrap mpRes.result envelope');
+  });
+
+  await runTest('P7.6: Build 445 live-funnel guards (Signal 0.0 non-clobber, stale/pytest draft & invite hygiene, cash-BBP-first & monorepo diff-scope, JS/TS/HTTP+PatchDelta diff-fuzzer & 3-way parity)', async () => {
+    const crypto = require('crypto');
+    const orch = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
+    const {
+      resolveNonClobberSignalState,
+      isTempOrPytestArtifactPath,
+      filterReadyDraftsMarkdown,
+      countReadyDraftsMarkdown,
+      isInvitationExpired,
+      rankTargetCandidatesCashFirst,
+      isSaturatedMonorepo,
+      collectFreshCommitDiffScope,
+      selectToolsForProgramAndSurface,
+      parseCliArgs,
+    } = orch;
+    const { formatCompactDirectorChatMarkdown } = require(path.join(REPO_ROOT, 'IDE', 'director_log_router.js'));
+
+    // 1. Stale-Signal 0.0 non-clobber guard (pure helper + Stage 2 gmail_rl_sync)
+    const guarded = resolveNonClobberSignalState({
+      previousSignal: 1.0,
+      previousEstablished: true,
+      previousReputation: 107.0,
+      incomingSignal: 0.0,
+      incomingReputation: 0,
+    });
+    assert.strictEqual(guarded.signal_score, 1.0, 'Established signal 1.0 must never be clobbered by 0.0');
+    assert.strictEqual(guarded.signal_established, true);
+    assert.strictEqual(guarded.reputation_score, 107.0, 'Established reputation 107.0 must not be clobbered by 0');
+    assert.strictEqual(guarded.zero_overwrite_blocked, true);
+
+    const allowedZero = resolveNonClobberSignalState({
+      previousSignal: 1.0,
+      previousEstablished: true,
+      incomingSignal: 0.0,
+      liveVerified: true,
+    });
+    assert.strictEqual(allowedZero.signal_score, 0.0, 'Explicit liveVerified 0.0 must be accepted');
+    assert.strictEqual(allowedZero.zero_overwrite_blocked, false);
+
+    const tmpDir = makeTempDir('director-p76-build445-');
+    try {
+      const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+      // Verify single canonical helper sharing between orchestrator & bridge (zero drift)
+      assert.strictEqual(orch.isTempOrPytestArtifactPath, bridge.isTempOrPytestArtifactPath);
+      assert.strictEqual(orch.filterReadyDraftsMarkdown, bridge.filterReadyDraftsMarkdown);
+      assert.strictEqual(orch.countReadyDraftsMarkdown, bridge.countReadyDraftsMarkdown);
+      assert.strictEqual(orch.resolveNonClobberSignalState, bridge.resolveNonClobberSignalState);
+
+      // Verify gmailRlStatePath matches real reports/rl_calibration/gmail_h1_rl_state.json
+      const h247Paths = bridge.getHunt247StatePaths(tmpRfc);
+      assert.strictEqual(
+        h247Paths.gmailRlStatePath,
+        path.join(tmpRfc, 'reports', 'rl_calibration', 'gmail_h1_rl_state.json'),
+        'gmailRlStatePath must match reports/rl_calibration/gmail_h1_rl_state.json'
+      );
+      fs.mkdirSync(path.dirname(h247Paths.gmailRlStatePath), { recursive: true });
+      fs.writeFileSync(
+        h247Paths.gmailRlStatePath,
+        JSON.stringify({ account_state: { signal_score: 1.0, signal_established: true, reputation_score: 107.0 } }, null, 2),
+        'utf8'
+      );
+
+      const autoOutDir = path.join(tmpRfc, 'out', 'autonomous_hunt');
+      fs.mkdirSync(autoOutDir, { recursive: true });
+      // Seed latest_summary.json with a corrupted 0.0 + signal_established=true (NO live_verified/allow_zero_overwrite)
+      // AND per-target monorepo_diff_scope inside targets_audited (no top-level monorepo_diff_scope)
+      fs.writeFileSync(
+        path.join(autoOutDir, 'latest_summary.json'),
+        JSON.stringify({
+          account_state: { signal_score: 0.0, signal_established: true, reputation_score: 0 },
+          formal_diff_fuzzer_discrepancies: 2,
+          formal_diff_fuzzer_patch_delta_certified: 1,
+          signal_shield_suppressed_fp: 3,
+          formal_handoff_promoted: 1,
+          targets_audited: [
+            {
+              target: 'spotify__backstage',
+              monorepo_diff_scope: {
+                is_giant_monorepo: true,
+                mode: 'diff_first',
+                changed_files_count: 2,
+                dependency_files_count: 1,
+                priority_files_count: 3,
+                full_tree_fallback_executed: false,
+              },
+            },
+          ],
+          auto_accept_forbidden: true,
+        }, null, 2),
+        'utf8'
+      );
+      // Seed private_invitations_inbox.json with one expired invite and one ghost invite
+      fs.writeFileSync(
+        path.join(autoOutDir, 'private_invitations_inbox.json'),
+        JSON.stringify({
+          nda_local_only: true,
+          auto_accept_forbidden: true,
+          invitations: [
+            { program_handle: 'expired_priv', expires_at: '2020-01-01T00:00:00Z' },
+            { program_handle: 'ghost_priv', expires_at: '2099-01-01T00:00:00Z' },
+          ],
+        }, null, 2),
+        'utf8'
+      );
+
+      // 2. Stale-draft / pytest-temp path filtering in READY_TO_CLICK_SUBMIT.md & getHunt247Status
+      assert.strictEqual(
+        isTempOrPytestArtifactPath('C:\\Users\\oyesa\\AppData\\Local\\Temp\\rfchunt_gate1_nc_b4\\out\\staged.md'),
+        true,
+        'Temp rfchunt_gate path must be flagged as temp/pytest artifact'
+      );
+      assert.strictEqual(
+        isTempOrPytestArtifactPath('/tmp/pytest-of-oyesa/pytest-0/test_draft/report.md'),
+        true,
+        'pytest-of-* path must be flagged as temp/pytest artifact'
+      );
+      const validMdPath = path.join(tmpRfc, 'reports', 'hackerone', 'live_draft.md');
+      fs.mkdirSync(path.dirname(validMdPath), { recursive: true });
+      fs.writeFileSync(validMdPath, '# Real Verified Finding\n', 'utf8');
+      assert.strictEqual(
+        isTempOrPytestArtifactPath(validMdPath, { allowedRoot: tmpRfc }),
+        false,
+        'Live draft under rfchuntRoot must not be rejected'
+      );
+      assert.strictEqual(
+        isTempOrPytestArtifactPath(path.join(tmpRfc, 'tmp', 'scratch.md'), { allowedRoot: tmpRfc }),
+        true,
+        'tmp/ subdir under allowedRoot must be rejected as temp artifact'
+      );
+      assert.strictEqual(
+        isTempOrPytestArtifactPath(path.join(tmpRfc, 'temp', 'scratch.md'), { allowedRoot: tmpRfc }),
+        true,
+        'temp/ subdir under allowedRoot must be rejected as temp artifact'
+      );
+      const validMdPath2 = path.join(tmpRfc, 'reports', 'hackerone', 'live_draft_2.md');
+      fs.writeFileSync(validMdPath2, '# Second Real Finding\n', 'utf8');
+
+      // Section header ## above mixed bullet entries must NOT count as a draft and must NOT collapse sibling bullets
+      const mixedReadyMd = [
+        '# Ready to Click Submit',
+        '',
+        '## Verified Queue',
+        '',
+        '- **[High] `anthropic` — Stale Forward-Slash Pytest Gate Draft**',
+        '  - draft: `C:/Users/oyesa/AppData/Local/Temp/rfchunt_gate1_nc_b4/staged.md`',
+        '',
+        '- **[High] `crypto` — Missing File Ghost Draft**',
+        `  - Staged Markdown: \`${path.join(tmpRfc, 'reports', 'hackerone', 'does_not_exist.md')}\``,
+        '',
+        '- **[Medium] `shopify` — Relative Temp Draft Under AllowedRoot**',
+        '  - draft: `tmp/relative_temp_draft.md`',
+        '',
+        '- **[Critical] `common_codes` — Live Verified Draft (Absolute)**',
+        `  - Staged Markdown: \`${validMdPath}\``,
+        '',
+        '- **[High] `coinbase` — Live Verified Draft (Relative `draft:` label)**',
+        '  - draft: `reports/hackerone/live_draft_2.md`',
+        '',
+      ].join('\n');
+      const readyMdFile = path.join(autoOutDir, 'READY_TO_CLICK_SUBMIT.md');
+      fs.writeFileSync(readyMdFile, mixedReadyMd, 'utf8');
+
+      const filteredMd = filterReadyDraftsMarkdown(mixedReadyMd, { allowedRoot: tmpRfc, requireExistingFiles: true });
+      assert.strictEqual(filteredMd.kept_count, 2, 'Both live existing bullets must remain independently (bare ## heading must not count)');
+      assert.strictEqual(filteredMd.filtered_count, 3, 'Forward-slash temp, missing file, and relative tmp/ drafts must be filtered out');
+      assert.strictEqual(countReadyDraftsMarkdown(mixedReadyMd, { allowedRoot: tmpRfc }), 2);
+
+      const h247Status = bridge.getHunt247Status({ rfchuntRoot: tmpRfc });
+      assert.strictEqual(h247Status.ready_drafts_count, 2);
+      assert.strictEqual(h247Status.stale_ready_drafts_filtered, 3);
+      assert.strictEqual(h247Status.account_state.signal_score, 1.0, 'Corrupted latest_summary 0.0 with signal_established=true must not clobber gmail_h1_rl_state 1.0');
+      assert.strictEqual(h247Status.account_state.signal_established, true);
+      assert.strictEqual(h247Status.account_state.reputation_score, 107.0);
+      assert.ok(h247Status.monorepo_diff_scope && h247Status.monorepo_diff_scope.is_giant_monorepo === true, 'getHunt247Status must fall back to targets_audited[i].monorepo_diff_scope');
+      assert.strictEqual(h247Status.monorepo_diff_scope.priority_files_count, 3);
+      assert.strictEqual(h247Status.formal_diff_fuzzer_discrepancies, 2);
+      assert.strictEqual(h247Status.formal_diff_fuzzer_patch_delta_certified, 1);
+      assert.strictEqual(h247Status.signal_shield_suppressed_fp, 3);
+      assert.strictEqual(h247Status.formal_handoff_promoted, 1);
+      assert.strictEqual(h247Status.auto_accept_forbidden, true);
+      assert.ok(h247Status.markdown.includes('2 live draft(s), 3 stale/temp filtered'));
+      assert.ok(h247Status.markdown.includes('Signal=`1`'));
+      assert.ok(h247Status.markdown.includes('Monorepo Diff-Scope:'));
+
+      // Verify Stage 2 end-to-end: preserves Signal 1.0 against incoming 0.0, prunes expired & ghost invites on live empty H1 API
+      assert.strictEqual(isInvitationExpired({ expires_at: '2020-01-01T00:00:00Z' }), true);
+      assert.strictEqual(isInvitationExpired({ expires_at: '2099-01-01T00:00:00Z' }), false);
+
+      const logDir = path.join(tmpDir, 'logs');
+      const mockBridgeS2 = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName, args) => {
+          if (toolName === 'art_sync_gmail_hackerone_rl') {
+            return {
+              status: 'ok',
+              signal_score: 0.0,
+              reputation_score: 0,
+              signal_dropped: true,
+              private_invitations: [],
+              live_verified: false,
+            };
+          }
+          if (toolName === 'bb_hackerone_api' && args && args.action === 'invitations') {
+            return { status: 'ok', count: 0, invitations: [] };
+          }
+          if (toolName === 'bb_hackerone_api' && args && args.action === 'balance') {
+            return { status: 'ok', balance: { amount: 0 } };
+          }
+          if (toolName === 'bb_hackerone_api' && args && args.action === 'notifications') {
+            return { status: 'ok', unread_count: 0, notifications: [] };
+          }
+          if (toolName === 'bb_hackerone_api' && args && args.action === 'needs_action_reports') {
+            return { status: 'ok', count: 0, reports: [] };
+          }
+          return { status: 'ok' };
+        },
+      });
+      const daemonS2 = new DirectorDaemon({
+        rfchuntRoot: tmpRfc,
+        logDir,
+        bridge: mockBridgeS2,
+        owner: 'test_p76_s2',
+        writeFiles: false,
+      });
+      try {
+        const s2Rep = await daemonS2.runOnce({
+          stages: ['gmail_rl_sync'],
+          target: tmpDir,
+          explicitTarget: true,
+        });
+        assert.strictEqual(s2Rep.account_state.signal_score, 1.0, 'Stage 2 must preserve established Signal 1.0 against 0.0 overwrite');
+        assert.strictEqual(s2Rep.account_state.signal_established, true);
+        assert.strictEqual(s2Rep.account_state.reputation_score, 107.0);
+        assert.strictEqual(s2Rep.auto_accept_forbidden, true);
+        assert.strictEqual(s2Rep.summary.signal_dropped, false, 'Blocked 0.0 overwrite must not trigger false signal_dropped');
+        assert.strictEqual(s2Rep.summary.private_invites_count, 0, 'Expired + ghost invites must be pruned when live H1 API returns empty list');
+        assert.strictEqual(s2Rep.summary.live_reconciled, true);
+        assert.ok(s2Rep.summary.expired_pruned_count >= 1, 'Expired invite must be counted');
+        assert.ok(s2Rep.summary.reconciled_absent_count >= 1, 'Ghost invite absent from live H1 API must be reconciled');
+      } finally {
+        await daemonS2.dispose();
+      }
+
+      // 3. Cash-BBP-first ranking & monorepo diff-scoped prioritization (zero timeouts/caps/skips)
+      assert.strictEqual(isSaturatedMonorepo('spotify__backstage'), true);
+      assert.strictEqual(isSaturatedMonorepo('vercel/vercel'), true);
+      assert.strictEqual(isSaturatedMonorepo('cloudflare/workerd'), true);
+      assert.strictEqual(isSaturatedMonorepo('common_codes/wallet'), false);
+
+      const candidatePool = [
+        { program: 'spotify', name: 'spotify__backstage', target: path.join(tmpDir, 'spotify__backstage'), offers_bounties: true },
+        { program: 'acme_vdp', name: 'acme__vdp_repo', target: path.join(tmpDir, 'acme__vdp_repo'), offers_bounties: false, is_vdp: true },
+        { program: 'vercel', name: 'vercel__vercel', target: path.join(tmpDir, 'vercel__vercel'), offers_bounties: true },
+        { program: 'common_codes', name: 'common_codes__wallet', target: path.join(tmpDir, 'common_codes__wallet'), offers_bounties: true },
+        { program: 'anthropic', name: 'anthropic__claude-code', target: path.join(tmpDir, 'anthropic__claude-code'), offers_bounties: true },
+        { program: 'crypto', name: 'crypto__chain-main', target: path.join(tmpDir, 'crypto__chain-main'), offers_bounties: true },
+      ];
+      const rankedPool = rankTargetCandidatesCashFirst(candidatePool, []);
+      const top3Progs = rankedPool.slice(0, 3).map((c) => c.program);
+      assert.deepStrictEqual(
+        new Set(top3Progs),
+        new Set(['common_codes', 'anthropic', 'crypto']),
+        `Cash BBPs must rank top 3 ahead of VDP and saturated monorepos, got ${JSON.stringify(rankedPool.map((c) => c.name))}`
+      );
+      assert.ok(
+        rankedPool.findIndex((c) => c.name === 'spotify__backstage') > rankedPool.findIndex((c) => c.program === 'common_codes'),
+        'Saturated giant monorepo spotify/backstage must sort behind cash BBPs'
+      );
+
+      // Fresh-commit diff-scoped prioritization on a git repo with an imported dependency
+      const monoRepoDir = path.join(tmpDir, 'spotify__backstage');
+      fs.mkdirSync(path.join(monoRepoDir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(monoRepoDir, 'src', 'helper.js'), 'module.exports = { safe: false };\n', 'utf8');
+      fs.writeFileSync(path.join(monoRepoDir, 'src', 'handler.js'), "const h = require('./helper');\nmodule.exports = h;\n", 'utf8');
+      const { spawnSync: cpSpawnSync } = require('child_process');
+      cpSpawnSync('git', ['init'], { cwd: monoRepoDir, shell: false, windowsHide: true });
+      cpSpawnSync('git', ['config', 'user.email', 'test@hugos.local'], { cwd: monoRepoDir, shell: false, windowsHide: true });
+      cpSpawnSync('git', ['config', 'user.name', 'HugOS Test'], { cwd: monoRepoDir, shell: false, windowsHide: true });
+      cpSpawnSync('git', ['add', '.'], { cwd: monoRepoDir, shell: false, windowsHide: true });
+      cpSpawnSync('git', ['commit', '-m', 'init'], {
+        cwd: monoRepoDir,
+        shell: false,
+        windowsHide: true,
+        env: Object.assign({}, process.env, {
+          GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z',
+          GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z',
+        }),
+      });
+      fs.writeFileSync(path.join(monoRepoDir, 'src', 'handler.js'), "const h = require('./helper');\nmodule.exports = { h, v: 2 };\n", 'utf8');
+      cpSpawnSync('git', ['add', 'src/handler.js'], { cwd: monoRepoDir, shell: false, windowsHide: true });
+      cpSpawnSync('git', ['commit', '-m', 'update handler'], { cwd: monoRepoDir, shell: false, windowsHide: true });
+
+      const diffScope = collectFreshCommitDiffScope(monoRepoDir, { monorepoDiffFirst: true, monorepoFullTreeFallback: false });
+      assert.strictEqual(diffScope.is_giant_monorepo, true);
+      assert.strictEqual(diffScope.mode, 'diff_first');
+      assert.ok(diffScope.changed_files.includes('src/handler.js'), `Expected src/handler.js in changed_files, got ${JSON.stringify(diffScope.changed_files)}`);
+      assert.ok(diffScope.dependency_files.includes('src/helper.js'), `Expected imported src/helper.js in dependency_files, got ${JSON.stringify(diffScope.dependency_files)}`);
+      assert.strictEqual(diffScope.priority_files_count, diffScope.priority_files.length);
+
+      const fallbackScope = collectFreshCommitDiffScope(monoRepoDir, { monorepoDiffFirst: true, monorepoFullTreeFallback: true });
+      assert.strictEqual(fallbackScope.mode, 'diff_first_with_full_tree_fallback');
+      assert.strictEqual(fallbackScope.full_tree_fallback_executed, false, 'collectFreshCommitDiffScope must not claim full_tree_fallback_executed before Stage 6 actually runs');
+
+      const fullTreeScope = collectFreshCommitDiffScope(monoRepoDir, { monorepoDiffFirst: false });
+      assert.strictEqual(fullTreeScope.mode, 'full_tree');
+      assert.strictEqual(fullTreeScope.full_tree_fallback_executed, false);
+
+      // Verify Stage 4 explicit --program vercel picks non-saturated vercel__ai over saturated vercel__vercel
+      const vercelCacheDir = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache');
+      fs.mkdirSync(path.join(vercelCacheDir, 'vercel__vercel'), { recursive: true });
+      fs.mkdirSync(path.join(vercelCacheDir, 'vercel__ai'), { recursive: true });
+      const s4VercelBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async (_srv, toolName) => {
+          if (toolName === 'bb_rank_programs') {
+            return { ranked_programs: [{ handle: 'vercel', offers_bounties: true, is_vdp: false }] };
+          }
+          if (toolName === 'replenish_hunt_queue') {
+            return { status: 'ok', replenished_targets: [] };
+          }
+          return { status: 'ok' };
+        },
+      });
+      const daemonS4Vercel = new DirectorDaemon({
+        rfchuntRoot: tmpRfc,
+        logDir: path.join(tmpDir, 'logs_s4_vercel'),
+        bridge: s4VercelBridge,
+        owner: 'test_p76_s4_vercel',
+        writeFiles: false,
+      });
+      try {
+        const s4vRep = await daemonS4Vercel.runOnce({
+          stages: ['program_rank'],
+          program: 'vercel',
+          target: tmpDir,
+          explicitTarget: false,
+        });
+        assert.strictEqual(
+          path.basename(s4vRep.target),
+          'vercel__ai',
+          'Stage 4 explicitProgramMatches must rank non-saturated vercel__ai ahead of saturated vercel__vercel'
+        );
+      } finally {
+        await daemonS4Vercel.dispose();
+      }
+
+      // Verify Stage 6 dryRun keeps full_tree_fallback_executed=false AND live monorepoFullTreeFallback executes unscoped second pass
+      const swarmLogFile = path.join(tmpDir, 'swarm_calls.ndjson');
+      fs.writeFileSync(
+        path.join(tmpRfc, 'rfc_hunt_swarm.py'),
+        [
+          'const fs = require("fs");',
+          `fs.appendFileSync(${JSON.stringify(swarmLogFile)}, JSON.stringify(process.argv.slice(2)) + "\\n", "utf8");`,
+          'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");',
+        ].join('\n'),
+        'utf8'
+      );
+      const s6MonoBridge = Object.assign({}, createMockBridge(tmpRfc), {
+        invokeRfcHuntMcpToolAsync: async () => ({ status: 'ok', findings: [], discrepancies: [] }),
+      });
+      const daemonS6Mono = new DirectorDaemon({
+        rfchuntRoot: tmpRfc,
+        logDir: path.join(tmpDir, 'logs_s6_mono'),
+        bridge: s6MonoBridge,
+        owner: 'test_p76_s6_mono',
+        writeFiles: false,
+      });
+      try {
+        const s6Dry = await daemonS6Mono.runOnce({
+          stages: ['ensemble_audit'],
+          target: monoRepoDir,
+          explicitTarget: true,
+          dryRun: true,
+          monorepoDiffFirst: true,
+          monorepoFullTreeFallback: true,
+        });
+        assert.strictEqual(
+          s6Dry.monorepo_diff_scope.full_tree_fallback_executed,
+          false,
+          'Stage 6 dryRun must keep full_tree_fallback_executed=false'
+        );
+        if (fs.existsSync(swarmLogFile)) fs.unlinkSync(swarmLogFile);
+
+        const s6Live = await daemonS6Mono.runOnce({
+          stages: ['ensemble_audit'],
+          target: monoRepoDir,
+          explicitTarget: true,
+          dryRun: false,
+          monorepoDiffFirst: true,
+          monorepoFullTreeFallback: true,
+        });
+        assert.strictEqual(
+          s6Live.monorepo_diff_scope.full_tree_fallback_executed,
+          true,
+          'Stage 6 live run with monorepoFullTreeFallback=true must execute unscoped fallback pass and set true'
+        );
+        const recordedCalls = fs.readFileSync(swarmLogFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+        assert.strictEqual(recordedCalls.length, 2, `Expected 2 swarm calls (diff-first + full-tree fallback), got ${recordedCalls.length}`);
+        assert.ok(recordedCalls[0].includes('--changed-files-file'), 'First pass must be diff-scoped with --changed-files-file');
+        assert.ok(!recordedCalls[1].includes('--changed-files-file'), 'Second fallback pass must be unscoped full-tree without --changed-files-file');
+      } finally {
+        await daemonS6Mono.dispose();
+      }
+
+      // CLI & Bridge arg forwarding
+      const parsedCli = parseCliArgs(['--once', '--no-monorepo-diff-first', '--monorepo-full-tree-fallback']);
+      assert.strictEqual(parsedCli.monorepoDiffFirst, false);
+      assert.strictEqual(parsedCli.monorepoFullTreeFallback, true);
+
+      const ensArgs = bridge.buildRfcHuntEnsembleArgs({
+        rfchuntRoot: tmpRfc,
+        target: monoRepoDir,
+        changedFilesFile: path.join(tmpDir, 'diff_scope.json'),
+      });
+      const cfIdx = ensArgs.argv.indexOf('--changed-files-file');
+      assert.ok(cfIdx > 0 && ensArgs.argv[cfIdx + 1] === path.join(tmpDir, 'diff_scope.json'), 'buildRfcHuntEnsembleArgs must emit --changed-files-file');
+      assert.throws(
+        () => bridge.buildRfcHuntEnsembleArgs({ rfchuntRoot: tmpRfc, target: monoRepoDir, changedFilesFile: '--evil' }),
+        /Invalid changedFilesFile/
+      );
+
+      fs.writeFileSync(path.join(tmpRfc, 'hunt.py'), '# dummy hunt.py\n', 'utf8');
+      const h247Argv = bridge.buildHunt247Argv({
+        rfchuntRoot: tmpRfc,
+        once: true,
+        forceRescan: true,
+        noMonorepoDiffFirst: true,
+        monorepoFullTreeFallback: true,
+      });
+      assert.ok(h247Argv.argv.includes('--force-rescan'));
+      assert.ok(h247Argv.argv.includes('--no-monorepo-diff-first'));
+      assert.ok(h247Argv.argv.includes('--monorepo-full-tree-fallback'));
+      assert.ok(!h247Argv.argv.includes('--signal-score'), 'buildHunt247Argv must never inject stale --signal-score 0');
+
+      // 4. Formal diff-fuzzer JS/TS/HTTP + PatchDelta, unbounded timeoutMs=0, and compact Director Markdown
+      const sel = selectToolsForProgramAndSurface(
+        { handle: 'common_codes' },
+        { targetPath: monoRepoDir, fileCount: 2, hasJsTs: true, hasPython: false, isGiantMonorepo: true },
+        { localOnly: true }
+      );
+      const dfSpec = sel.orderedTools.find((t) => t.tool === 'run_formal_diff_fuzzer');
+      assert.ok(dfSpec, 'Stage 6 must include run_formal_diff_fuzzer');
+      assert.strictEqual(dfSpec.args.verify_patch_delta, true, 'Stage 6 run_formal_diff_fuzzer must enable verify_patch_delta: true');
+      assert.strictEqual(dfSpec.timeoutMs, 0, 'Stage 6 run_formal_diff_fuzzer must have timeoutMs=0 (zero step timeout)');
+      assert.strictEqual(dfSpec.noTimeout, true);
+
+      const pNoDelta = bridge.parseFormalChatCommand('diff-fuzz', 'src/handler.js --no-verify-patch-delta');
+      assert.strictEqual(pNoDelta.args.verify_patch_delta, false);
+      const diffMd = bridge.formatFormalToolResultMarkdown(
+        { action: 'diff-fuzz', tool: 'run_formal_diff_fuzzer' },
+        {
+          status: 'completed',
+          suite: 'all',
+          target: 'src/handler.js',
+          cases_executed: 14,
+          js_ts_files_scanned: 4,
+          http_endpoints_tested: 3,
+          patch_delta_certified_count: 1,
+          discrepancies: [
+            {
+              suite: 'path_uri_normalization',
+              case_id: 'js_path_escape',
+              cwe: 'CWE-22',
+              severity: 'HIGH',
+              target_file: 'src/handler.js',
+              target_symbol: 'resolveAsset',
+              epistemic_status: 'PROVEN_RUNTIME',
+              patch_delta_certified: true,
+            },
+          ],
+        }
+      );
+      for (const tok of ['JS/TS Files: `4`', 'HTTP Endpoints: `3`', 'Patch-Delta', 'CERTIFIED', 'js_path_escape']) {
+        assert.ok(diffMd.includes(tok), `formatFormalToolResultMarkdown diff-fuzz missing '${tok}'`);
+      }
+
+      const compactMd = formatCompactDirectorChatMarkdown({
+        loop_state: 'idle',
+        cycle_number: 7,
+        active_program: 'common_codes',
+        account_state: { signal_score: 1.0, signal_established: true, reputation_score: 107.0 },
+        monorepo_diff_scope: {
+          is_giant_monorepo: true,
+          mode: 'diff_first',
+          changed_files_count: 3,
+          dependency_files_count: 2,
+          priority_files_count: 5,
+          full_tree_fallback_executed: false,
+        },
+        formal_diff_fuzzer_discrepancies: 2,
+        formal_diff_fuzzer_patch_delta_certified: 1,
+        signal_shield_suppressed_fp: 4,
+        formal_handoff_promoted: 1,
+        stale_ready_drafts_filtered: 2,
+      });
+      for (const tok of [
+        'Signal=`1`',
+        'Reputation=`107`',
+        'Monorepo Diff-Scope:',
+        'Diff-Fuzz Discrepancies=`2`',
+        'Patch-Delta Certified=`1`',
+        'Signal Shield FP Suppressed=`4`',
+        'Formal Handoff Promoted=`1`',
+        'Stale Drafts Filtered:** `2`',
+        '**Auto-Accept:** `false`',
+      ]) {
+        assert.ok(compactMd.includes(tok), `formatCompactDirectorChatMarkdown missing '${tok}'`);
+      }
+
+      // 5. Byte-identical 3-way IDE parity check across IDE/, IDE/vscode/.../dist, IDE/VSCode-win32-x64/.../dist
+      const sha256File = (fp) => crypto.createHash('sha256').update(fs.readFileSync(fp)).digest('hex');
+      const ideDistDirs = [
+        path.join(REPO_ROOT, 'IDE', 'vscode', 'extensions', 'copilot', 'dist'),
+        path.join(REPO_ROOT, 'IDE', 'VSCode-win32-x64', 'resources', 'app', 'extensions', 'copilot', 'dist'),
+      ];
+      for (const fname of ['director_orchestrator.js', 'rfchunt_ide_bridge.js', 'director_log_router.js']) {
+        const canonicalHash = sha256File(path.join(REPO_ROOT, 'IDE', fname));
+        for (const d of ideDistDirs) {
+          const copyPath = path.join(d, fname);
+          if (fs.existsSync(copyPath)) {
+            assert.strictEqual(sha256File(copyPath), canonicalHash, `Byte-identical parity mismatch for ${copyPath}`);
+          }
+        }
+      }
+      const extCanonical = path.join(REPO_ROOT, 'IDE', 'vscode', 'extensions', 'copilot', 'dist', 'extension.js');
+      const extPackaged = path.join(REPO_ROOT, 'IDE', 'VSCode-win32-x64', 'resources', 'app', 'extensions', 'copilot', 'dist', 'extension.js');
+      if (fs.existsSync(extPackaged)) {
+        assert.strictEqual(sha256File(extPackaged), sha256File(extCanonical), 'extension.js parity mismatch between vscode and VSCode-win32-x64');
+      }
+      const extSrc = fs.readFileSync(extCanonical, 'utf8');
+      assert.ok(extSrc.includes('monorepoDiffFirst') && extSrc.includes('monorepoFullTreeFallback'), 'extension.js must wire monorepo diff-scope flags');
+      const pkgText = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'VSCode-win32-x64', 'resources', 'app', 'extensions', 'copilot', 'package.json'), 'utf8');
+      assert.ok(pkgText.includes('Python/JS/TS/HTTP + PatchDelta'), 'package.json diff-fuzz description must mention Python/JS/TS/HTTP + PatchDelta');
+    } finally {
+      removeDirSafe(tmpDir);
+    }
   });
 
   // -------------------------------------------------------------------------
