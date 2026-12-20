@@ -110,6 +110,303 @@ function resolvePythonExecutable(rfchuntRoot) {
   return 'python';
 }
 
+function isTempOrPytestArtifactPath(rawPath, opts = {}) {
+  const s = String(rawPath || '').trim();
+  if (!s) return false;
+  const norm = s.replace(/\\/g, '/');
+  const low = norm.toLowerCase();
+
+  if (/(?:^|\/)(?:pytest-of-[^/]+|pytest[-_][^/]*|_pytest|rfchunt_gate[^/]*|rfchunt_swarm_[^/]*|test_synthesize_[^/]*|test_ready_submit[^/]*|test_draft_hygiene[^/]*|tmp_path[^/]*)(?:\/|$)/i.test(norm)) {
+    return true;
+  }
+
+  const allowedRoot = opts && opts.allowedRoot ? String(opts.allowedRoot).trim() : '';
+  if (allowedRoot) {
+    try {
+      const absRoot = path.resolve(allowedRoot);
+      const absPath = path.isAbsolute(s) ? path.resolve(s) : path.resolve(absRoot, s);
+      const cmpRoot = process.platform === 'win32' ? absRoot.toLowerCase() : absRoot;
+      const cmpPath = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+      const rel = path.relative(cmpRoot, cmpPath);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        const relNorm = rel.replace(/\\/g, '/');
+        return /(?:^|\/)(?:tmp|temp|pytest[^/]*|_pytest|rfchunt_gate[^/]*|rfchunt_swarm_[^/]*|test_synthesize_[^/]*|tmp_path[^/]*)(?:\/|$)/i.test(relNorm);
+      }
+    } catch (_) {}
+  }
+
+  if (/(?:^|\/)(?:appdata\/local\/temp|windows\/temp|private\/tmp|var\/tmp|tmp|temp)(?:\/|$)/i.test(low)) {
+    return true;
+  }
+  try {
+    const sysTmp = path.resolve(os.tmpdir()).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+    const resolvedLow = path.resolve(s).replace(/\\/g, '/').toLowerCase();
+    if (sysTmp && (low === sysTmp || low.startsWith(`${sysTmp}/`) || resolvedLow === sysTmp || resolvedLow.startsWith(`${sysTmp}/`))) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function _extractArtifactPathsFromBlock(blockText) {
+  const paths = [];
+  const txt = String(blockText || '');
+  const pushPath = (raw) => {
+    const p = String(raw || '').trim();
+    if (!p || /^https?:\/\//i.test(p)) return;
+    if (!paths.includes(p)) paths.push(p);
+  };
+  const backtickRx = /`([^`\r\n]+?\.(?:md|zip|json))`/gi;
+  let m;
+  while ((m = backtickRx.exec(txt)) !== null) {
+    pushPath(m[1]);
+  }
+  const labeledRx = /(?:Staged\s+Markdown|Staged\s+Draft|Verification\s+Archive(?:\s*\(\.zip\))?|Local\s+Draft|Draft\s+JSON|draft|archive|markdown|json|path|file|zip|poc)\s*:\s*`?([^\s`)\r\n]+?\.(?:md|zip|json))`?/gi;
+  while ((m = labeledRx.exec(txt)) !== null) {
+    pushPath(m[1]);
+  }
+  const driveOrUnixRx = /`([A-Za-z]:[\\/][^`\r\n]+?\.(?:md|zip|json)|\/[^`\s\r\n]+?\.(?:md|zip|json))`/gi;
+  while ((m = driveOrUnixRx.exec(txt)) !== null) {
+    pushPath(m[1]);
+  }
+  return paths;
+}
+
+function _isArtifactBlockStaleOrTemp(blockText, opts = {}) {
+  const checkDisk = opts.requireExistingFiles !== false && opts.checkDiskExistence !== false;
+  const allowedRoot = opts && opts.allowedRoot ? String(opts.allowedRoot).trim() : '';
+  const refs = _extractArtifactPathsFromBlock(blockText);
+  if (refs.length === 0) {
+    if (/(?:AppData[\\/]Local[\\/]Temp[\\/]|pytest-of-|rfchunt_gate|rfchunt_swarm_|test_synthesize_)/i.test(String(blockText || ''))) {
+      return { stale: true, reason: 'temp_or_pytest_path', paths: [] };
+    }
+    return { stale: false, reason: '', paths: [] };
+  }
+  for (const refPath of refs) {
+    if (isTempOrPytestArtifactPath(refPath, opts)) {
+      return { stale: true, reason: `temp_or_pytest_path:${refPath}`, paths: refs };
+    }
+    if (checkDisk) {
+      const isAbs = path.isAbsolute(refPath) || /^[A-Za-z]:[\\/]/.test(refPath);
+      const diskPath = isAbs ? refPath : (allowedRoot ? path.resolve(allowedRoot, refPath) : null);
+      if (diskPath) {
+        if (isTempOrPytestArtifactPath(diskPath, opts)) {
+          return { stale: true, reason: `temp_or_pytest_path:${refPath}`, paths: refs };
+        }
+        try {
+          if (!fs.existsSync(diskPath)) {
+            return { stale: true, reason: `missing_on_disk:${refPath}`, paths: refs };
+          }
+        } catch (_) {
+          return { stale: true, reason: `missing_on_disk:${refPath}`, paths: refs };
+        }
+      }
+    }
+  }
+  return { stale: false, reason: '', paths: refs };
+}
+
+function filterReadyDraftsMarkdown(rawMarkdown, opts = {}) {
+  const raw = String(rawMarkdown || '');
+  if (!raw.trim()) {
+    return {
+      kept_count: 0,
+      validCount: 0,
+      filtered_count: 0,
+      staleFilteredCount: 0,
+      entries: [],
+      filteredEntries: [],
+      filtered_reasons: [],
+      cleaned_markdown: '',
+      cleanMarkdown: '',
+    };
+  }
+
+  const lines = raw.split(/\r?\n/);
+  const hasBulletEntries = lines.some((l) => /^-\s+\*\*\[/.test(l));
+  const headerLines = [];
+  const blocks = [];
+
+  if (hasBulletEntries) {
+    // Bullet-entry mode: split each `- **[...]` item independently; never count bare `##` section headers as drafts.
+    let cur = null;
+    for (const line of lines) {
+      if (/^-\s+\*\*\[/.test(line)) {
+        if (cur) blocks.push(cur);
+        cur = { kind: 'bullet', lines: [line] };
+      } else if (cur && (/^\s+-\s+/.test(line) || /^\s{2,}\S/.test(line))) {
+        cur.lines.push(line);
+      } else {
+        if (cur) {
+          blocks.push(cur);
+          cur = null;
+        }
+        headerLines.push(line);
+      }
+    }
+    if (cur) blocks.push(cur);
+  } else {
+    // Pure heading mode (P6.4 compatibility): `##` / `###` headings represent individual draft sections.
+    let cur = null;
+    for (const line of lines) {
+      if (/^#{2,3}\s+/.test(line)) {
+        if (cur) blocks.push(cur);
+        cur = { kind: 'heading', lines: [line] };
+      } else if (cur) {
+        cur.lines.push(line);
+      } else {
+        headerLines.push(line);
+      }
+    }
+    if (cur) blocks.push(cur);
+  }
+
+  const entries = [];
+  const filteredEntries = [];
+  const filteredReasons = [];
+  for (const blk of blocks) {
+    const text = blk.lines.join('\n').trim();
+    if (!text) continue;
+    const chk = _isArtifactBlockStaleOrTemp(text, opts);
+    if (chk.stale) {
+      filteredEntries.push({ text, reason: chk.reason, paths: chk.paths });
+      filteredReasons.push(chk.reason);
+    } else {
+      entries.push(text);
+    }
+  }
+
+  const cleanParts = [];
+  const headTrim = headerLines.join('\n').trim();
+  if (headTrim) cleanParts.push(headTrim);
+  if (entries.length > 0) {
+    cleanParts.push(entries.join('\n\n'));
+  } else if (filteredEntries.length > 0) {
+    cleanParts.push('- *(No valid QA-verified drafts ready to submit; stale/temp entries filtered.)*');
+  }
+  const cleanMdOut = cleanParts.join('\n\n').trim();
+  return {
+    kept_count: entries.length,
+    validCount: entries.length,
+    filtered_count: filteredEntries.length,
+    staleFilteredCount: filteredEntries.length,
+    entries,
+    filteredEntries,
+    filtered_reasons: filteredReasons,
+    cleaned_markdown: cleanMdOut,
+    cleanMarkdown: cleanMdOut,
+  };
+}
+
+function countReadyDraftsMarkdown(rawMarkdown, opts = {}) {
+  return filterReadyDraftsMarkdown(rawMarkdown, opts).validCount;
+}
+
+function resolveNonClobberSignalState(candidates = [], prevState = {}, options = {}) {
+  let listInput = candidates;
+  let prevInput = prevState;
+  let optsInput = options;
+  if (!Array.isArray(candidates) && candidates && typeof candidates === 'object') {
+    const obj = candidates;
+    prevInput = {
+      signal_score: obj.previousSignal ?? obj.prevSignal ?? obj.previous_signal ?? null,
+      signal_established: obj.previousEstablished ?? obj.previous_established ?? false,
+      reputation_score: obj.previousReputation ?? obj.previous_reputation ?? null,
+    };
+    listInput = [
+      {
+        signal_score: obj.incomingSignal ?? obj.signal_score ?? null,
+        signal_established: obj.incomingEstablished ?? obj.signal_established,
+        reputation_score: obj.incomingReputation ?? obj.reputation_score ?? null,
+        allow_zero_overwrite: Boolean(obj.allowZeroOverwrite || obj.allow_zero_overwrite),
+        live_verified: Boolean(obj.liveVerified || obj.live_verified),
+        source: obj.source || 'incoming',
+      },
+    ];
+    optsInput = {
+      allowZeroOverwrite: Boolean(obj.allowZeroOverwrite || obj.allow_zero_overwrite || obj.liveVerified || obj.live_verified),
+    };
+  }
+  const prev = (prevInput && typeof prevInput === 'object') ? prevInput : {};
+  const prevSigRaw = prev.signal_score;
+  const prevSig = (prevSigRaw !== null && prevSigRaw !== undefined && prevSigRaw !== '' && Number.isFinite(Number(prevSigRaw)))
+    ? Number(prevSigRaw)
+    : null;
+  const prevEst = Boolean(prev.signal_established) || (prevSig !== null && Math.abs(prevSig) > 1e-9);
+  const prevRepRaw = prev.reputation_score;
+  const prevRep = (prevRepRaw !== null && prevRepRaw !== undefined && prevRepRaw !== '' && Number.isFinite(Number(prevRepRaw)))
+    ? Number(prevRepRaw)
+    : null;
+
+  const list = Array.isArray(listInput) ? listInput.filter((c) => c && typeof c === 'object') : [];
+  const hasOtherNonZero = list.some((c) => {
+    const v = c.signal_score;
+    return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) && Math.abs(Number(v)) > 1e-9;
+  });
+  const establishedNonZeroBaseline = (prevSig !== null && Math.abs(prevSig) > 1e-9) || prevEst || hasOtherNonZero;
+
+  let chosenSig = prevSig;
+  let chosenEst = prevEst;
+  let chosenRep = prevRep;
+  let chosenSource = prevSig !== null ? 'previous_state' : 'none';
+  let zeroClobberPrevented = false;
+
+  for (const cand of list) {
+    const allowZero = Boolean(cand.allow_zero_overwrite || cand.live_verified || (optsInput && optsInput.allowZeroOverwrite));
+    const rawSig = cand.signal_score;
+    if (rawSig !== null && rawSig !== undefined && rawSig !== '' && typeof rawSig !== 'boolean' && Number.isFinite(Number(rawSig))) {
+      const numSig = Number(rawSig);
+      if (Math.abs(numSig) < 1e-9 && !allowZero && establishedNonZeroBaseline) {
+        zeroClobberPrevented = true;
+      } else {
+        chosenSig = numSig;
+        chosenSource = String(cand.source || 'candidate');
+        if (cand.signal_established !== undefined && cand.signal_established !== null) {
+          chosenEst = Boolean(cand.signal_established);
+        } else if (Math.abs(numSig) > 1e-9) {
+          chosenEst = true;
+        }
+        break;
+      }
+    }
+  }
+
+  if (!chosenEst) {
+    for (const cand of list) {
+      if (cand.signal_established === true) {
+        chosenEst = true;
+        break;
+      }
+    }
+  }
+
+  const hasPositiveRepBaseline = (prevRep !== null && prevRep > 0) || list.some((c) => {
+    const v = c.reputation_score;
+    return v !== null && v !== undefined && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) > 0;
+  });
+  for (const cand of list) {
+    const allowZero = Boolean(cand.allow_zero_overwrite || cand.live_verified || (optsInput && optsInput.allowZeroOverwrite));
+    const rawRep = cand.reputation_score;
+    if (rawRep !== null && rawRep !== undefined && rawRep !== '' && typeof rawRep !== 'boolean' && Number.isFinite(Number(rawRep))) {
+      const numRep = Number(rawRep);
+      if (numRep === 0 && !allowZero && hasPositiveRepBaseline) {
+        continue;
+      }
+      chosenRep = numRep;
+      break;
+    }
+  }
+
+  return {
+    signal_score: chosenSig,
+    signal_established: Boolean(chosenEst),
+    reputation_score: chosenRep,
+    zero_overwrite_blocked: zeroClobberPrevented,
+    zero_clobber_prevented: zeroClobberPrevented,
+    source: chosenSource,
+  };
+}
+
 function isProcessAlive(pid) {
   const num = Number(pid);
   if (!Number.isInteger(num) || num <= 0) return false;
@@ -1441,19 +1738,27 @@ function runRfcHuntAutoProvision(options = {}) {
     if (options.noModels) argv.push('--no-models');
     if (options.noDocker) argv.push('--no-docker');
 
-    const timeoutMs = Number(options.timeoutMs || 600000);
-    const res = spawnSync(pythonExe, argv, {
+    const timeoutMs = (
+      options.timeoutMs !== undefined
+      && options.timeoutMs !== null
+      && Number.isFinite(Number(options.timeoutMs))
+      && Number(options.timeoutMs) > 0
+    )
+      ? Number(options.timeoutMs)
+      : 0;
+    const syncOpts = {
       cwd: rfchuntRoot,
       encoding: 'utf8',
       shell: false,
       windowsHide: true,
-      timeout: timeoutMs,
       env: Object.assign({}, process.env, {
         PYTHONPATH: rfchuntRoot,
         PYTHONIOENCODING: 'utf-8',
         PYTHONUNBUFFERED: '1',
       }),
-    });
+    };
+    if (timeoutMs > 0) syncOpts.timeout = timeoutMs;
+    const res = spawnSync(pythonExe, argv, syncOpts);
     if (res.error) throw res.error;
 
     const router = getBridgeLogRouter();
@@ -1644,12 +1949,20 @@ function buildRfcHuntEnsembleArgs(options = {}) {
     }
   }
 
+  const rawChangedFiles = String(options.changedFilesFile || options.changed_files_file || '').trim();
+  if (rawChangedFiles) {
+    if (rawChangedFiles.startsWith('-') || /[\x00-\x1f\x7f]/.test(rawChangedFiles)) {
+      throw new Error(`Invalid changedFilesFile '${rawChangedFiles}': must not start with '-' or contain control characters`);
+    }
+    argv.push('--changed-files-file', rawChangedFiles);
+  }
+
   argv.push('--json');
 
   return { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir };
 }
 
-function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000, logChannel = null, logLabel = null) {
+function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 0, logChannel = null, logLabel = null) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, argv, {
       cwd,
@@ -1664,14 +1977,23 @@ function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000, logChannel =
     let stdout = '';
     let stderr = '';
     let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        if (detachLogs) detachLogs();
-        try { child.kill(); } catch (_) {}
-        reject(new Error(`Process timed out after ${timeoutMs}ms`));
-      }
-    }, timeoutMs);
+    const hasFiniteTimeout = (
+      timeoutMs !== null
+      && timeoutMs !== undefined
+      && timeoutMs !== false
+      && Number.isFinite(Number(timeoutMs))
+      && Number(timeoutMs) > 0
+    );
+    const timer = hasFiniteTimeout
+      ? setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            if (detachLogs) detachLogs();
+            try { child.kill(); } catch (_) {}
+            reject(new Error(`Process timed out after ${Number(timeoutMs)}ms`));
+          }
+        }, Number(timeoutMs))
+      : null;
 
     if (child.stdout) {
       child.stdout.setEncoding('utf8');
@@ -1688,7 +2010,7 @@ function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000, logChannel =
       });
     }
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (detachLogs) detachLogs();
       if (!settled) {
         settled = true;
@@ -1696,7 +2018,7 @@ function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 600000, logChannel =
       }
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (detachLogs) detachLogs();
       if (!settled) {
         settled = true;
@@ -1736,7 +2058,14 @@ async function runRfcHuntAutoProvisionAsync(options = {}) {
     if (options.noModels !== false) argv.push('--no-models');
     if (options.noDocker) argv.push('--no-docker');
 
-    const timeoutMs = Number(options.timeoutMs || 600000);
+    const timeoutMs = (
+      options.timeoutMs !== undefined
+      && options.timeoutMs !== null
+      && Number.isFinite(Number(options.timeoutMs))
+      && Number(options.timeoutMs) > 0
+    )
+      ? Number(options.timeoutMs)
+      : 0;
     const res = await spawnAsyncProcess(
       pythonExe,
       argv,
@@ -1781,19 +2110,27 @@ async function runRfcHuntAutoProvisionAsync(options = {}) {
 function runRfcHuntAllEnsembleProxy(options = {}) {
   const { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir } = buildRfcHuntEnsembleArgs(options);
 
-  const timeoutMs = Number(options.timeoutMs || 600000);
-  const res = spawnSync(pythonExe, argv, {
+  const timeoutMs = (
+    options.timeoutMs !== undefined
+    && options.timeoutMs !== null
+    && Number.isFinite(Number(options.timeoutMs))
+    && Number(options.timeoutMs) > 0
+  )
+    ? Number(options.timeoutMs)
+    : 0;
+  const syncOpts = {
     cwd: rfchuntRoot,
     encoding: 'utf8',
     shell: false,
-    timeout: timeoutMs,
     windowsHide: true,
     env: Object.assign({}, process.env, {
       PYTHONPATH: rfchuntRoot,
       PYTHONIOENCODING: 'utf-8',
       PYTHONUNBUFFERED: '1',
     }),
-  });
+  };
+  if (timeoutMs > 0) syncOpts.timeout = timeoutMs;
+  const res = spawnSync(pythonExe, argv, syncOpts);
   if (res.error) throw res.error;
 
   const stdoutStr = String(res.stdout || '');
@@ -1818,7 +2155,14 @@ function runRfcHuntAllEnsembleProxy(options = {}) {
 
 async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
   const { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir } = buildRfcHuntEnsembleArgs(options);
-  const timeoutMs = Number(options.timeoutMs || 600000);
+  const timeoutMs = (
+    options.timeoutMs !== undefined
+    && options.timeoutMs !== null
+    && Number.isFinite(Number(options.timeoutMs))
+    && Number(options.timeoutMs) > 0
+  )
+    ? Number(options.timeoutMs)
+    : 0;
   const res = await spawnAsyncProcess(
     pythonExe,
     argv,
@@ -1865,13 +2209,17 @@ function getHunt247StatePaths(explicitRoot) {
   const localApp = (process.env.LOCALAPPDATA && process.env.LOCALAPPDATA.trim()) || os.homedir();
   const ideBase = path.join(localApp, 'HugOS IDE');
   const logDir = path.join(ideBase, 'logs');
+  const outAuto = path.join(rfchuntRoot, 'out', 'autonomous_hunt');
   return {
     rfchuntRoot,
     logDir,
     pidFile: path.join(logDir, 'hunt247.json'),
     logFile: path.join(logDir, 'director.log'),
     profileDir: path.join(ideBase, 'browser-profiles', 'hackerone-cdp'),
-    readyMd: path.join(rfchuntRoot, 'out', 'autonomous_hunt', 'READY_TO_CLICK_SUBMIT.md'),
+    readyMd: path.join(outAuto, 'READY_TO_CLICK_SUBMIT.md'),
+    latestSummaryPath: path.join(outAuto, 'latest_summary.json'),
+    gmailRlStatePath: path.join(rfchuntRoot, 'reports', 'rl_calibration', 'gmail_h1_rl_state.json'),
+    privateInvitesPath: path.join(outAuto, 'private_invitations_inbox.json'),
   };
 }
 
@@ -1927,6 +2275,13 @@ function buildHunt247Argv(options = {}) {
   if (options.dryRun) argv.push('--dry-run');
   if (options.headlessOnly) argv.push('--headless-only');
   if (options.noBrowserHunt) argv.push('--no-browser-hunt');
+  if (options.forceRescan || options.force_rescan) argv.push('--force-rescan');
+  if (options.noMonorepoDiffFirst || options.no_monorepo_diff_first || options.monorepoDiffFirst === false) {
+    argv.push('--no-monorepo-diff-first');
+  }
+  if (options.monorepoFullTreeFallback || options.monorepo_full_tree_fallback) {
+    argv.push('--monorepo-full-tree-fallback');
+  }
 
   if (options.program && String(options.program).trim()) {
     const prog = String(options.program).trim();
@@ -1997,11 +2352,81 @@ function getHunt247Status(options = {}) {
 
   const readyExists = fs.existsSync(paths.readyMd);
   let readyPreview = '';
+  let readyDraftsCount = 0;
+  let staleReadyDraftsFiltered = 0;
   if (readyExists) {
     try {
-      readyPreview = fs.readFileSync(paths.readyMd, 'utf8').slice(0, 1500).trim();
+      const rawReady = fs.readFileSync(paths.readyMd, 'utf8');
+      const filteredReady = filterReadyDraftsMarkdown(rawReady, {
+        allowedRoot: paths.rfchuntRoot,
+        requireExistingFiles: true,
+      });
+      readyDraftsCount = filteredReady.kept_count;
+      staleReadyDraftsFiltered = filteredReady.filtered_count;
+      readyPreview = filteredReady.cleaned_markdown.slice(0, 1500).trim();
     } catch (_) {}
   }
+
+  let latestSummary = null;
+  if (paths.latestSummaryPath && fs.existsSync(paths.latestSummaryPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(paths.latestSummaryPath, 'utf8'));
+      if (parsed && typeof parsed === 'object') latestSummary = parsed;
+    } catch (_) {}
+  }
+  let gmailRlState = null;
+  if (paths.gmailRlStatePath && fs.existsSync(paths.gmailRlStatePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(paths.gmailRlStatePath, 'utf8'));
+      if (parsed && typeof parsed === 'object') gmailRlState = parsed;
+    } catch (_) {}
+  }
+  const summaryAcct = (latestSummary && latestSummary.account_state && typeof latestSummary.account_state === 'object')
+    ? latestSummary.account_state
+    : {};
+  const rlAcct = (gmailRlState && gmailRlState.account_state && typeof gmailRlState.account_state === 'object')
+    ? gmailRlState.account_state
+    : (gmailRlState || {});
+  const accountState = resolveNonClobberSignalState({
+    previousSignal: rlAcct.signal_score ?? rlAcct.signal ?? null,
+    previousEstablished: Boolean(rlAcct.signal_established || (rlAcct.signal_score != null && Number(rlAcct.signal_score) !== 0)),
+    previousReputation: rlAcct.reputation_score ?? rlAcct.reputation ?? null,
+    incomingSignal: summaryAcct.signal_score ?? (latestSummary ? latestSummary.signal_score : null),
+    incomingReputation: summaryAcct.reputation_score ?? (latestSummary ? latestSummary.reputation_score : null),
+    allowZeroOverwrite: Boolean(
+      summaryAcct.allow_zero_overwrite
+      || summaryAcct.live_verified
+      || (latestSummary && (latestSummary.allow_zero_overwrite || latestSummary.live_verified))
+    ),
+    liveVerified: Boolean(
+      summaryAcct.live_verified
+      || summaryAcct.allow_zero_overwrite
+      || (latestSummary && (latestSummary.live_verified || latestSummary.allow_zero_overwrite))
+    ),
+  });
+  let monorepoDiffScope = (latestSummary && latestSummary.monorepo_diff_scope && typeof latestSummary.monorepo_diff_scope === 'object')
+    ? latestSummary.monorepo_diff_scope
+    : null;
+  if (!monorepoDiffScope && latestSummary) {
+    const auditedTargets = Array.isArray(latestSummary.targets_audited)
+      ? latestSummary.targets_audited
+      : (Array.isArray(latestSummary.targets) ? latestSummary.targets : []);
+    const scopes = auditedTargets
+      .map((t) => (t && t.monorepo_diff_scope && typeof t.monorepo_diff_scope === 'object') ? t.monorepo_diff_scope : null)
+      .filter(Boolean);
+    if (scopes.length > 0) {
+      const giantScopes = scopes.filter((s) => s.is_giant_monorepo === true);
+      monorepoDiffScope = giantScopes.length > 0 ? giantScopes[giantScopes.length - 1] : scopes[scopes.length - 1];
+    }
+  }
+  const formalDiffDiscrepancies = Number((latestSummary && latestSummary.formal_diff_fuzzer_discrepancies) || 0) || 0;
+  const formalDiffPatchDelta = Number((latestSummary && latestSummary.formal_diff_fuzzer_patch_delta_certified) || 0) || 0;
+  const signalShieldSuppressed = Number((latestSummary && latestSummary.signal_shield_suppressed_fp) || 0) || 0;
+  const formalHandoffPromoted = Number((latestSummary && latestSummary.formal_handoff_promoted) || 0) || 0;
+
+  const readyBadge = readyExists
+    ? `✅ ${readyDraftsCount} live draft(s)${staleReadyDraftsFiltered > 0 ? `, ${staleReadyDraftsFiltered} stale/temp filtered` : ''}`
+    : 'pending first finding';
 
   const lines = [
     '### 🛰️ HugOS IDE · 24/7 Autonomous Bug Bounty Hunter (`@hunt247`) Status',
@@ -2009,11 +2434,28 @@ function getHunt247Status(options = {}) {
     `- **Daemon State:** ${alive ? `🟢 RUNNING (PID \`${pid}\`)` : '⚪ STOPPED'}`,
     `- **RFCHunt Tools Ready:** \`${toolsReady}\``,
     `- **HackerOne API Credentials (.env.local):** username=${h1Env.username_configured ? '✅ configured' : '⚠️ missing'}, token=${h1Env.token_configured ? '✅ configured' : '⚠️ missing'}`,
-    `- **Ready-to-Submit Index:** \`${paths.readyMd}\` (${readyExists ? '✅ present' : 'pending first finding'})`,
+    `- **Ready-to-Submit Index:** \`${paths.readyMd}\` (${readyBadge})`,
+  ];
+  if (accountState.signal_score != null || accountState.reputation_score != null) {
+    lines.push(
+      `- **HackerOne Signal / Reputation:** Signal=\`${accountState.signal_score != null ? accountState.signal_score : 'unestablished'}\` (established=\`${accountState.signal_established}\`) · Reputation=\`${accountState.reputation_score != null ? accountState.reputation_score : 'n/a'}\``
+    );
+  }
+  if (monorepoDiffScope && monorepoDiffScope.is_giant_monorepo) {
+    lines.push(
+      `- **Monorepo Diff-Scope:** mode=\`${monorepoDiffScope.mode || 'diff_first'}\` · changed=\`${Number(monorepoDiffScope.changed_files_count || 0)}\` · deps=\`${Number(monorepoDiffScope.dependency_files_count || 0)}\` · priority=\`${Number(monorepoDiffScope.priority_files_count || 0)}\``
+    );
+  }
+  if (formalDiffDiscrepancies > 0 || formalDiffPatchDelta > 0 || signalShieldSuppressed > 0 || formalHandoffPromoted > 0) {
+    lines.push(
+      `- **Formal Verification Telemetry:** Diff-Fuzz Discrepancies=\`${formalDiffDiscrepancies}\` (Patch-Delta Certified=\`${formalDiffPatchDelta}\`) · Signal Shield FP Suppressed=\`${signalShieldSuppressed}\` · Formal Handoff Promoted=\`${formalHandoffPromoted}\``
+    );
+  }
+  lines.push(
     '- **Live Output Channel:** `rfchunt` / `ModelFusion Director` (`View -> Output`)',
     '',
-    '**Draft-Only HITL Law:** Never auto-submits reports (`submission_allowed: false`) · Never bypasses CAPTCHA/Turnstile/2FA/Login · Commands: `/start`, `/status`, `/stop`, `/once`, `/inbox`, `/direct`.',
-  ];
+    '**Draft-Only HITL Law:** Never auto-submits reports (`submission_allowed: false`, `auto_submit_forbidden: true`, `auto_accept_forbidden: true`) · Never bypasses CAPTCHA/Turnstile/2FA/Login · Commands: `/start`, `/status`, `/stop`, `/once`, `/inbox`, `/direct`.'
+  );
 
   return {
     status: alive ? 'running' : 'stopped',
@@ -2024,9 +2466,22 @@ function getHunt247Status(options = {}) {
     provision_summary: provision.summary,
     h1_api_configured: h1Env,
     ready_md_exists: readyExists,
+    ready_drafts_count: readyDraftsCount,
+    stale_ready_drafts_filtered: staleReadyDraftsFiltered,
     ready_md_preview: readyPreview,
+    account_state: {
+      signal_score: accountState.signal_score,
+      signal_established: accountState.signal_established,
+      reputation_score: accountState.reputation_score,
+    },
+    monorepo_diff_scope: monorepoDiffScope,
+    formal_diff_fuzzer_discrepancies: formalDiffDiscrepancies,
+    formal_diff_fuzzer_patch_delta_certified: formalDiffPatchDelta,
+    signal_shield_suppressed_fp: signalShieldSuppressed,
+    formal_handoff_promoted: formalHandoffPromoted,
     submission_allowed: false,
     auto_submit_forbidden: true,
+    auto_accept_forbidden: true,
     markdown: lines.join('\n'),
   };
 }
@@ -2093,7 +2548,9 @@ async function startHunt247Daemon(options = {}) {
         PYTHONIOENCODING: 'utf-8',
         PYTHONUNBUFFERED: '1',
       }),
-      Number(options.timeoutMs || 120000),
+      (options.timeoutMs !== undefined && options.timeoutMs !== null && Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0)
+        ? Number(options.timeoutMs)
+        : 0,
       'rfchunt',
       'hunt247-dry'
     );
@@ -2245,7 +2702,9 @@ async function runHunt247OnceAsync(options = {}) {
       PYTHONIOENCODING: 'utf-8',
       PYTHONUNBUFFERED: '1',
     }),
-    Number(options.timeoutMs || 600000),
+    (options.timeoutMs !== undefined && options.timeoutMs !== null && Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0)
+      ? Number(options.timeoutMs)
+      : 0,
     'rfchunt',
     'hunt247-once'
   );
@@ -3849,7 +4308,7 @@ const FALLBACK_FORMAL_COMMANDS = Object.freeze([
   { name: 'kani', description: 'Validate Rust code with Kani bounded model checker' },
   { name: 'aeneas', description: 'Translate & verify Rust via Charon MIR->LLBC + Aeneas->Lean 4' },
   { name: 'all', description: 'Run all applicable formal provers on a file or repository' },
-  { name: 'diff-fuzz', description: 'Run formal-spec differential fuzzer (RFC 9112, JWT/OIDC, HACL* crypto, path confinement)' },
+  { name: 'diff-fuzz', description: 'Run formal-spec differential fuzzer across Python/JS/TS/HTTP + PatchDelta (RFC 9112, JWT/OIDC, HACL* crypto, path confinement)' },
   { name: 'signal-shield', description: 'Run Formal Signal Shield prover-backed false-positive refutation & anti-cheat verification (Theorems 13-14)' },
 ]);
 
@@ -4011,6 +4470,10 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
     }
     if (lower === '--verify-patch-delta' || lower === '--verify_patch_delta') {
       verifyPatchDelta = true;
+      continue;
+    }
+    if (lower === '--no-verify-patch-delta' || lower === '--no_verify_patch_delta') {
+      verifyPatchDelta = false;
       continue;
     }
     if (lower === '--authorized') {
@@ -4238,19 +4701,32 @@ function formatFormalToolResultMarkdown(parsed, rawResult) {
   const action = (parsed && parsed.action) || 'validate';
   if (action === 'diff-fuzz' || toolLabel === 'run_formal_diff_fuzzer' || toolLabel === 'bb_formal_diff_fuzzer') {
     const discs = Array.isArray(res.discrepancies) ? res.discrepancies : [];
+    const jsTsFiles = Number(res.js_ts_files_scanned || res.js_ts_targets_scanned || 0) || 0;
+    const httpEndpoints = Number(res.http_endpoints_tested || res.http_targets_tested || 0) || 0;
+    const patchDeltaCount = Number(
+      res.patch_delta_certified_count != null
+        ? res.patch_delta_certified_count
+        : discs.filter((d) => d && d.patch_delta_certified === true).length
+    ) || 0;
+    const surfaceBits = [];
+    if (jsTsFiles > 0) surfaceBits.push(`JS/TS Files: \`${jsTsFiles}\``);
+    if (httpEndpoints > 0) surfaceBits.push(`HTTP Endpoints: \`${httpEndpoints}\``);
     const lines = [
       `### ⚖️ HugOS Formal-Spec Differential Fuzzer (\`${toolLabel}\`)`,
       '',
       `- **Status:** \`${res.status || 'completed'}\` · **Suite:** \`${res.suite || (parsed && parsed.args && parsed.args.suite) || 'all'}\``,
       `- **Target:** \`${res.target || (parsed && parsed.args && parsed.args.target_path) || '.'}\``,
-      `- **Cases Executed:** \`${Number(res.cases_executed || 0)}\` · **Discrepancies:** \`${discs.length}\` · **Patch-Delta Certified:** \`${Number(res.patch_delta_certified_count || 0)}\``,
+      `- **Cases Executed:** \`${Number(res.cases_executed || 0)}\` · **Discrepancies:** \`${discs.length}\` · **Patch-Delta Certified:** \`${patchDeltaCount}\`${surfaceBits.length > 0 ? ` · ${surfaceBits.join(' · ')}` : ''}`,
     ];
     if (discs.length > 0) {
-      lines.push('', '| # | Suite | Case | CWE | Severity | Target | Epistemic |', '|---|---|---|---|---|---|---|');
+      lines.push('', '| # | Suite | Case | CWE | Severity | Target | Epistemic | Patch-Delta |', '|---|---|---|---|---|---|---|---|');
       discs.forEach((d, idx) => {
         const obj = d && typeof d === 'object' ? d : {};
         const tgt = sanitizeMarkdownCell(obj.target_symbol ? `${obj.target_file || ''}:${obj.target_symbol}` : (obj.target_file || '—'), 90);
-        lines.push(`| ${idx + 1} | \`${sanitizeMarkdownCell(obj.suite || '', 32)}\` | \`${sanitizeMarkdownCell(obj.case_id || '', 48)}\` | \`${sanitizeMarkdownCell(obj.cwe || '', 16)}\` | \`${sanitizeMarkdownCell(obj.severity || '', 16)}\` | \`${tgt}\` | \`${sanitizeMarkdownCell(obj.epistemic_status || 'PROVEN_RUNTIME', 24)}\` |`);
+        const pdBadge = obj.patch_delta_certified === true
+          ? 'CERTIFIED'
+          : (obj.patch_delta_status ? sanitizeMarkdownCell(obj.patch_delta_status, 24) : '—');
+        lines.push(`| ${idx + 1} | \`${sanitizeMarkdownCell(obj.suite || '', 32)}\` | \`${sanitizeMarkdownCell(obj.case_id || '', 48)}\` | \`${sanitizeMarkdownCell(obj.cwe || '', 16)}\` | \`${sanitizeMarkdownCell(obj.severity || '', 16)}\` | \`${tgt}\` | \`${sanitizeMarkdownCell(obj.epistemic_status || 'PROVEN_RUNTIME', 24)}\` | \`${pdBadge}\` |`);
       });
     }
     return lines.join('\n');
@@ -4559,6 +5035,8 @@ const HUNT247_FLAGS = Object.freeze([
   { flag: '--model <name>', description: 'Override LLM model tag for autonomous triage' },
   { flag: '--restart', description: 'Cleanly restart the running @hunt247 daemon with updated configuration' },
   { flag: '--force-rescan', description: 'Bypass recent scan cache and re-run full target analysis' },
+  { flag: '--no-monorepo-diff-first', description: 'Disable fresh-commit diff-scoped prioritization on giant monorepos and scan the full tree directly' },
+  { flag: '--monorepo-full-tree-fallback', description: 'After fresh-commit diff-scoped scan on a giant monorepo, also execute full-tree sweep (no step timeouts or finding caps)' },
 ]);
 
 const FALLBACK_RAPTOR_COMMANDS = Object.freeze([
@@ -4599,7 +5077,8 @@ const RFCHUNT_FLAGS = Object.freeze([
   { flag: '--all', description: 'Enable all RFCHunt security audit engines across the target' },
   { flag: '--ensemble', description: 'Run multi-engine ensemble verification and cross-checking' },
   { flag: '--disabled-tools <csv>', description: 'Comma-separated scanner IDs to exclude (e.g., already completed tools)' },
-  { flag: '--max-duration <sec>', description: 'Upper wall-clock timeout per scan/stage in seconds' },
+  { flag: '--changed-files-file <json>', description: 'JSON list of repo-relative fresh-commit changed & dependency-slice priority files to scan first' },
+  { flag: '--max-duration <sec>', description: 'Optional upper wall-clock duration budget in seconds (unbounded when omitted)' },
   { flag: '--proxy <auto|none|http://127.0.0.1:...>', description: 'Loopback proxy setting (non-loopback proxies are rejected)' },
   { flag: '--dry-run', description: 'Preview argv and scan plan without executing external tools' },
 ]);
@@ -4853,7 +5332,12 @@ function formatTopicMarkdown(topic, pkgInfo) {
       '**Slash Commands (8):**',
       ...cmds.map((c) => `- \`@director /${c.name}\` — ${c.description}`),
       '',
-      '- **24/7 Safety (`local_only=true`):** Continuous 24/7 Director cycles enforce `local_only=true` with Draft-Only HITL (`submission_allowed: false`, `auto_submit_forbidden: true`).',
+      '**Ranking & Monorepo Flags (Zero Step Timeouts / Zero Finding Caps):**',
+      '- `--no-monorepo-diff-first` — Scan giant monorepos across the full tree instead of prioritizing fresh-commit diff + dependency slices first',
+      '- `--monorepo-full-tree-fallback` — Follow fresh-commit diff-scoped prioritization with a full-tree sweep',
+      '- **Cash-BBP-First Ranking:** Prioritizes open fast-paying cash BBPs (`common_codes`, `anthropic`, `crypto`, `vercel`, `coinbase`, `shopify`) ahead of VDPs and saturated giant monorepos',
+      '',
+      '- **24/7 Safety (`local_only=true`):** Continuous 24/7 Director cycles enforce `local_only=true` with Draft-Only HITL (`submission_allowed: false`, `auto_submit_forbidden: true`, `auto_accept_forbidden: true`) and stale-Signal `0.0` non-clobber protection.',
       '- **Live Logs Tip:** Open `View -> Output -> ModelFusion Director` (or run `hugos.director.showLogs`).',
     ].join('\n');
   }
@@ -4908,7 +5392,7 @@ function formatTopicMarkdown(topic, pkgInfo) {
       '- **Rocq / Coq + MathComp (`rocq_mathcomp`)** · **Isabelle/HOL + AFP (`isabelle_hol`)** · **F* + HACL* / Low* (`fstar_hacl`)**',
       '- **Dafny (`dafny`)** · **Verus (`verus`)** · **Kani (`kani`)** · **Charon + Aeneas (`aeneas_charon`)**',
       '',
-      '**Epistemic Safety:** Anti-cheat gate checks `sorry`/`admit` count; never promotes straight to `PROVEN_RUNTIME`. `/diff-fuzz` runs offline/loopback by default (`authorized=false`); `/signal-shield` enforces Lean 4 Theorems 13-14 (fail-closed `UNRESOLVED` on stubs, bounded-only BMC, or cheats).',
+      '**Epistemic Safety:** Anti-cheat gate checks `sorry`/`admit` count; never promotes straight to `PROVEN_RUNTIME`. `/diff-fuzz` runs unbounded across Python/JS/TS/HTTP + PatchDelta (`--verify-patch-delta`, offline/loopback by default, `authorized=false`); `/signal-shield` enforces Lean 4 Theorems 13-14 (fail-closed `UNRESOLVED` on stubs, bounded-only BMC, or cheats).',
     ].join('\n');
   }
 
@@ -5064,6 +5548,10 @@ module.exports = {
   buildRfcHuntEnsembleArgs,
   runRfcHuntAllEnsembleProxy,
   runRfcHuntAllEnsembleProxyAsync,
+  isTempOrPytestArtifactPath,
+  filterReadyDraftsMarkdown,
+  countReadyDraftsMarkdown,
+  resolveNonClobberSignalState,
   getHunt247StatePaths,
   isProcessAlive,
   buildHunt247Argv,

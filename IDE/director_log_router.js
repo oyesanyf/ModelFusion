@@ -699,6 +699,38 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   const portalSavedDraftUrls = Array.isArray(obj.portal_saved_draft_urls)
     ? obj.portal_saved_draft_urls
     : (Array.isArray(summary.portal_saved_draft_urls) ? summary.portal_saved_draft_urls : []);
+  const accountState = (obj.account_state && typeof obj.account_state === 'object')
+    ? obj.account_state
+    : ((summary.account_state && typeof summary.account_state === 'object')
+      ? summary.account_state
+      : ((report.account_state && typeof report.account_state === 'object') ? report.account_state : null));
+  const signalScore = accountState && accountState.signal_score != null
+    ? accountState.signal_score
+    : (obj.signal_score != null ? obj.signal_score : (summary.signal_score != null ? summary.signal_score : null));
+  const signalEstablished = accountState && accountState.signal_established != null
+    ? Boolean(accountState.signal_established)
+    : Boolean(signalScore != null && Number(signalScore) !== 0);
+  const reputationScore = accountState && accountState.reputation_score != null
+    ? accountState.reputation_score
+    : (obj.reputation_score != null ? obj.reputation_score : (summary.reputation_score != null ? summary.reputation_score : null));
+  const monorepoDiffScope = (obj.monorepo_diff_scope && typeof obj.monorepo_diff_scope === 'object')
+    ? obj.monorepo_diff_scope
+    : ((summary.monorepo_diff_scope && typeof summary.monorepo_diff_scope === 'object') ? summary.monorepo_diff_scope : null);
+  const formalDiffDiscrepancies = Number(
+    obj.formal_diff_fuzzer_discrepancies ?? summary.formal_diff_fuzzer_discrepancies ?? 0
+  ) || 0;
+  const formalDiffPatchDelta = Number(
+    obj.formal_diff_fuzzer_patch_delta_certified ?? summary.formal_diff_fuzzer_patch_delta_certified ?? 0
+  ) || 0;
+  const signalShieldSuppressed = Number(
+    obj.signal_shield_suppressed_fp ?? summary.signal_shield_suppressed_fp ?? 0
+  ) || 0;
+  const formalHandoffPromoted = Number(
+    obj.formal_handoff_promoted ?? summary.formal_handoff_promoted ?? 0
+  ) || 0;
+  const staleReadyDraftsFiltered = Number(
+    obj.stale_ready_drafts_filtered ?? summary.stale_ready_drafts_filtered ?? 0
+  ) || 0;
 
   const lines = [
     '### 🎯 Threat Hunt Director (`@director`)',
@@ -729,9 +761,24 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
   lines.push(
     `- **Gmail Invites Queued:** \`${queueCount}\` · **Unread Notifications:** \`${unreadNotifCount}\` · **Needs More Info:** \`${needsActionCount}\``,
     `- **Synthesized & QA-Passed Drafts:** \`${qaPassedCount}\` (staged: \`${stagedCount}\`) · **Filtered Noise:** \`${filteredNoiseCount}\``,
-    `- **Drafts Ready:** \`${draftsReady}\` · **Portal API Intents:** \`${existingPortalIntents}\` · **API Drafts Posted (Unsubmitted):** \`${apiDraftsPosted}\` · **PoC Archives (.zip):** \`${verificationZipCount}\` · **API Attachments Uploaded:** \`${uploadedAttachmentsCount}\``,
-    `- **Tools Executed:** \`${toolsExecuted}\`${installedToolsCount ? ` (**Installed:** \`${sanitizeTableCell(installedToolsCount, 24)}\`)` : ''}${toolNamePreview} · **Violation Breaker:** \`${vbLabel}\` · **Auto-Submit:** \`false (HITL Locked)\``
+    `- **Drafts Ready:** \`${draftsReady}\` · **Portal API Intents:** \`${existingPortalIntents}\` · **API Drafts Posted (Unsubmitted):** \`${apiDraftsPosted}\` · **PoC Archives (.zip):** \`${verificationZipCount}\` · **API Attachments Uploaded:** \`${uploadedAttachmentsCount}\`${staleReadyDraftsFiltered > 0 ? ` · **Stale Drafts Filtered:** \`${staleReadyDraftsFiltered}\`` : ''}`,
+    `- **Tools Executed:** \`${toolsExecuted}\`${installedToolsCount ? ` (**Installed:** \`${sanitizeTableCell(installedToolsCount, 24)}\`)` : ''}${toolNamePreview} · **Violation Breaker:** \`${vbLabel}\` · **Auto-Submit:** \`false (HITL Locked)\` · **Auto-Accept:** \`false\``
   );
+  if (signalScore != null || reputationScore != null) {
+    lines.push(
+      `- **HackerOne Signal / Reputation:** Signal=\`${signalScore != null ? signalScore : 'unestablished'}\` (established=\`${signalEstablished}\`)${reputationScore != null ? ` · Reputation=\`${reputationScore}\`` : ''}`
+    );
+  }
+  if (monorepoDiffScope && monorepoDiffScope.is_giant_monorepo) {
+    lines.push(
+      `- **Monorepo Diff-Scope:** mode=\`${sanitizeTableCell(monorepoDiffScope.mode || 'diff_first', 28)}\` · changed=\`${Number(monorepoDiffScope.changed_files_count || 0)}\` · deps=\`${Number(monorepoDiffScope.dependency_files_count || 0)}\` · priority=\`${Number(monorepoDiffScope.priority_files_count || 0)}\` · full_tree_fallback=\`${Boolean(monorepoDiffScope.full_tree_fallback_executed)}\``
+    );
+  }
+  if (formalDiffDiscrepancies > 0 || formalDiffPatchDelta > 0 || signalShieldSuppressed > 0 || formalHandoffPromoted > 0) {
+    lines.push(
+      `- **Formal Verification:** Diff-Fuzz Discrepancies=\`${formalDiffDiscrepancies}\` (Patch-Delta Certified=\`${formalDiffPatchDelta}\`) · Signal Shield FP Suppressed=\`${signalShieldSuppressed}\` · Formal Handoff Promoted=\`${formalHandoffPromoted}\``
+    );
+  }
   const portalListUrl = sanitizeTableCell(portalDraftsUrl || 'https://hackerone.com/bugs?view=draft&substates[]=editing', 80);
   if (portalSavedDraftUrls.length > 0) {
     const savedPreview = portalSavedDraftUrls.slice(0, 3).map((u) => sanitizeTableCell(u, 80)).join(', ');

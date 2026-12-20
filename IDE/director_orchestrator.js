@@ -26,7 +26,13 @@ const {
   StreamLineSplitter,
   stripAnsi,
 } = require('./director_log_router');
-const { computeAdaptiveConcurrency } = require('./rfchunt_ide_bridge');
+const {
+  computeAdaptiveConcurrency,
+  isTempOrPytestArtifactPath,
+  filterReadyDraftsMarkdown,
+  countReadyDraftsMarkdown,
+  resolveNonClobberSignalState,
+} = require('./rfchunt_ide_bridge');
 
 const VALID_LOOP_STATES = Object.freeze([
   'idle',
@@ -346,7 +352,319 @@ const KNOWN_REPO_PROGRAM_ALIASES = Object.freeze({
   ibm: 'ibm',
   vercel: 'vercel',
   temu: 'temu',
+  common_codes: 'common_codes',
+  'bundesdruckerei-gmbh': 'common_codes',
+  'german-national-wallet': 'common_codes',
+  crypto: 'crypto',
+  'crypto-com': 'crypto',
+  'crypto-org-chain': 'crypto',
+  spotify: 'spotify',
 });
+
+const PRIORITY_CASH_BBP_PROGRAMS = Object.freeze(new Set([
+  'common_codes',
+  'anthropic',
+  'crypto',
+  'vercel',
+  'coinbase',
+  'shopify',
+]));
+
+const SATURATED_MONOREPO_SLUGS = Object.freeze(new Set([
+  'spotify/backstage',
+  'backstage/backstage',
+  'vercel/vercel',
+  'vercel/next.js',
+  'cloudflare/workerd',
+  'chromium/chromium',
+  'llvm/llvm-project',
+  'kubernetes/kubernetes',
+]));
+
+const DEFAULT_PROGRAM_POLICY_WEIGHTS = Object.freeze({
+  vercel: 0.25,
+});
+
+function normalizeRepoSlugFromPath(repoPathOrName) {
+  const raw = String(repoPathOrName || '').trim();
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/[\\/]+$/, '');
+  const base = /[\\/]/.test(cleaned) ? path.basename(cleaned) : cleaned;
+  if (base.includes('__')) {
+    return base.replace('__', '/').toLowerCase();
+  }
+  return cleaned.replace(/\\/g, '/').toLowerCase();
+}
+
+function isSaturatedMonorepo(repoPathOrName) {
+  const slug = normalizeRepoSlugFromPath(repoPathOrName);
+  if (!slug) return false;
+  if (SATURATED_MONOREPO_SLUGS.has(slug)) return true;
+  for (const sat of SATURATED_MONOREPO_SLUGS) {
+    if (slug.endsWith(`/${sat}`) || slug === sat.replace('/', '__')) return true;
+  }
+  return false;
+}
+
+function rankTargetCandidatesCashFirst(candidatePool = [], rankedPrograms = [], opts = {}) {
+  const pool = Array.isArray(candidatePool) ? candidatePool : [];
+  if (pool.length <= 1) return pool.slice();
+  const programs = Array.isArray(rankedPrograms) ? rankedPrograms : [];
+  const progMap = new Map();
+  for (let i = 0; i < programs.length; i++) {
+    const p = programs[i];
+    if (!p || typeof p !== 'object') continue;
+    const h = String(p.handle || p.program_handle || p.name || '').trim().toLowerCase();
+    if (h && !progMap.has(h)) progMap.set(h, { entry: p, rankIdx: i });
+  }
+  const freshSet = new Set(
+    (Array.isArray(opts.freshHandles) ? opts.freshHandles : [])
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const freshSlugSet = new Set(
+    (Array.isArray(opts.freshRepoSlugs) ? opts.freshRepoSlugs : [])
+      .map((x) => normalizeRepoSlugFromPath(x))
+      .filter(Boolean)
+  );
+
+  const tierScoreMap = { bbp: 300, unknown: 100, vdp: 0 };
+  const respectIncludeVdp = Boolean(opts && opts.includeVdp);
+  const scored = pool.map((cand, idx) => {
+    const handle = String(
+      (cand && (cand.inferredProgram || cand.programHint || cand.program || cand.program_handle || cand.handle)) || ''
+    ).trim().toLowerCase();
+    const isPriorityCash = PRIORITY_CASH_BBP_PROGRAMS.has(handle);
+    let tier = String((cand && cand.bountyTier) || '').trim().toLowerCase();
+    if (!tier) {
+      if (cand && cand.is_vdp === true && !isPriorityCash) {
+        tier = 'vdp';
+      } else if (cand && cand.offers_bounties === false && !isPriorityCash) {
+        tier = 'vdp';
+      } else if (cand && cand.offers_bounties === true && cand.is_vdp !== true) {
+        tier = 'bbp';
+      } else {
+        tier = String(classifyProgramBountyTier(handle, programs) || 'unknown').toLowerCase();
+      }
+    }
+    const metaRec = progMap.get(handle);
+    const meta = (metaRec && metaRec.entry) || {};
+    const pathOrName = (cand && (cand.basename || cand.targetPath || cand.name || cand.repo_slug || cand.target)) || '';
+    const saturated = Boolean((cand && cand.is_saturated_monorepo === true) || isSaturatedMonorepo(pathOrName));
+    const slug = normalizeRepoSlugFromPath(pathOrName);
+    const policyWeight = (meta.policy_weight != null && Number.isFinite(Number(meta.policy_weight)))
+      ? Number(meta.policy_weight)
+      : (Object.prototype.hasOwnProperty.call(DEFAULT_PROGRAM_POLICY_WEIGHTS, handle)
+        ? DEFAULT_PROGRAM_POLICY_WEIGHTS[handle]
+        : 1.0);
+    const fastPayBonus = (meta.fast_payments === true || meta.fast_payments === 1 || (cand && cand.fast_payments === true)) ? 25 : 0;
+    const effPct = Number(meta.response_efficiency_pct || 0) || 0;
+    const effBonus = effPct >= 85 ? 15 : (effPct >= 70 ? 5 : 0);
+    const maxBounty = Number(meta.bounty_max_usd ?? meta.max_bounty ?? meta.bounty_max ?? 0) || 0;
+    const bountyBonus = maxBounty > 0 ? Math.min(30, Math.round(Math.log10(maxBounty + 1) * 6)) : 0;
+    const freshBonus = (freshSet.has(handle) || freshSlugSet.has(slug)) ? 35 : 0;
+    const priorityCashBonus = isPriorityCash ? Math.round(60 * policyWeight) : 0;
+    const saturatedPenalty = saturated ? -250 : 0;
+    const score = respectIncludeVdp
+      ? (saturated ? -250 : 0)
+      : ((tierScoreMap[tier] ?? 100) + priorityCashBonus + fastPayBonus + effBonus + bountyBonus + freshBonus + saturatedPenalty);
+    return { cand, idx, score, saturated };
+  });
+
+  scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  return scored.map((s) => s.cand);
+}
+
+function collectFreshCommitDiffScope(targetDir, opts = {}) {
+  const safeDir = String(targetDir || '').trim();
+  const caps = (opts && opts.caps && typeof opts.caps === 'object') ? opts.caps : null;
+  const monorepoDiffFirst = opts.monorepoDiffFirst !== false;
+  const monorepoFullTreeFallback = Boolean(opts.monorepoFullTreeFallback);
+  const isGiant = Boolean(
+    opts.isGiantMonorepo ||
+    isSaturatedMonorepo(safeDir) ||
+    (caps && (caps.isGiantMonorepo || caps.fileCountCapped || Number(caps.fileCount || 0) >= 2000))
+  );
+
+  const changedSet = new Set();
+  const addRelFile = (rawFile) => {
+    const rel = String(rawFile || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!rel || rel.startsWith('..') || rel.startsWith('.git/') || /(?:^|\/)node_modules\//.test(rel)) return;
+    if (safeDir && fs.existsSync(safeDir)) {
+      const full = path.resolve(safeDir, rel);
+      const normRoot = process.platform === 'win32' ? path.resolve(safeDir).toLowerCase() : path.resolve(safeDir);
+      const normFull = process.platform === 'win32' ? full.toLowerCase() : full;
+      const relCheck = path.relative(normRoot, normFull);
+      if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) return;
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          changedSet.add(rel);
+        }
+      } catch (_) {}
+    } else {
+      changedSet.add(rel);
+    }
+  };
+
+  if (Array.isArray(opts.changedFiles)) {
+    for (const cf of opts.changedFiles) addRelFile(cf);
+  } else if (safeDir && fs.existsSync(path.join(safeDir, '.git'))) {
+    const sinceHours = Math.max(1, Number(opts.freshnessHours || 72) || 72);
+    try {
+      const gitRes = spawnSync(
+        'git',
+        ['log', '-n', '25', `--since=${sinceHours}.hours.ago`, '--name-only', '--pretty=format:'],
+        {
+          cwd: safeDir,
+          encoding: 'utf8',
+          shell: false,
+          windowsHide: true,
+        }
+      );
+      if (gitRes && gitRes.status === 0 && typeof gitRes.stdout === 'string') {
+        for (const line of gitRes.stdout.split(/\r?\n/)) {
+          if (line.trim()) addRelFile(line);
+        }
+      }
+    } catch (_) {}
+    if (changedSet.size === 0) {
+      try {
+        const diffRes = spawnSync(
+          'git',
+          ['diff', '--name-only', 'HEAD~1..HEAD'],
+          {
+            cwd: safeDir,
+            encoding: 'utf8',
+            shell: false,
+            windowsHide: true,
+          }
+        );
+        if (diffRes && diffRes.status === 0 && typeof diffRes.stdout === 'string') {
+          for (const line of diffRes.stdout.split(/\r?\n/)) {
+            if (line.trim()) addRelFile(line);
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  if (Array.isArray(opts.freshnessCandidates)) {
+    const slug = normalizeRepoSlugFromPath(safeDir);
+    for (const fc of opts.freshnessCandidates) {
+      if (!fc || typeof fc !== 'object') continue;
+      const fcSlug = normalizeRepoSlugFromPath(fc.repo || fc.repo_slug || '');
+      if (fcSlug && slug && fcSlug !== slug) continue;
+      const fList = Array.isArray(fc.changed_files)
+        ? fc.changed_files
+        : (Array.isArray(fc.files) ? fc.files : []);
+      for (const f of fList) addRelFile(f);
+    }
+  }
+
+  const changedFiles = Array.from(changedSet).sort((a, b) => a.localeCompare(b));
+  const depSet = new Set();
+  if (safeDir && fs.existsSync(safeDir) && changedFiles.length > 0) {
+    const importRx = /(?:from\s+['"](\.[^'"]+)['"]|require\(\s*['"](\.[^'"]+)['"]\s*\)|import\s+['"](\.[^'"]+)['"])/g;
+    const exts = ['', '.ts', '.tsx', '.js', '.mjs', '.cjs', '.py', '.go', '.rs', '/index.ts', '/index.js'];
+    for (const rel of changedFiles) {
+      const full = path.resolve(safeDir, rel);
+      let src = '';
+      try {
+        const st = fs.statSync(full);
+        if (st.size <= 512 * 1024) {
+          src = fs.readFileSync(full, 'utf8');
+        }
+      } catch (_) {
+        continue;
+      }
+      let m;
+      importRx.lastIndex = 0;
+      while ((m = importRx.exec(src)) !== null) {
+        const spec = m[1] || m[2] || m[3] || '';
+        if (!spec) continue;
+        const baseDir = path.dirname(full);
+        for (const ext of exts) {
+          const candFull = path.resolve(baseDir, spec + ext);
+          const relFromRoot = path.relative(path.resolve(safeDir), candFull).replace(/\\/g, '/');
+          if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) continue;
+          try {
+            if (fs.existsSync(candFull) && fs.statSync(candFull).isFile() && !changedSet.has(relFromRoot)) {
+              depSet.add(relFromRoot);
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+    }
+  }
+  const dependencyFiles = Array.from(depSet).sort((a, b) => a.localeCompare(b));
+  const priorityFiles = Array.from(new Set([...changedFiles, ...dependencyFiles]));
+
+  let mode = 'standard_full_tree';
+  if (!monorepoDiffFirst) {
+    mode = 'full_tree';
+  } else if (isGiant && priorityFiles.length > 0) {
+    mode = monorepoFullTreeFallback ? 'diff_first_with_full_tree_fallback' : 'diff_first';
+  } else if (isGiant) {
+    mode = 'full_tree_no_recent_diff';
+  }
+
+  return {
+    is_giant_monorepo: isGiant,
+    mode,
+    changed_files_count: changedFiles.length,
+    dependency_files_count: dependencyFiles.length,
+    priority_files_count: priorityFiles.length,
+    full_tree_fallback_executed: false,
+    changed_files: changedFiles,
+    dependency_files: dependencyFiles,
+    priority_files: priorityFiles,
+  };
+}
+
+function filterStaleStagedDraftPaths(pathsList = [], opts = {}) {
+  const checkDisk = opts.checkDiskExistence !== false;
+  const out = [];
+  const seen = new Set();
+  for (const raw of (Array.isArray(pathsList) ? pathsList : [])) {
+    const p = String(raw || '').trim();
+    if (!p) continue;
+    const key = process.platform === 'win32' ? p.toLowerCase() : p;
+    if (seen.has(key)) continue;
+    if (isTempOrPytestArtifactPath(p, opts)) continue;
+    if (checkDisk && (path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p))) {
+      try {
+        if (!fs.existsSync(p)) continue;
+      } catch (_) {
+        continue;
+      }
+    }
+    seen.add(key);
+    out.push(p);
+  }
+  return out;
+}
+
+function isInvitationExpired(inv, nowMs = Date.now()) {
+  if (!inv || typeof inv !== 'object') return false;
+  if (inv.expired === true) return true;
+  const stLow = String(inv.status || '').trim().toLowerCase();
+  if (stLow === 'expired' || stLow === 'reconciledabsent' || stLow === 'reconciled_absent') return true;
+  const rawExp = String(inv.expires_at || '').trim();
+  if (!rawExp) return false;
+  let parsedMs = Date.parse(rawExp);
+  if (!Number.isFinite(parsedMs)) {
+    const normalized = rawExp
+      .replace(/\s*@\s*/g, ' ')
+      .replace(/(\d{1,2}:\d{2})(AM|PM)\b/i, '$1 $2');
+    parsedMs = Date.parse(normalized);
+  }
+  if (!Number.isFinite(parsedMs)) return false;
+  return parsedMs < Number(nowMs);
+}
 
 const KNOWN_VDP_HANDLES = new Set([
   'ibm',
@@ -433,6 +751,7 @@ function inspectTargetCapabilities(targetDir) {
     hasHttpRfcOrProxyArtifacts: false,
     hasLean4Workspace: false,
     hasHarFiles: false,
+    isGiantMonorepo: false,
     fileCount: 0,
     fileCountCapped: false,
     harFiles: [],
@@ -533,6 +852,7 @@ function inspectTargetCapabilities(targetDir) {
   caps.harFiles.sort((a, b) => a.localeCompare(b));
   caps.openApiPaths.sort((a, b) => a.localeCompare(b));
   caps.scopePaths.sort((a, b) => a.localeCompare(b));
+  caps.isGiantMonorepo = Boolean(caps.fileCountCapped || caps.fileCount >= 2000 || isSaturatedMonorepo(targetDir));
   return caps;
 }
 
@@ -1134,12 +1454,12 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
     {
       server: 'rfchunt',
       tool: 'run_formal_diff_fuzzer',
-      args: { target_path: targetPath, suite: 'all', verify_patch_delta: false, authorized: false },
+      args: { target_path: targetPath, suite: 'all', verify_patch_delta: true, authorized: false },
       timeoutMs: 0,
       noTimeout: true,
       basePriority: 74,
       boosts: { formal_crypto: 24, cloud_infra_go_rust: 18, web_api_js: 16, ai_llm_mcp: 14 },
-      reason: 'Formal-spec differential fuzzer (RFC 9112, JWT/OIDC, HACL* crypto bounds, path confinement; offline local/loopback)',
+      reason: 'Formal-spec differential fuzzer (RFC 9112, JWT/OIDC, HACL* crypto bounds, path confinement; Python/JS/TS/HTTP + PatchDelta; offline local/loopback)',
     },
     {
       server: 'rfchunt',
@@ -1441,6 +1761,7 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
         tool: spec.tool,
         args: spec.args,
         timeoutMs: spec.timeoutMs,
+        noTimeout: Boolean(spec.noTimeout || spec.timeoutMs === 0 || spec.timeoutMs === null),
         priority,
         tier,
         reason: spec.reason,
@@ -1746,12 +2067,6 @@ function mergeEvidenceVerifierResult(cand, evRes) {
   }
 
   return cand;
-}
-
-function countReadyDraftsMarkdown(rawReady) {
-  if (!rawReady || typeof rawReady !== 'string' || !rawReady.trim()) return 0;
-  const headingMatches = rawReady.match(/^#{2,3}\s+/gm);
-  return headingMatches ? headingMatches.length : 0;
 }
 
 function normalizeCandidateFinding(rawF, toolName = '') {
@@ -2595,6 +2910,8 @@ class DirectorDaemon {
       useVision: (options.useVision !== undefined ? options.useVision : options.use_vision) !== false,
       autoLaunchBrowser: Boolean(options.autoLaunchBrowser !== undefined ? options.autoLaunchBrowser : options.auto_launch_browser),
       includeVdp: Boolean(options.includeVdp !== undefined ? options.includeVdp : options.include_vdp),
+      monorepoDiffFirst: (options.monorepoDiffFirst !== undefined ? options.monorepoDiffFirst : options.monorepo_diff_first) !== false,
+      monorepoFullTreeFallback: Boolean(options.monorepoFullTreeFallback !== undefined ? options.monorepoFullTreeFallback : options.monorepo_full_tree_fallback),
       createVerificationZip: (options.createVerificationZip !== undefined ? options.createVerificationZip : options.create_verification_zip) !== false,
       runSandboxVerification: (options.runSandboxVerification !== undefined ? options.runSandboxVerification : options.run_sandbox_verification) !== false,
       autoPostDrafts: (options.autoPostDrafts !== undefined || options.auto_post_drafts !== undefined)
@@ -2699,8 +3016,22 @@ class DirectorDaemon {
       tools_executed_names: [],
       violation_breaker_tripped: false,
       signal_score: null,
+      signal_established: false,
+      reputation_score: null,
+      account_state: {
+        signal_score: null,
+        signal_established: false,
+        reputation_score: null,
+      },
+      stale_ready_drafts_filtered: 0,
+      monorepo_diff_scope: null,
+      formal_diff_fuzzer_discrepancies: 0,
+      formal_diff_fuzzer_patch_delta_certified: 0,
+      signal_shield_suppressed_fp: 0,
+      formal_handoff_promoted: 0,
       submission_allowed: false,
       auto_submit_forbidden: true,
+      auto_accept_forbidden: true,
       last_report: null,
     };
     if (persisted && typeof persisted === 'object') {
@@ -2717,12 +3048,14 @@ class DirectorDaemon {
     }
     base.submission_allowed = false;
     base.auto_submit_forbidden = true;
+    base.auto_accept_forbidden = true;
     return base;
   }
 
   _persistState(eventType = null, eventDetails = null) {
     this.state.submission_allowed = false;
     this.state.auto_submit_forbidden = true;
+    this.state.auto_accept_forbidden = true;
     try {
       const stateToPersist = this.state.last_report
         ? Object.assign({}, this.state, { last_report: _compactReportForState(this.state.last_report) })
@@ -2752,6 +3085,7 @@ class DirectorDaemon {
     Object.assign(this.state, extra);
     this.state.submission_allowed = false;
     this.state.auto_submit_forbidden = true;
+    this.state.auto_accept_forbidden = true;
     this.logRouter.info('director', 'state', `${prev} -> ${nextState}${extra.hitl_pause_reason ? ` (${extra.hitl_pause_reason})` : ''}`);
     this._persistState('state_transition', { from: prev, to: nextState, ...extra });
   }
@@ -3574,20 +3908,29 @@ class DirectorDaemon {
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
 
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          killChildTree(child);
-          this._activeChildren.delete(child);
-          flushMirrorSplitters();
-          detachLogs();
-          if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
-          reject(new Error(`${label} timed out after ${timeoutMs}ms`));
-        }
-      }, timeoutMs);
+      const hasFiniteTimeout = (
+        timeoutMs !== null
+        && timeoutMs !== undefined
+        && timeoutMs !== false
+        && Number.isFinite(Number(timeoutMs))
+        && Number(timeoutMs) > 0
+      );
+      const timer = hasFiniteTimeout
+        ? setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            killChildTree(child);
+            this._activeChildren.delete(child);
+            flushMirrorSplitters();
+            detachLogs();
+            if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+            reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+          }
+        }, Number(timeoutMs))
+        : null;
 
       child.on('error', (err) => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         this._activeChildren.delete(child);
         flushMirrorSplitters();
         detachLogs();
@@ -3599,7 +3942,7 @@ class DirectorDaemon {
       });
 
       child.on('close', (code) => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         this._activeChildren.delete(child);
         flushMirrorSplitters();
         detachLogs();
@@ -3678,8 +4021,17 @@ class DirectorDaemon {
       latest_policy_version_at: null,
       hacktivity_samples: [],
       dynamic_routing: null,
-      signal_score: null,
+      signal_score: this.state.signal_score != null ? this.state.signal_score : null,
+      signal_established: Boolean(this.state.signal_established),
+      reputation_score: this.state.reputation_score != null ? this.state.reputation_score : null,
+      account_state: {
+        signal_score: this.state.signal_score != null ? this.state.signal_score : null,
+        signal_established: Boolean(this.state.signal_established),
+        reputation_score: this.state.reputation_score != null ? this.state.reputation_score : null,
+      },
       signal_dropped: false,
+      signal_clobber_prevented: false,
+      auto_accept_forbidden: true,
       violation_breaker_tripped: false,
       vision_summary: 'not_run',
       audit_status: 'not_run',
@@ -3687,6 +4039,12 @@ class DirectorDaemon {
       tools_executed: 0,
       tools_executed_names: [],
       ready_drafts_count: 0,
+      stale_ready_drafts_filtered: 0,
+      monorepo_diff_scope: null,
+      formal_diff_fuzzer_discrepancies: 0,
+      formal_diff_fuzzer_patch_delta_certified: 0,
+      signal_shield_suppressed_fp: 0,
+      formal_handoff_promoted: 0,
       qa_passed_count: 0,
       staged_count: 0,
       filtered_noise_count: 0,
@@ -3708,7 +4066,10 @@ class DirectorDaemon {
     let ensembleOutput = null;
     let activeProgramMeta = { handle: activeProgram };
     let stage4ScopeExclusions = [];
-    let liveSignalScore = null;
+    let stage4FreshnessCandidates = [];
+    let liveSignalScore = this.state.signal_score != null ? Number(this.state.signal_score) : null;
+    let liveSignalEstablished = Boolean(this.state.signal_established);
+    let liveReputationScore = this.state.reputation_score != null ? Number(this.state.reputation_score) : null;
     let liveSignalDropped = false;
     let hitlTriggered = false;
     let rateLimitedOrTransient = false;
@@ -4056,8 +4417,8 @@ class DirectorDaemon {
             } catch (_) {}
           }
 
-          // Collect invites from all 3 sources: sr.new_private_invitations, sr.private_invitations,
-          // loopback response, and <rfchuntRoot>/out/autonomous_hunt/private_invitations_inbox.json
+          // Collect invites from sr, loopback response, and <rfchuntRoot>/out/autonomous_hunt/private_invitations_inbox.json
+          // with expired-invite pruning and authoritative live HackerOne API reconciliation.
           let inboxFileData = null;
           const inboxPath = path.join(rfchuntRoot, 'out', 'autonomous_hunt', 'private_invitations_inbox.json');
           if (fs.existsSync(inboxPath)) {
@@ -4066,28 +4427,29 @@ class DirectorDaemon {
             } catch (_) {}
           }
 
+          let expiredPrunedCount = 0;
+          let reconciledAbsentCount = 0;
+          let liveInvitesReconciled = false;
           const allInvites = [];
           const pushInvites = (arr) => {
-            if (Array.isArray(arr)) allInvites.push(...arr);
+            if (!Array.isArray(arr)) return;
+            for (const item of arr) {
+              if (!item) continue;
+              if (isInvitationExpired(item)) {
+                expiredPrunedCount += 1;
+                continue;
+              }
+              allInvites.push(item);
+            }
           };
-          if (sr) {
-            pushInvites(sr.new_private_invitations);
-            pushInvites(sr.private_invitations);
-          }
-          if (lbData) {
-            pushInvites(lbData.new_private_invitations);
-            pushInvites(lbData.private_invitations);
-          }
-          if (inboxFileData) {
-            pushInvites(inboxFileData.new_private_invitations);
-            pushInvites(inboxFileData.private_invitations);
-          }
 
           // Live HackerOne Hacker API v1 inbox sync (invitations, notifications, needs_action_reports)
           let h1ApiInvitations = null;
           let h1ApiNotifications = null;
           let h1ApiNeedsAction = null;
           const h1ApiWarnings = [];
+          let hasAuthoritativeLiveInvites = false;
+          let liveOpenInvites = [];
 
           if (!dryRun) {
             const safeH1ApiCall = async (apiArgs) => {
@@ -4111,16 +4473,21 @@ class DirectorDaemon {
             h1ApiNotifications = notifRes;
             h1ApiNeedsAction = needsRes;
 
-            const invList = (invRes && (invRes.invitations || invRes.items || invRes.data)) || [];
-            if (Array.isArray(invList)) {
-              for (const invItem of invList) {
+            const rawLiveInvList = invRes && !invRes.error
+              ? (Array.isArray(invRes.invitations) ? invRes.invitations
+                : (Array.isArray(invRes.items) ? invRes.items
+                  : (Array.isArray(invRes.data) ? invRes.data : null)))
+              : null;
+            if (Array.isArray(rawLiveInvList)) {
+              hasAuthoritativeLiveInvites = true;
+              for (const invItem of rawLiveInvList) {
                 if (!invItem || typeof invItem !== 'object') continue;
                 const attrs = invItem.attributes || invItem;
                 const relProg = invItem.relationships && invItem.relationships.program && invItem.relationships.program.data && invItem.relationships.program.data.attributes;
                 const pHandle = invItem.program_handle || invItem.handle || attrs.program_handle || (relProg && relProg.handle) || '';
                 const invUrl = invItem.invitation_url || invItem.url || attrs.url || (pHandle ? `https://hackerone.com/${pHandle}` : '');
                 if (pHandle || invUrl) {
-                  allInvites.push({
+                  liveOpenInvites.push({
                     program_handle: pHandle,
                     invitation_url: invUrl,
                     source: 'hackerone_api',
@@ -4170,11 +4537,58 @@ class DirectorDaemon {
             this.state.needs_action_reports = normalizedNeeds;
           }
 
+          if (hasAuthoritativeLiveInvites && liveOpenInvites.length === 0) {
+            liveInvitesReconciled = true;
+            const rawInboxItems = []
+              .concat(inboxFileData && Array.isArray(inboxFileData.private_invitations) ? inboxFileData.private_invitations : [])
+              .concat(inboxFileData && Array.isArray(inboxFileData.invitations) ? inboxFileData.invitations : []);
+            for (const invItem of rawInboxItems) {
+              if (!invItem) continue;
+              if (isInvitationExpired(invItem)) {
+                expiredPrunedCount += 1;
+              } else {
+                reconciledAbsentCount += 1;
+              }
+            }
+            if (Array.isArray(this.state.pending_targets_queue) && this.state.pending_targets_queue.length > 0) {
+              const prevQueueLen = this.state.pending_targets_queue.length;
+              this.state.pending_targets_queue = this.state.pending_targets_queue.filter((q) => {
+                if (!q || typeof q !== 'object') return false;
+                if (isInvitationExpired(q)) {
+                  expiredPrunedCount += 1;
+                  return false;
+                }
+                const isH1Invite = /hackerone\.com\/invitations\//i.test(String(q.invitation_url || '')) || q.source === 'hackerone_api' || q.source === 'gmail_rl_sync';
+                return !isH1Invite;
+              });
+              const prunedFromQueue = Math.max(0, prevQueueLen - this.state.pending_targets_queue.length);
+              reconciledAbsentCount = Math.max(reconciledAbsentCount, prunedFromQueue);
+            }
+          } else {
+            if (sr) {
+              pushInvites(sr.new_private_invitations);
+              pushInvites(sr.private_invitations);
+            }
+            if (lbData) {
+              pushInvites(lbData.new_private_invitations);
+              pushInvites(lbData.private_invitations);
+            }
+            if (inboxFileData) {
+              pushInvites(inboxFileData.new_private_invitations);
+              pushInvites(inboxFileData.private_invitations);
+              pushInvites(inboxFileData.invitations);
+            }
+            if (liveOpenInvites.length > 0) {
+              liveInvitesReconciled = true;
+              pushInvites(liveOpenInvites);
+            }
+          }
+
           if (!dryRun && allInvites.length > 0) {
             this._enqueuePendingTargets(allInvites);
           }
 
-          // Extract signal_score / signal_dropped from sync result or local RL calibration state
+          // Extract signal_score / signal_established / reputation_score with stale-0.0 non-clobber guard
           let rlStateFile = null;
           const rlStatePath = (sr && sr.calibration_state_path && fs.existsSync(sr.calibration_state_path))
             ? sr.calibration_state_path
@@ -4184,21 +4598,82 @@ class DirectorDaemon {
               rlStateFile = JSON.parse(fs.readFileSync(rlStatePath, 'utf8'));
             } catch (_) {}
           }
-
-          const rawSig = (sr && sr.signal_score != null ? sr.signal_score : null)
-            ?? (sr && sr.account_state && sr.account_state.signal_score != null ? sr.account_state.signal_score : null)
-            ?? (lbData && lbData.signal_score != null ? lbData.signal_score : null)
-            ?? (rlStateFile && rlStateFile.account_state && rlStateFile.account_state.signal_score != null ? rlStateFile.account_state.signal_score : null);
-          if (rawSig !== null && rawSig !== undefined && Number.isFinite(Number(rawSig))) {
-            liveSignalScore = Number(rawSig);
+          let latestSummaryFile = null;
+          const latestSummaryPath = path.join(rfchuntRoot, 'out', 'autonomous_hunt', 'latest_summary.json');
+          if (fs.existsSync(latestSummaryPath)) {
+            try {
+              latestSummaryFile = JSON.parse(fs.readFileSync(latestSummaryPath, 'utf8'));
+            } catch (_) {}
           }
-          liveSignalDropped = Boolean(
+
+          const signalCandidates = [];
+          if (sr && typeof sr === 'object') {
+            signalCandidates.push({
+              signal_score: sr.signal_score ?? (sr.account_state && sr.account_state.signal_score),
+              signal_established: sr.signal_established ?? (sr.account_state && sr.account_state.signal_established),
+              reputation_score: sr.reputation_score ?? sr.reputation ?? (sr.account_state && (sr.account_state.reputation_score ?? sr.account_state.reputation)),
+              allow_zero_overwrite: Boolean(sr.allow_zero_overwrite || (sr.account_state && sr.account_state.allow_zero_overwrite)),
+              live_verified: Boolean(sr.live_verified || (sr.account_state && sr.account_state.live_verified)),
+              source: 'gmail_rl_sync',
+            });
+          }
+          if (lbData && typeof lbData === 'object') {
+            signalCandidates.push({
+              signal_score: lbData.signal_score ?? (lbData.account_state && lbData.account_state.signal_score),
+              signal_established: lbData.signal_established ?? (lbData.account_state && lbData.account_state.signal_established),
+              reputation_score: lbData.reputation_score ?? lbData.reputation ?? (lbData.account_state && (lbData.account_state.reputation_score ?? lbData.account_state.reputation)),
+              allow_zero_overwrite: Boolean(lbData.allow_zero_overwrite),
+              live_verified: Boolean(lbData.live_verified),
+              source: 'loopback_gmail_sync',
+            });
+          }
+          if (latestSummaryFile && latestSummaryFile.account_state && typeof latestSummaryFile.account_state === 'object') {
+            signalCandidates.push({
+              signal_score: latestSummaryFile.account_state.signal_score,
+              signal_established: latestSummaryFile.account_state.signal_established,
+              reputation_score: latestSummaryFile.account_state.reputation_score,
+              source: 'latest_summary_account_state',
+            });
+          }
+          if (rlStateFile && typeof rlStateFile === 'object') {
+            const acctBlock = (rlStateFile.account_state && typeof rlStateFile.account_state === 'object') ? rlStateFile.account_state : {};
+            signalCandidates.push({
+              signal_score: acctBlock.signal_score ?? rlStateFile.signal_score,
+              signal_established: acctBlock.signal_established,
+              reputation_score: acctBlock.reputation_score ?? acctBlock.reputation ?? rlStateFile.reputation_score ?? rlStateFile.reputation,
+              source: 'gmail_h1_rl_state',
+            });
+          }
+
+          const resolvedSignal = resolveNonClobberSignalState(signalCandidates, {
+            signal_score: liveSignalScore,
+            signal_established: liveSignalEstablished,
+            reputation_score: liveReputationScore,
+          });
+          liveSignalScore = resolvedSignal.signal_score;
+          liveSignalEstablished = resolvedSignal.signal_established;
+          liveReputationScore = resolvedSignal.reputation_score;
+
+          const rawSignalDropped = Boolean(
             (sr && (sr.signal_dropped || (sr.account_state && sr.account_state.signal_dropped))) ||
             (lbData && lbData.signal_dropped)
           );
+          liveSignalDropped = resolvedSignal.zero_clobber_prevented ? false : rawSignalDropped;
+          const acctStateObj = {
+            signal_score: liveSignalScore,
+            signal_established: liveSignalEstablished,
+            reputation_score: liveReputationScore,
+          };
           summary.signal_score = liveSignalScore;
+          summary.signal_established = liveSignalEstablished;
+          summary.reputation_score = liveReputationScore;
+          summary.account_state = acctStateObj;
           summary.signal_dropped = liveSignalDropped;
+          summary.signal_clobber_prevented = resolvedSignal.zero_clobber_prevented;
           this.state.signal_score = liveSignalScore;
+          this.state.signal_established = liveSignalEstablished;
+          this.state.reputation_score = liveReputationScore;
+          this.state.account_state = acctStateObj;
 
           // Scan parsed email events for HackerOne RoE warnings / strike / suspension notices
           const parsedEventsList = []
@@ -4215,24 +4690,29 @@ class DirectorDaemon {
             roeWarningReason = String(sr.roe_warning_reason || 'HackerOne RoE warning / strike / suspension notice detected in Gmail RL sync');
           }
 
-          const invites = Math.max(
-            sr ? Number(sr.private_invitations_count || 0) : 0,
-            inboxFileData ? Number(inboxFileData.total_count || (Array.isArray(inboxFileData.private_invitations) ? inboxFileData.private_invitations.length : 0)) : 0,
-            allInvites.length > 0 ? (this.state.pending_targets_queue || []).length : 0
-          );
+          const invites = (hasAuthoritativeLiveInvites && liveOpenInvites.length === 0)
+            ? 0
+            : Math.max(
+              sr ? Number(sr.private_invitations_count || 0) : 0,
+              inboxFileData ? Number(inboxFileData.total_count || (Array.isArray(inboxFileData.private_invitations) ? inboxFileData.private_invitations.length : 0)) : 0,
+              allInvites.length > 0 ? (this.state.pending_targets_queue || []).length : 0
+            );
           const events = sr ? Number(sr.events_parsed || 0) : 0;
           const ingested = sr ? Number(sr.new_events_ingested || 0) : 0;
           summary.private_invites_count = invites;
           summary.triage_events_parsed = events;
+          summary.live_reconciled = liveInvitesReconciled;
+          summary.reconciled_absent_count = reconciledAbsentCount;
+          summary.expired_pruned_count = expiredPrunedCount;
+          summary.auto_accept_forbidden = true;
 
           this._logVerbose(
             'gmail_rl_sync',
-            `Gmail MCP sync: source=${gmailSyncSource}, parsed=${events}, invites=${invites}, ingested=${ingested}`,
+            `Gmail MCP sync: source=${gmailSyncSource}, parsed=${events}, invites=${invites}, ingested=${ingested}${liveInvitesReconciled ? `, live_reconciled=true, reconciled_absent=${reconciledAbsentCount}, expired_pruned=${expiredPrunedCount}` : ''}`,
             cycleOptions
           );
           if (!dryRun) {
-            const openInvArr = (h1ApiInvitations && (h1ApiInvitations.invitations || h1ApiInvitations.items || h1ApiInvitations.data)) || [];
-            const openInvCount = Array.isArray(openInvArr) ? openInvArr.length : 0;
+            const openInvCount = liveOpenInvites.length;
             const needsIds = (summary.needs_action_reports || []).map((r) => `#${r.id || '?'}`).filter(Boolean);
             const queuedHandles = allInvites
               .map((inv) => (typeof inv === 'string' ? inv : (inv && (inv.program_handle || inv.handle || inv.program)) || ''))
@@ -4246,7 +4726,7 @@ class DirectorDaemon {
           }
           this._logVerbose(
             'gmail_rl_sync',
-            `RoE/strike check=${roeWarningReason ? `PAUSED (${roeWarningReason})` : 'CLEAN'}, signal_score=${liveSignalScore != null ? liveSignalScore : 'n/a'}${liveSignalDropped ? ' (DROPPED)' : ''}`,
+            `RoE/strike check=${roeWarningReason ? `PAUSED (${roeWarningReason})` : 'CLEAN'}, signal_score=${liveSignalScore != null ? liveSignalScore : 'n/a'} (established=${liveSignalEstablished}, rep=${liveReputationScore != null ? liveReputationScore : 'n/a'})${resolvedSignal.zero_clobber_prevented ? ' [0.0 clobber blocked]' : ''}${liveSignalDropped ? ' (DROPPED)' : ''}`,
             cycleOptions
           );
           stageRec.details = {
@@ -4254,6 +4734,10 @@ class DirectorDaemon {
             sync_result: sr,
             loopback_result: lbData,
             inbox_total_invitations: inboxFileData ? (inboxFileData.total_count || 0) : 0,
+            live_reconciled: liveInvitesReconciled || Boolean(inboxFileData && inboxFileData.live_reconciled),
+            reconciled_absent_count: Math.max(reconciledAbsentCount, Number((inboxFileData && inboxFileData.reconciled_absent_count) || 0)),
+            expired_pruned_count: Math.max(expiredPrunedCount, Number((inboxFileData && inboxFileData.expired_pruned_count) || 0)),
+            auto_accept_forbidden: true,
             hackerone_api_invitations: h1ApiInvitations,
             hackerone_api_notifications: h1ApiNotifications,
             hackerone_api_needs_action: h1ApiNeedsAction,
@@ -4261,7 +4745,11 @@ class DirectorDaemon {
             needs_action_reports_count: summary.needs_action_reports_count,
             planned_hackerone_api_calls: dryRun ? ['invitations', 'notifications', 'needs_action_reports'] : undefined,
             signal_score: liveSignalScore,
+            signal_established: liveSignalEstablished,
+            reputation_score: liveReputationScore,
+            account_state: acctStateObj,
             signal_dropped: liveSignalDropped,
+            signal_clobber_prevented: resolvedSignal.zero_clobber_prevented,
             roe_warning: roeWarningReason,
           };
 
@@ -4574,6 +5062,9 @@ class DirectorDaemon {
 
             const rawRanked = Array.isArray(rankRes && rankRes.ranked_programs) ? rankRes.ranked_programs : [];
             const ranked = rawRanked.filter((p) => p && p.roe_automated_prohibited !== true && p.automated_prohibited !== true);
+            stage4FreshnessCandidates = Array.isArray(freshnessRes && freshnessRes.candidates) ? freshnessRes.candidates : [];
+            const freshHandles = stage4FreshnessCandidates.map((c) => c && (c.program || c.program_handle || c.handle)).filter(Boolean);
+            const freshRepoSlugs = stage4FreshnessCandidates.map((c) => c && (c.repo || c.repo_slug)).filter(Boolean);
             const top5RankStr = ranked.slice(0, 5).map((p) => {
               const h = p.handle || p.program_handle || p.name || '?';
               const tier = classifyProgramBountyTier(h, ranked).toUpperCase();
@@ -4635,15 +5126,22 @@ class DirectorDaemon {
               const explicitVdpRequested =
                 activeProgram !== 'generic' && classifyProgramBountyTier(activeProgram, ranked) === 'vdp';
               if (explicitProgramMatches.length > 0) {
-                preferredPool = explicitProgramMatches;
+                preferredPool = rankTargetCandidatesCashFirst(explicitProgramMatches, ranked, { freshHandles, freshRepoSlugs });
               } else if (candidatePool.length > 0 && !includeVdp && !explicitVdpRequested) {
                 const bbpOnly = candidatePool.filter((c) => c.bountyTier === 'bbp');
                 if (bbpOnly.length > 0) {
-                  preferredPool = bbpOnly;
+                  preferredPool = rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs });
                 } else {
                   const nonVdp = candidatePool.filter((c) => c.bountyTier !== 'vdp');
-                  preferredPool = nonVdp.length > 0 ? nonVdp : candidatePool;
+                  const baseNonVdp = nonVdp.length > 0 ? nonVdp : candidatePool;
+                  preferredPool = rankTargetCandidatesCashFirst(baseNonVdp, ranked, { freshHandles, freshRepoSlugs });
                 }
+              } else if (candidatePool.length > 0) {
+                preferredPool = rankTargetCandidatesCashFirst(candidatePool, ranked, {
+                  freshHandles,
+                  freshRepoSlugs,
+                  includeVdp: Boolean(includeVdp || explicitVdpRequested),
+                });
               }
 
               const recentList = Array.isArray(this.state.recently_audited_targets)
@@ -5002,6 +5500,60 @@ class DirectorDaemon {
             activeTarget,
             installedToolMap
           );
+          const monorepoDiffFirst = cycleOptions.monorepoDiffFirst !== undefined
+            ? Boolean(cycleOptions.monorepoDiffFirst)
+            : (this.defaultConfig.monorepoDiffFirst !== false);
+          const monorepoFullTreeFallback = cycleOptions.monorepoFullTreeFallback !== undefined
+            ? Boolean(cycleOptions.monorepoFullTreeFallback)
+            : Boolean(this.defaultConfig.monorepoFullTreeFallback);
+          const monorepoDiffScope = collectFreshCommitDiffScope(activeTarget, {
+            caps: toolSelection.capabilities,
+            monorepoDiffFirst,
+            monorepoFullTreeFallback,
+            freshnessCandidates: stage4FreshnessCandidates,
+            changedFiles: Array.isArray(cycleOptions.changedFiles) ? cycleOptions.changedFiles : undefined,
+          });
+          summary.monorepo_diff_scope = {
+            is_giant_monorepo: monorepoDiffScope.is_giant_monorepo,
+            mode: monorepoDiffScope.mode,
+            changed_files_count: monorepoDiffScope.changed_files_count,
+            dependency_files_count: monorepoDiffScope.dependency_files_count,
+            priority_files_count: monorepoDiffScope.priority_files_count,
+            full_tree_fallback_executed: monorepoDiffScope.full_tree_fallback_executed,
+          };
+          this.state.monorepo_diff_scope = summary.monorepo_diff_scope;
+          let changedFilesListPath = '';
+          if (
+            !dryRun &&
+            monorepoDiffScope.is_giant_monorepo &&
+            monorepoDiffFirst &&
+            monorepoDiffScope.priority_files.length > 0
+          ) {
+            try {
+              fs.mkdirSync(this.paths.logDir, { recursive: true });
+              changedFilesListPath = path.join(this.paths.logDir, `diff_scope_cycle_${this.state.cycle_number || 0}.json`);
+              fs.writeFileSync(
+                changedFilesListPath,
+                JSON.stringify({
+                  mode: monorepoDiffScope.mode,
+                  is_giant_monorepo: Boolean(monorepoDiffScope.is_giant_monorepo),
+                  priority_files: monorepoDiffScope.priority_files,
+                  changed_files: monorepoDiffScope.changed_files || [],
+                  dependency_files: monorepoDiffScope.dependency_files || [],
+                }, null, 2) + '\n',
+                'utf8'
+              );
+            } catch (_) {
+              changedFilesListPath = '';
+            }
+          }
+          if (monorepoDiffScope.is_giant_monorepo) {
+            this._logVerbose(
+              'ensemble_audit',
+              `Monorepo diff-scope: mode=${monorepoDiffScope.mode}, changed=${monorepoDiffScope.changed_files_count}, deps=${monorepoDiffScope.dependency_files_count}, priority=${monorepoDiffScope.priority_files_count}, full_tree_fallback=${monorepoDiffScope.full_tree_fallback_executed}`,
+              cycleOptions
+            );
+          }
           const plannedToolSpecs = toolSelection.orderedTools;
           const plannedMcpToolNames = plannedToolSpecs.map((t) => `${t.server}.${t.tool}`);
           const tc = toolSelection.tierCounts || { primary: 0, secondary: 0, sweep: 0 };
@@ -5544,6 +6096,7 @@ class DirectorDaemon {
             embedded: initialEmbedded,
             noLlm: initialNoLlm,
             disabledTools: swarmDisabledTools,
+            changedFilesFile: changedFilesListPath || undefined,
           });
           this._logVerbose(
             'ensemble_audit',
@@ -5579,6 +6132,7 @@ class DirectorDaemon {
                 embedded: true,
                 noLlm: true,
                 disabledTools: swarmDisabledTools,
+                changedFilesFile: changedFilesListPath || undefined,
               });
             }
             swarmTimedOut = false;
@@ -5708,6 +6262,61 @@ class DirectorDaemon {
             }
           }
 
+          // Track actual execution of full-tree sweep / fallback (never claim true in dryRun or on failure)
+          if (changedFilesListPath && monorepoDiffScope.is_giant_monorepo && monorepoFullTreeFallback) {
+            if (!dryRun && !signal.aborted && !['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state)) {
+              const fallbackBuilt = bridge.buildRfcHuntEnsembleArgs({
+                target: activeTarget,
+                proxy,
+                program: activeProgram,
+                dryRun: false,
+                rfchuntRoot,
+                pythonExecutable: pythonExe,
+                cpuAware: true,
+                swarmWorkers: 1,
+                quorum: 1,
+                disabledTools: swarmDisabledTools,
+              });
+              let fbRes = { status: 1, stdout: '', stderr: '' };
+              let fbErrMsg = null;
+              try {
+                fbRes = await this._withHeartbeat(
+                  'ensemble_audit',
+                  'rfc_hunt_swarm_full_tree_fallback',
+                  () => this._spawnLoggedProcess(
+                    'rfchunt',
+                    fallbackBuilt.pythonExe,
+                    fallbackBuilt.argv,
+                    rfchuntRoot,
+                    'ensemble_audit_full_tree_fallback',
+                    signal,
+                    0
+                  ),
+                  cycleOptions
+                );
+              } catch (fbErr) {
+                fbErrMsg = (fbErr && fbErr.message) ? fbErr.message : String(fbErr);
+              }
+              const fbParsed = parseSwarmJsonFromStdout(fbRes.stdout);
+              const fbFindings = (!fbErrMsg && fbParsed && Array.isArray(fbParsed.findings)) ? fbParsed.findings : [];
+              stage6ToolRuns.push({
+                tool: 'rfc_hunt_swarm_full_tree_fallback',
+                status: fbErrMsg ? 'error' : (fbRes.status === 0 ? 'ok' : 'error'),
+                findings: fbFindings,
+                error: fbErrMsg || (fbRes.status === 0 ? null : `exit_${fbRes.status}`),
+              });
+              if (!fbErrMsg && fbRes.status === 0) {
+                monorepoDiffScope.full_tree_fallback_executed = true;
+              }
+            }
+          } else if (!changedFilesListPath && !dryRun && !swarmErrMsg && ensRes.status === 0) {
+            monorepoDiffScope.full_tree_fallback_executed = true;
+          }
+          if (summary.monorepo_diff_scope && typeof summary.monorepo_diff_scope === 'object') {
+            summary.monorepo_diff_scope.full_tree_fallback_executed = Boolean(monorepoDiffScope.full_tree_fallback_executed);
+            this.state.monorepo_diff_scope = summary.monorepo_diff_scope;
+          }
+
           const mergedStage6 = mergeToolFindingsNonNegating(stage6ToolRuns);
           const totalFindingsCount = mergedStage6.merged_findings.length;
           this._logVerbose(
@@ -5757,6 +6366,17 @@ class DirectorDaemon {
               }
             : null;
 
+          const diffFuzzRes = mcpToolResults && mcpToolResults.run_formal_diff_fuzzer;
+          const diffFuzzDiscCount = (diffFuzzRes && Array.isArray(diffFuzzRes.discrepancies))
+            ? diffFuzzRes.discrepancies.length
+            : Number((diffFuzzRes && diffFuzzRes.discrepancies_count) || 0);
+          const diffFuzzPatchCertCount = Number(
+            (diffFuzzRes && diffFuzzRes.patch_delta_certified_count) ??
+            ((diffFuzzRes && Array.isArray(diffFuzzRes.discrepancies))
+              ? diffFuzzRes.discrepancies.filter((d) => d && d.patch_delta_certified === true).length
+              : 0)
+          ) || 0;
+
           ensembleOutput = {
             exit_code: ensRes.status,
             argv: ensBuilt.argv,
@@ -5770,6 +6390,9 @@ class DirectorDaemon {
             tool_routing_manifest_count: Object.keys(toolSelection.toolRoutingManifest || {}).length,
             tool_routing_manifest: toolSelection.toolRoutingManifest || {},
             dynamic_routing: dynamicRoutingSummary,
+            monorepo_diff_scope: summary.monorepo_diff_scope,
+            formal_diff_fuzzer_discrepancies: diffFuzzDiscCount,
+            formal_diff_fuzzer_patch_delta_certified: diffFuzzPatchCertCount,
             mcp_recovered_count: mcpRecoveredCount,
             mcp_findings: mergedStage6.merged_findings,
             merged_findings: mergedStage6.merged_findings,
@@ -5789,6 +6412,8 @@ class DirectorDaemon {
           summary.tools_executed = toolsExecutedCount;
           summary.tools_executed_names = allExecNames;
           summary.dynamic_routing = dynamicRoutingSummary;
+          summary.formal_diff_fuzzer_discrepancies = diffFuzzDiscCount;
+          summary.formal_diff_fuzzer_patch_delta_certified = diffFuzzPatchCertCount;
           if (mcpRecoveredCount > 0) {
             summary.mcp_recovered_count = mcpRecoveredCount;
           }
@@ -5798,6 +6423,8 @@ class DirectorDaemon {
           this.state.tools_executed = toolsExecutedCount;
           this.state.tools_executed_names = allExecNames;
           this.state.dynamic_routing = dynamicRoutingSummary;
+          this.state.formal_diff_fuzzer_discrepancies = diffFuzzDiscCount;
+          this.state.formal_diff_fuzzer_patch_delta_certified = diffFuzzPatchCertCount;
 
           const swarmStateLabel = ensRes.status === 0 ? 'ok' : (swarmTimedOut ? 'timeout' : `exit_${ensRes.status}`);
           stageRec.status = (ensRes.status === 0 || mcpOkCount > 0) ? (dryRun ? 'dry_run' : 'ok') : 'error';
@@ -5822,6 +6449,8 @@ class DirectorDaemon {
             multi_prover_validations_count: 0,
             signal_shield_checked_count: 0,
             signal_shield_suppressed_count: 0,
+            signal_shield_suppressed_fp: 0,
+            formal_handoff_promoted: 0,
           };
           let synthResult = null;
           let qaResult = null;
@@ -6194,6 +6823,7 @@ class DirectorDaemon {
                   const suppressedCnt = Number(shieldRes.signal_shield_suppressed_fp || 0);
                   preStagingVerification.signal_shield_checked_count = checkedCnt;
                   preStagingVerification.signal_shield_suppressed_count = suppressedCnt;
+                  preStagingVerification.signal_shield_suppressed_fp = suppressedCnt;
                   const verdictsArr = Array.isArray(shieldRes.verdicts) ? shieldRes.verdicts : [];
                   for (let vi = 0; vi < Math.min(shieldCandidates.length, verdictsArr.length); vi += 1) {
                     const sc = shieldCandidates[vi];
@@ -6212,9 +6842,20 @@ class DirectorDaemon {
                   }
                 }
               }
+              preStagingVerification.formal_handoff_promoted = topVerifyCandidates.filter(
+                (c) => c && typeof c === 'object' && (
+                  Boolean(c.formal_handoff_proof) ||
+                  Boolean(c.patch_delta_certified) ||
+                  (Boolean(c.formal_seed_inputs) && String(c.epistemic_status || '').trim().toUpperCase() === 'PROVEN_RUNTIME')
+                )
+              ).length;
+              summary.signal_shield_suppressed_fp = preStagingVerification.signal_shield_suppressed_fp;
+              summary.formal_handoff_promoted = preStagingVerification.formal_handoff_promoted;
+              this.state.signal_shield_suppressed_fp = preStagingVerification.signal_shield_suppressed_fp;
+              this.state.formal_handoff_promoted = preStagingVerification.formal_handoff_promoted;
               this._logVerbose(
                 'qa_and_handoff',
-                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, multi_prover=${preStagingVerification.multi_prover_validations_count}, signal_shield=${preStagingVerification.signal_shield_checked_count}(fp=${preStagingVerification.signal_shield_suppressed_count}), artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
+                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, multi_prover=${preStagingVerification.multi_prover_validations_count}, formal_handoff_promoted=${preStagingVerification.formal_handoff_promoted}, signal_shield=${preStagingVerification.signal_shield_checked_count}(fp=${preStagingVerification.signal_shield_suppressed_count}), artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
                 cycleOptions
               );
 
@@ -6533,14 +7174,15 @@ class DirectorDaemon {
                 };
               } else {
               const cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
-              const stagedDraftPathsList = Array.from(new Set(
+              const stagedDraftPathsList = filterStaleStagedDraftPaths(
                 []
                   .concat(stagedDraftPath ? [stagedDraftPath] : [])
                   .concat(synthDrafts.map((d) => d && (d.json_path || d.out_path || d.staged_path)))
                   .concat(stagedDraftResults.map((r) => r && (r.out_path || r.draft_path || r.json_path)))
                   .filter(Boolean)
-                  .map((p) => String(p).trim())
-              ));
+                  .map((p) => String(p).trim()),
+                { allowedRoot: rfchuntRoot }
+              );
 
               if (cdpProbe.ok) {
                 const savePortalArgs = {
@@ -6774,11 +7416,14 @@ class DirectorDaemon {
           const readyExists = fs.existsSync(paths.readyMd);
           let readyPreview = '';
           let readyDraftsCount = 0;
+          let staleReadyDraftsFiltered = 0;
           if (readyExists) {
             try {
               const rawReady = fs.readFileSync(paths.readyMd, 'utf8');
-              readyPreview = rawReady.slice(0, 1500).trim();
-              readyDraftsCount = countReadyDraftsMarkdown(rawReady);
+              const filteredReady = filterReadyDraftsMarkdown(rawReady, { allowedRoot: rfchuntRoot });
+              readyDraftsCount = filteredReady.validCount;
+              staleReadyDraftsFiltered = filteredReady.staleFilteredCount;
+              readyPreview = filteredReady.cleanMarkdown.slice(0, 1500).trim();
             } catch (_) {}
           }
           const finalSynthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
@@ -6788,9 +7433,10 @@ class DirectorDaemon {
             .concat(synthResult && Array.isArray(synthResult.verification_zip_paths) ? synthResult.verification_zip_paths : [])
             .concat(finalSynthDrafts.map((d) => d && (d.attachment_zip_path || d.verification_zip_path)))
             .concat(stagedDraftResults.map((r) => r && (r.attachment_zip_path || r.verification_zip_path)));
-          const verificationZipPaths = Array.from(new Set(
-            rawZipPaths.map((p) => String(p || '').trim()).filter(Boolean)
-          ));
+          const verificationZipPaths = filterStaleStagedDraftPaths(
+            rawZipPaths.map((p) => String(p || '').trim()).filter(Boolean),
+            { allowedRoot: rfchuntRoot }
+          );
           const postResultsForAttach = (postReadyResult && Array.isArray(postReadyResult.results)) ? postReadyResult.results : [];
           const uploadedAttachmentsCount = (postReadyResult && postReadyResult.uploaded_attachments_count != null)
             ? (Number(postReadyResult.uploaded_attachments_count) || 0)
@@ -6800,6 +7446,7 @@ class DirectorDaemon {
             );
 
           this.state.drafts_ready_count = readyDraftsCount;
+          this.state.stale_ready_drafts_filtered = staleReadyDraftsFiltered;
           this.state.qa_passed_count = qaPassedCount;
           this.state.staged_count = stagedCount;
           this.state.filtered_noise_count = filteredNoiseCount;
@@ -6818,6 +7465,7 @@ class DirectorDaemon {
           this.state.local_only_drafts = !autoPostDrafts;
           summary.ready_md_exists = readyExists;
           summary.ready_drafts_count = readyDraftsCount;
+          summary.stale_ready_drafts_filtered = staleReadyDraftsFiltered;
           summary.qa_passed_count = qaPassedCount;
           summary.staged_count = stagedCount;
           summary.filtered_noise_count = filteredNoiseCount;
@@ -6946,6 +7594,13 @@ class DirectorDaemon {
       log_dir: this.paths.logDir,
       submission_allowed: false,
       auto_submit_forbidden: true,
+      auto_accept_forbidden: true,
+      account_state: summary.account_state,
+      monorepo_diff_scope: summary.monorepo_diff_scope,
+      formal_diff_fuzzer_discrepancies: summary.formal_diff_fuzzer_discrepancies,
+      formal_diff_fuzzer_patch_delta_certified: summary.formal_diff_fuzzer_patch_delta_certified,
+      signal_shield_suppressed_fp: summary.signal_shield_suppressed_fp,
+      formal_handoff_promoted: summary.formal_handoff_promoted,
       rate_limited_or_transient_error: rateLimitedOrTransient,
     };
 
@@ -7024,6 +7679,8 @@ function parseCliArgs(argv) {
     }
     out[key] = val;
   }
+  out.monorepoDiffFirst = !out['no-monorepo-diff-first'];
+  out.monorepoFullTreeFallback = Boolean(out['monorepo-full-tree-fallback']);
   return out;
 }
 
@@ -7044,6 +7701,8 @@ if (require.main === module) {
       cdpPort: args['cdp-port'] ? Number(args['cdp-port']) : 9222,
       port: args.port ? Number(args.port) : 5000,
       includeVdp: Boolean(args['include-vdp']),
+      monorepoDiffFirst: !args['no-monorepo-diff-first'],
+      monorepoFullTreeFallback: Boolean(args['monorepo-full-tree-fallback']),
       createVerificationZip: !args['no-poc-zip'],
       runSandboxVerification: !args['no-sandbox'],
       useVision: !args['no-vision'],
@@ -7139,7 +7798,18 @@ module.exports = {
   extractStage3Findings,
   selectTopVerifiableCandidates,
   mergeEvidenceVerifierResult,
+  filterReadyDraftsMarkdown,
   countReadyDraftsMarkdown,
+  isTempOrPytestArtifactPath,
+  filterStaleStagedDraftPaths,
+  isInvitationExpired,
+  resolveNonClobberSignalState,
+  PRIORITY_CASH_BBP_PROGRAMS,
+  SATURATED_MONOREPO_SLUGS,
+  normalizeRepoSlugFromPath,
+  isSaturatedMonorepo,
+  rankTargetCandidatesCashFirst,
+  collectFreshCommitDiffScope,
   mergeToolFindingsNonNegating,
   extractFindingsFromToolResult,
   mapCandidateToProofOracleSpec,
@@ -7151,5 +7821,6 @@ module.exports = {
   runMcpToolWithDynamicRetry,
   _compactReportForState,
   formatDynamicToolRoutingMarkdownSection,
+  parseCliArgs,
   DirectorDaemon,
 };
