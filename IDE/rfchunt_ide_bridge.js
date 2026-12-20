@@ -1842,10 +1842,10 @@ async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
 }
 
 function pickDefaultCpuOllamaModel() {
-  const freeGb = (typeof os.freemem === 'function' ? os.freemem() : 0) / (1024 ** 3);
-  return freeGb >= 22
-    ? 'huihui_ai/glm-4.7-flash-abliterated:latest'
-    : 'huihui_ai/foundation-sec-abliterated:8b';
+  if (String(process.env.RFCHUNT_FORCE_HEAVY_CPU_MODEL || '').trim() === '1') {
+    return 'huihui_ai/glm-4.7-flash-abliterated:latest';
+  }
+  return 'huihui_ai/foundation-sec-abliterated:8b';
 }
 
 function getHunt247StatePaths(explicitRoot) {
@@ -3775,12 +3775,349 @@ async function runRaptorChatCommandAsync(command = '', prompt = '', opts = {}) {
   }
 }
 
+const FORMAL_PROVER_COMMANDS = Object.freeze([
+  'validate',
+  'provision',
+  'status',
+  'lean4',
+  'rocq',
+  'isabelle',
+  'fstar',
+  'dafny',
+  'verus',
+  'kani',
+  'aeneas',
+  'all',
+]);
+
+const FORMAL_COMMAND_TO_PROVER_ID = Object.freeze({
+  lean4: 'lean4_ecosystem',
+  rocq: 'rocq_mathcomp',
+  isabelle: 'isabelle_hol',
+  fstar: 'fstar_hacl',
+  dafny: 'dafny',
+  verus: 'verus',
+  kani: 'kani',
+  aeneas: 'aeneas_charon',
+});
+
+const FALLBACK_FORMAL_COMMANDS = Object.freeze([
+  { name: 'validate', description: 'Run multi-prover formal validation on a file or repo target' },
+  { name: 'provision', description: 'Provision formal verification stack (Z3, Lean 4, SciLean, Dafny, Verus, Kani, Aeneas, Rocq, Isabelle, F*)' },
+  { name: 'status', description: 'Show availability status across all formal theorem provers & libraries' },
+  { name: 'lean4', description: 'Validate with Lean 4 (Mathlib, CSLib, SciLean, PaperLib)' },
+  { name: 'rocq', description: 'Validate with Rocq / Coq + MathComp' },
+  { name: 'isabelle', description: 'Validate with Isabelle/HOL + Archive of Formal Proofs (AFP)' },
+  { name: 'fstar', description: 'Validate with F* + Z3 + HACL* / Low*' },
+  { name: 'dafny', description: 'Validate with Dafny SMT/Boogie verifier' },
+  { name: 'verus', description: 'Validate Rust specifications with Verus SMT verifier' },
+  { name: 'kani', description: 'Validate Rust code with Kani bounded model checker' },
+  { name: 'aeneas', description: 'Translate & verify Rust via Charon MIR->LLBC + Aeneas->Lean 4' },
+  { name: 'all', description: 'Run all applicable formal provers on a file or repository' },
+]);
+
+function _validateFormalTargetArg(rawVal, label = 'target') {
+  const s = stripSurroundingQuotes(rawVal || '').trim();
+  if (!s) return { value: '' };
+  if (s.startsWith('-') || /[\x00-\x1f\x7f]/.test(s)) {
+    return { error: `Invalid ${label} '${s}': must not start with '-' or contain control characters` };
+  }
+  return { value: s };
+}
+
+function parseFormalChatCommand(command = '', prompt = '', options = {}) {
+  let effCmd = String(command || '').trim().replace(/^\/+/, '').toLowerCase();
+  const rawPromptStr = String(prompt || '');
+  if (/[\x00-\x1f\x7f]/.test(rawPromptStr)) {
+    return { action: 'error', tool: null, proverId: null, args: {}, error: 'Invalid formal prompt: control characters are not allowed' };
+  }
+  const tokens = tokenizeRaptorPrompt(rawPromptStr);
+
+  if (effCmd === 'help' || tokens.some((t) => t === '--help' || t === '-h')) {
+    return {
+      helpOnly: true,
+      action: 'help',
+      tool: null,
+      proverId: null,
+      args: {},
+      markdown: buildHugosHelpMarkdown('formal', { packageJsonPath: options.packageJsonPath }),
+    };
+  }
+
+  let positional = [];
+  let targetFlag = '';
+  let fileFlag = '';
+  let titleFlag = '';
+  let proversFlag = '';
+  let includeDocker = true;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const lower = tok.toLowerCase();
+    if (lower === '--no-docker') {
+      includeDocker = false;
+      continue;
+    }
+    const eqIdx = tok.indexOf('=');
+    let flagName = '';
+    let flagVal = '';
+    if (tok.startsWith('--') && eqIdx > 2) {
+      flagName = tok.slice(0, eqIdx).toLowerCase();
+      flagVal = stripSurroundingQuotes(tok.slice(eqIdx + 1));
+    } else if (['--target', '--repo', '--file', '--title', '--provers'].includes(lower)) {
+      flagName = lower;
+      if (i + 1 >= tokens.length) {
+        return { action: 'error', tool: null, proverId: null, args: {}, error: `Missing value for flag ${flagName}` };
+      }
+      i += 1;
+      flagVal = stripSurroundingQuotes(tokens[i]);
+    }
+    if (flagName === '--target' || flagName === '--repo') {
+      targetFlag = flagVal;
+    } else if (flagName === '--file') {
+      fileFlag = flagVal;
+    } else if (flagName === '--title') {
+      titleFlag = flagVal;
+    } else if (flagName === '--provers') {
+      proversFlag = flagVal;
+    } else if (tok.startsWith('-')) {
+      return { action: 'error', tool: null, proverId: null, args: {}, error: `Unknown or unsafe flag '${tok}'` };
+    } else {
+      positional.push(tok);
+    }
+  }
+
+  if (!effCmd && positional.length > 0 && FORMAL_PROVER_COMMANDS.includes(positional[0].toLowerCase())) {
+    effCmd = positional.shift().toLowerCase();
+  }
+  if (!effCmd && positional.length === 0 && !targetFlag && !fileFlag) {
+    return {
+      helpOnly: true,
+      action: 'help',
+      tool: null,
+      proverId: null,
+      args: {},
+      markdown: buildHugosHelpMarkdown('formal', { packageJsonPath: options.packageJsonPath }),
+    };
+  }
+  if (!effCmd) {
+    effCmd = 'validate';
+  }
+  if (!FORMAL_PROVER_COMMANDS.includes(effCmd)) {
+    return {
+      action: 'error',
+      tool: null,
+      proverId: null,
+      args: {},
+      error: `Unknown @formal command '${effCmd}'. Supported: ${FORMAL_PROVER_COMMANDS.join(', ')}`,
+    };
+  }
+
+  if (effCmd === 'status') {
+    return {
+      action: 'status',
+      proverId: null,
+      tool: 'run_multi_prover_validation',
+      args: { status_only: true },
+    };
+  }
+
+  if (effCmd === 'provision') {
+    return {
+      action: 'provision',
+      proverId: null,
+      tool: 'rfchunt_provision_tools',
+      args: { install_missing: true, include_formal_stack: true, include_docker: includeDocker },
+    };
+  }
+
+  const rawCandidate = targetFlag || positional[0] || String(options.workspaceFolder || '').trim() || '.';
+  const checkedTarget = _validateFormalTargetArg(rawCandidate, 'target');
+  if (checkedTarget.error) {
+    return { action: 'error', tool: null, proverId: null, args: {}, error: checkedTarget.error };
+  }
+  const checkedFile = _validateFormalTargetArg(fileFlag || positional[0] || '', 'file_path');
+  if (checkedFile.error) {
+    return { action: 'error', tool: null, proverId: null, args: {}, error: checkedFile.error };
+  }
+
+  const resolvedTarget = checkedTarget.value;
+  const resolvedFile = checkedFile.value || resolvedTarget;
+  const proverId = Object.prototype.hasOwnProperty.call(FORMAL_COMMAND_TO_PROVER_ID, effCmd)
+    ? FORMAL_COMMAND_TO_PROVER_ID[effCmd]
+    : null;
+  let provers = null;
+  if (proverId) {
+    provers = [proverId];
+  } else if (proversFlag) {
+    provers = proversFlag.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+
+  const args = {
+    repo_path: resolvedTarget,
+    finding: {
+      title: titleFlag || (proverId
+        ? `Formal verification (${proverId}) on ${path.basename(resolvedFile) || resolvedFile}`
+        : `Multi-prover formal verification on ${path.basename(resolvedFile) || resolvedFile}`),
+      file_path: resolvedFile,
+    },
+  };
+  if (provers && provers.length > 0) {
+    args.provers = provers;
+  }
+
+  return {
+    action: 'validate',
+    proverId,
+    tool: 'run_multi_prover_validation',
+    args,
+  };
+}
+
+function formatFormalToolResultMarkdown(parsed, rawResult) {
+  const res = rawResult && typeof rawResult === 'object' ? rawResult : {};
+  const toolLabel = (parsed && parsed.tool) || 'run_multi_prover_validation';
+  if (res.error) {
+    return [
+      `### ❌ \`@formal\` Error (\`${toolLabel}\`)`,
+      '',
+      `- **Error:** ${res.error}`,
+      '',
+      'Run `@formal /status` or `@help /formal` for usage and prover availability.',
+    ].join('\n');
+  }
+
+  const action = (parsed && parsed.action) || 'validate';
+  const lines = [
+    `### ⚖️ HugOS Multi-Prover Formal Verification (\`${action}\` · \`${toolLabel}\`)`,
+    '',
+  ];
+
+  const verdictObj = res.verdict && typeof res.verdict === 'object' ? res.verdict : {};
+  const epistemic = res.epistemic_status || verdictObj.epistemic_status || (action === 'status' ? 'STATUS' : 'UNRESOLVED');
+  const antiCheat = res.anti_cheat && typeof res.anti_cheat === 'object' ? res.anti_cheat : null;
+  const antiCheatOk = res.anti_cheat_passed !== undefined
+    ? Boolean(res.anti_cheat_passed)
+    : (antiCheat && antiCheat.passed !== undefined ? Boolean(antiCheat.passed) : true);
+  const sorryCount = Number(
+    res.sorry_count !== undefined
+      ? res.sorry_count
+      : (antiCheat && antiCheat.sorry_count !== undefined ? antiCheat.sorry_count : 0)
+  );
+
+  lines.push(`- **Epistemic Verdict:** \`${epistemic}\``);
+  if (action !== 'provision') {
+    lines.push(`- **Anti-Cheat Gate:** \`${antiCheatOk ? 'PASSED' : 'FAILED'}\` (\`sorry/admit=${sorryCount}\`)`);
+  }
+
+  const leanLibs = Array.isArray(res.lean4_libraries)
+    ? res.lean4_libraries
+    : ['Mathlib', 'CSLib', 'SciLean', 'PaperLib'];
+  lines.push(`- **Lean 4 Ecosystem:** ${leanLibs.map((l) => `\`${l}\``).join(', ')}`);
+
+  if (res.installed_count !== undefined && res.total !== undefined) {
+    lines.push(`- **Provisioned / Available:** \`${res.installed_count}/${res.total}\``);
+  } else if (res.available_count !== undefined && res.total_count !== undefined) {
+    lines.push(`- **Prover Readiness:** \`${res.available_count}/${res.total_count}\``);
+  }
+
+  const witnessRaw = res.counterexample_witness || res.counterexample || verdictObj.counterexample;
+  if (witnessRaw && (typeof witnessRaw === 'string' ? witnessRaw.trim() : Object.keys(witnessRaw).length > 0)) {
+    const witnessStr = typeof witnessRaw === 'string' ? witnessRaw : JSON.stringify(witnessRaw);
+    lines.push(`- **Counterexample Witness:** \`${witnessStr.slice(0, 320)}\``);
+  }
+
+  const proverMap = res.provers || res.runtimes || res.tools || res.results;
+  if (proverMap && typeof proverMap === 'object') {
+    lines.push('', '| Prover / Tool | Status | Detail |', '|---|---|---|');
+    const entries = Array.isArray(proverMap)
+      ? proverMap.map((item, idx) => [String((item && (item.prover || item.tool || item.tool_id)) || `prover_${idx}`), item])
+      : Object.entries(proverMap);
+    for (const [pname, pinfo] of entries.slice(0, 16)) {
+      const obj = pinfo && typeof pinfo === 'object' ? pinfo : { status: String(pinfo) };
+      const st = obj.status || (obj.installed || obj.available ? 'ready' : 'unavailable');
+      const det = String(obj.detail || obj.evidence || obj.path_or_source || obj.location || obj.method || '').slice(0, 100);
+      lines.push(`| \`${pname}\` | \`${st}\` | ${det || '—'} |`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+async function runFormalChatCommandAsync(command = '', prompt = '', options = {}) {
+  const parsed = parseFormalChatCommand(command, prompt, options);
+  if (parsed.helpOnly) {
+    return {
+      status: 'ok',
+      helpOnly: true,
+      action: 'help',
+      tool: null,
+      proverId: null,
+      args: {},
+      result: null,
+      markdown: parsed.markdown,
+    };
+  }
+  if (parsed.error) {
+    return {
+      status: 'error',
+      error: parsed.error,
+      action: parsed.action || 'error',
+      tool: null,
+      proverId: parsed.proverId || null,
+      args: {},
+      result: null,
+      markdown: formatFormalToolResultMarkdown(parsed, { error: parsed.error }),
+    };
+  }
+
+  const useBugBounty = Boolean(options.useBugBountyServer) && parsed.tool === 'run_multi_prover_validation';
+  const serverName = useBugBounty ? 'rfchunt-bugbounty' : 'rfchunt';
+  const toolName = useBugBounty ? 'bb_multi_prover_verify' : parsed.tool;
+  const lane = parsed.action === 'provision' ? 'exec' : 'query';
+  const invokeMcp = typeof options.invokeMcpOverride === 'function'
+    ? options.invokeMcpOverride
+    : invokeRfcHuntMcpToolAsync;
+  const invokeOpts = Object.assign({}, options, {
+    lane,
+    timeoutMs: Number(options.timeoutMs || (parsed.action === 'provision' ? 300000 : 60000)),
+  });
+
+  try {
+    const res = await invokeMcp(serverName, toolName, parsed.args, invokeOpts);
+    const markdown = formatFormalToolResultMarkdown({ ...parsed, tool: toolName }, res);
+    return {
+      status: res && res.error ? 'error' : 'ok',
+      action: parsed.action,
+      tool: toolName,
+      proverId: parsed.proverId || null,
+      args: parsed.args,
+      result: res,
+      markdown,
+    };
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : String(err);
+    const markdown = formatFormalToolResultMarkdown({ ...parsed, tool: toolName }, { error: errMsg });
+    return {
+      status: 'error',
+      error: errMsg,
+      action: parsed.action,
+      tool: toolName,
+      proverId: parsed.proverId || null,
+      args: parsed.args,
+      result: null,
+      markdown,
+    };
+  }
+}
+
 const HUGOS_HELP_TOPICS = Object.freeze([
   'all',
   'hunt247',
   'director',
   'rfchunt',
   'raptor',
+  'formal',
   'hackerone',
   'agent',
   'cli',
@@ -3810,6 +4147,21 @@ const HELP_TOPIC_ALIASES = Object.freeze({
   sca: 'raptor',
   crypto: 'raptor',
   openant: 'raptor',
+  formal: 'formal',
+  prover: 'formal',
+  provers: 'formal',
+  lean4: 'formal',
+  rocq: 'formal',
+  coq: 'formal',
+  isabelle: 'formal',
+  fstar: 'formal',
+  hacl: 'formal',
+  dafny: 'formal',
+  verus: 'formal',
+  kani: 'formal',
+  aeneas: 'formal',
+  scilean: 'formal',
+  mathcomp: 'formal',
   hackerone: 'hackerone',
   h1: 'hackerone',
   bounty: 'hackerone',
@@ -3956,6 +4308,7 @@ const CLI_CURATED_ENTRIES = Object.freeze([
 const SHORTCUT_ENTRIES = Object.freeze([
   { task: 'Start hunting', command: '@hunt247 /start  or  @director /start', notes: 'Starts 24/7 autonomous hunt or 7-stage Director daemon' },
   { task: 'Restart after update', command: '@hunt247 /start --restart', notes: 'Cleanly restarts @hunt247 daemon to pick up patched scripts' },
+  { task: 'Run formal validation', command: '@formal /validate ./src  or  @formal /status', notes: 'Multi-prover verification (Lean 4, Rocq, Isabelle, F*, Dafny, Verus, Kani, Aeneas)' },
   { task: 'Stage verified drafts', command: '@hackerone /save-portal-drafts  or  @director /sync-drafts', notes: 'Saves verified drafts to HackerOne More -> Draft (Draft-Only HITL)' },
   { task: 'Check live logs', command: 'View -> Output -> ModelFusion Director', notes: 'Also inspect rfchunt and rfchunt Provisioning OutputChannels' },
   { task: 'Package a PoC zip', command: '@hackerone /package-poc  or  @rfchunt /package-poc', notes: 'Creates a redacted offline .zip verification archive' },
@@ -4068,6 +4421,11 @@ function buildSearchCatalog(pkgInfo) {
   pushEntry('raptor', 'authorized=false default', 'Remote /url and /host calls default authorized: false unless --authorized is passed');
   pushEntry('raptor', '--no-exploits', '@raptor /agentic strictly enforces --no-exploits');
 
+  for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.formal', 'formal', FALLBACK_FORMAL_COMMANDS)) {
+    pushEntry('formal', `@formal /${c.name}`, c.description);
+  }
+  pushEntry('formal', 'Lean 4 Ecosystem', 'Mathlib, CSLib, SciLean, and PaperLib machine-checked verification');
+
   for (const c of resolveCommandsForParticipant(pkgInfo, 'hugos.hackerone', 'hackerone', FALLBACK_H1_RFCHUNT_COMMANDS)) {
     pushEntry('hackerone', `@hackerone /${c.name}`, c.description);
   }
@@ -4092,6 +4450,7 @@ function buildSearchCatalog(pkgInfo) {
       else if (lowerName === 'director') topic = 'director';
       else if (lowerName === 'rfchunt') topic = 'rfchunt';
       else if (lowerName === 'raptor') topic = 'raptor';
+      else if (lowerName === 'formal') topic = 'formal';
       else if (lowerName === 'hackerone') topic = 'hackerone';
       else if (lowerName === 'help') topic = 'all';
       else if (lowerName === 'terminal') topic = 'cli';
@@ -4108,17 +4467,19 @@ function formatTopicMarkdown(topic, pkgInfo) {
     const dirCount = resolveCommandsForParticipant(pkgInfo, 'hugos.director', 'director', FALLBACK_DIRECTOR_COMMANDS).length;
     const rfcCount = resolveCommandsForParticipant(pkgInfo, 'hugos.rfchunt', 'rfchunt', FALLBACK_H1_RFCHUNT_COMMANDS).length;
     const raptorCount = resolveCommandsForParticipant(pkgInfo, 'hugos.raptor', 'raptor', FALLBACK_RAPTOR_COMMANDS).length;
+    const formalCount = resolveCommandsForParticipant(pkgInfo, 'hugos.formal', 'formal', FALLBACK_FORMAL_COMMANDS).length;
     const h1Count = resolveCommandsForParticipant(pkgInfo, 'hugos.hackerone', 'hackerone', FALLBACK_H1_RFCHUNT_COMMANDS).length;
     return [
       '### HugOS IDE Chat & CLI Reference (`@help`)',
       '',
       '| Participant | Role | Key Commands / Scope |',
       '|---|---|---|',
-      '| `@help` | Offline instant command & flag guide | `/all`, `/hunt247`, `/director`, `/rfchunt`, `/raptor`, `/hackerone`, `/agent`, `/cli`, `/shortcuts` |',
+      '| `@help` | Offline instant command & flag guide | `/all`, `/hunt247`, `/director`, `/rfchunt`, `/raptor`, `/formal`, `/hackerone`, `/agent`, `/cli`, `/shortcuts` |',
       `| \`@hunt247\` | 24/7 autonomous RFCHunt + HackerOne hunter | ${h247Count} commands (\`/start\`, \`/status\`, \`/stop\`, \`/once\`, \`/inbox\`, \`/vision\`, \`/gmail\`, \`/direct\`) |`,
       `| \`@director\` | 7-stage Threat Hunt Director orchestrator | ${dirCount} commands (\`/run\`, \`/start\`, \`/pause\`, \`/resume\`, \`/stop\`, \`/plan\`, \`/status\`, \`/sync-drafts\`) |`,
       `| \`@rfchunt\` | RFCHunt MCP security & ensemble scanner | ${rfcCount} commands (\`/rfchunt-all\`, \`/rfchunt-ensemble\`, \`/autoprovision\`, \`/package-poc\`, ...) |`,
       `| \`@raptor\` | RAPTOR SAST, CodeQL, SCA, crypto, OpenAnt, SARIF, binary & URL/host audits | ${raptorCount} commands (\`/folder\`, \`/url\`, \`/host\`, \`/agentic\`, \`/codeql\`, \`/sca\`, \`/crypto\`, \`/openant\`, ...) |`,
+      `| \`@formal\` | Multi-prover formal verification (Lean 4/Mathlib/CSLib/SciLean/PaperLib, Rocq, Isabelle, F*, Dafny, Verus, Kani, Aeneas) | ${formalCount} commands (\`/validate\`, \`/provision\`, \`/status\`, \`/lean4\`, \`/rocq\`, \`/isabelle\`, \`/fstar\`, \`/dafny\`, \`/verus\`, \`/kani\`, \`/aeneas\`, \`/all\`) |`,
       `| \`@hackerone\` | HackerOne interactive HITL Computer Use | ${h1Count} commands (\`/api\`, \`/check_inbox\`, \`/inspect_scope\`, \`/stage_draft\`, \`/save-portal-drafts\`, \`/package-poc\`) |`,
       '| `@agent` | ModelFusion AI coding, Computer Use & Decision Engine | `/computer-use`, `ui-tars`, `/exam-solver`, `/decision`, `/update`, `/rfchunt`, `/hackerone` |',
       '| `@vscode` | Built-in VS Code / HugOS workbench assistant | Editor, settings, workspace search, commands |',
@@ -4201,6 +4562,23 @@ function formatTopicMarkdown(topic, pkgInfo) {
       '**Safety Invariants:**',
       '- Remote `/url` and `/host` calls default to `authorized: false` — only pass `--authorized` when you have explicit authorization.',
       '- `@raptor /agentic` strictly enforces `--no-exploits` (no exploit generation).',
+    ].join('\n');
+  }
+
+  if (topic === 'formal') {
+    const cmds = resolveCommandsForParticipant(pkgInfo, 'hugos.formal', 'formal', FALLBACK_FORMAL_COMMANDS);
+    return [
+      `### \`@formal\` — Multi-Prover Formal Verification (${cmds.length} Commands)`,
+      '',
+      '**Slash Commands:**',
+      ...cmds.map((c) => `- \`@formal /${c.name}\` — ${c.description}`),
+      '',
+      '**Supported Provers & Libraries:**',
+      '- **Lean 4 Ecosystem (`lean4_ecosystem`):** `Mathlib`, `CSLib`, `SciLean`, `PaperLib` (machine-checked kernel proofs)',
+      '- **Rocq / Coq + MathComp (`rocq_mathcomp`)** · **Isabelle/HOL + AFP (`isabelle_hol`)** · **F* + HACL* / Low* (`fstar_hacl`)**',
+      '- **Dafny (`dafny`)** · **Verus (`verus`)** · **Kani (`kani`)** · **Charon + Aeneas (`aeneas_charon`)**',
+      '',
+      '**Epistemic Safety:** Anti-cheat gate checks `sorry`/`admit` count; never promotes straight to `PROVEN_RUNTIME`.',
     ].join('\n');
   }
 
@@ -4313,6 +4691,12 @@ module.exports = {
   parseRaptorChatCommand,
   formatRaptorToolResultMarkdown,
   runRaptorChatCommandAsync,
+  FORMAL_PROVER_COMMANDS,
+  FORMAL_COMMAND_TO_PROVER_ID,
+  parseFormalChatCommand,
+  formatFormalToolResultMarkdown,
+  runFormalChatCommandAsync,
+  pickDefaultCpuOllamaModel,
   VALID_ACTIONS,
   HACKERONE_API_ACTIONS,
   HITL_INVARIANTS,

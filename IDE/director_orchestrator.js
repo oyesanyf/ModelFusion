@@ -634,6 +634,7 @@ const MCP_NON_STAGE6_TOOL_CATALOG = Object.freeze({
   'rfchunt.artex_coverage_report': { category: 'other_stage', reason: 'stage7:qa_and_handoff ARTEX coverage verification' },
   'rfchunt.plan_language_verification_ladder': { category: 'other_stage', reason: 'stage7:qa_and_handoff per-candidate verification ladder' },
   'rfchunt.run_evidence_verifier': { category: 'other_stage', reason: 'stage7:qa_and_handoff epistemic evidence verifier' },
+  'rfchunt.run_multi_prover_validation': { category: 'other_stage', reason: 'stage7:qa_and_handoff multi-prover formal validation (Lean 4/Mathlib/CSLib/SciLean/PaperLib, Rocq/MathComp, Isabelle/HOL+AFP, F*/HACL*/Low*, Dafny, Verus, Kani, Charon+Aeneas)' },
   'rfchunt.run_mathematical_proof_oracle': { category: 'other_stage', reason: 'stage7:qa_and_handoff Z3 mathematical proof oracle' },
   'rfchunt-bugbounty.bb_qa_drafts': { category: 'other_stage', reason: 'stage7:qa_and_handoff signal-protection draft QA' },
   'rfchunt-bugbounty.bb_check_drafts': { category: 'other_stage', reason: 'stage7:qa_and_handoff HackerOne draft checker' },
@@ -664,6 +665,7 @@ const MCP_NON_STAGE6_TOOL_CATALOG = Object.freeze({
   'rfchunt-bugbounty.bb_generate_stride_threat_model': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.generate_stride_threat_model' },
   'rfchunt-bugbounty.bb_run_harness2_security_audit': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.run_harness2_security_audit' },
   'rfchunt-bugbounty.bb_run_semantic_boundary_audit': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.run_semantic_boundary_audit' },
+  'rfchunt-bugbounty.bb_multi_prover_verify': { category: 'alias_or_subset', reason: 'Mirrored by stage7 rfchunt.run_multi_prover_validation' },
 
   // missing_artifact (8): require explicit per-item payload/patch/trace IDs not present in repo sweep
   'rfchunt.verify_patch_delta_reproducer': { category: 'missing_artifact', reason: 'Requires explicit vulnerable/fixed patch commit delta arguments' },
@@ -1109,11 +1111,11 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
     {
       server: 'rfchunt',
       tool: 'run_formal_verification',
-      args: { folder: targetPath, output_dir: 'reports' },
+      args: { folder: targetPath, output_dir: 'reports', include_multi_prover: true },
       timeoutMs: 150000,
       basePriority: 73,
       boosts: { formal_crypto: 20, cloud_infra_go_rust: 16, ai_llm_mcp: 14, web_api_js: 12 },
-      reason: 'Z3 SMT + Lean 4 + formal-papers verification',
+      reason: 'Z3 SMT + Lean 4 (Mathlib/CSLib/SciLean/PaperLib) + Multi-Prover Formal Verification',
     },
     {
       server: 'rfchunt-bugbounty',
@@ -3463,8 +3465,7 @@ class DirectorDaemon {
         childEnv.RFCHUNT_AUTO_INSTALL_TOOLS = '0';
       }
       if (label !== 'autoprovision' && ((os.cpus() || []).length || 4) <= 8) {
-        const freeGb = (typeof os.freemem === 'function' ? os.freemem() : 0) / (1024 ** 3);
-        const defaultCpuModel = freeGb >= 22
+        const defaultCpuModel = String(process.env.RFCHUNT_FORCE_HEAVY_CPU_MODEL || '').trim() === '1'
           ? 'huihui_ai/glm-4.7-flash-abliterated:latest'
           : 'huihui_ai/foundation-sec-abliterated:8b';
         if (!String(childEnv.OLLAMA_MODEL || '').trim()) {
@@ -3804,7 +3805,7 @@ class DirectorDaemon {
             provToolRes = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt',
               'rfchunt_provision_tools',
-              { install_missing: false },
+              { install_missing: false, include_formal_stack: true },
               { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
             );
           } catch (mcpErr) {
@@ -5770,6 +5771,7 @@ class DirectorDaemon {
             verification_ladders_count: 0,
             evidence_verifiers_count: 0,
             proof_oracles_count: 0,
+            multi_prover_validations_count: 0,
           };
           let synthResult = null;
           let qaResult = null;
@@ -6043,6 +6045,25 @@ class DirectorDaemon {
                   }
                 }
 
+                const mpRes = await bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt',
+                  'run_multi_prover_validation',
+                  { finding: cand, repo_path: activeTarget },
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000, quietMcpLog: mcpQuiet }
+                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                if (mpRes && !mpRes.error) {
+                  cand.multi_prover_validation = mpRes;
+                  preStagingVerification.multi_prover_validations_count++;
+                  const mpEp = String(
+                    mpRes.epistemic_status
+                    || (mpRes.verdict && mpRes.verdict.epistemic_status)
+                    || ''
+                  ).trim().toUpperCase();
+                  if (mpEp === 'REFUTED') {
+                    cand.formal_prover_refuted = true;
+                  }
+                }
+
                 const candTitle = String(cand.title || cand.name || cand.summary || cand.rule_id || cand.category || cand.id || 'candidate').slice(0, 64);
                 const candFile = cand.file_path || cand.file || cand.path || '';
                 const candLine = cand.line != null && cand.line !== '' ? `:${cand.line}` : '';
@@ -6050,10 +6071,15 @@ class DirectorDaemon {
                 const candLabel = `${candTitle}${candLoc}`;
                 const evStatus = cand.evidence_verifier_result && (cand.evidence_verifier_result.status || cand.evidence_verifier_result.epistemic_status);
                 const z3Status = cand.proof_oracle_result && cand.proof_oracle_result.status;
-                if (evStatus || z3Status) {
+                const mpStatus = cand.multi_prover_validation && (
+                  cand.multi_prover_validation.epistemic_status
+                  || (cand.multi_prover_validation.verdict && cand.multi_prover_validation.verdict.epistemic_status)
+                  || cand.multi_prover_validation.status
+                );
+                if (evStatus || z3Status || mpStatus) {
                   this._logVerbose(
                     'qa_and_handoff',
-                    `Candidate verify (${candLabel}): evidence_verifier=${evStatus || 'n/a'}, z3_oracle=${z3Status || 'skipped'}`,
+                    `Candidate verify (${candLabel}): evidence_verifier=${evStatus || 'n/a'}, z3_oracle=${z3Status || 'skipped'}, multi_prover=${mpStatus || 'skipped'}`,
                     cycleOptions
                   );
                 }
@@ -6063,7 +6089,7 @@ class DirectorDaemon {
               }
               this._logVerbose(
                 'qa_and_handoff',
-                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
+                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, multi_prover=${preStagingVerification.multi_prover_validations_count}, artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
                 cycleOptions
               );
 

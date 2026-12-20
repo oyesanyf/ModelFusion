@@ -3907,9 +3907,9 @@ print(json.dumps({
       assert.strictEqual(extCh.length, 1);
       assert.strictEqual(extCh[0].source_tool, 'artex_run_attack_chain');
 
-      // Verify full 137-tool manifest parity (131+ on-disk schemas + 6 newer Stage 2/4/6/7 tools)
-      assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 137);
-      assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 101);
+      // Verify full 139-tool manifest parity (131+ on-disk schemas + 8 newer Stage 2/4/6/7 tools)
+      assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 139);
+      assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 103);
       assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan_all'].category, 'alias_or_subset');
       assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan'], undefined);
       for (const newKey of [
@@ -3919,6 +3919,8 @@ print(json.dumps({
         'rfchunt-bugbounty.bb_save_portal_drafts',
         'rfchunt.save_portal_drafts',
         'rfchunt-bugbounty.bb_package_poc_archive',
+        'rfchunt.run_multi_prover_validation',
+        'rfchunt-bugbounty.bb_multi_prover_verify',
       ]) {
         assert.ok(Object.prototype.hasOwnProperty.call(MCP_NON_STAGE6_TOOL_CATALOG, newKey), `Missing ${newKey} in MCP_NON_STAGE6_TOOL_CATALOG`);
         assert.ok(Object.prototype.hasOwnProperty.call(harSel.toolRoutingManifest, newKey), `Missing ${newKey} in toolRoutingManifest`);
@@ -4079,7 +4081,7 @@ print(json.dumps({
       assert.strictEqual(stateS6.details.merged_findings, undefined, 'director_state.json strips merged_findings');
       assert.strictEqual(stateS6.details.mcp_findings, undefined, 'director_state.json strips mcp_findings');
       assert.ok(latestS6.details.mcp_tool_results && Object.keys(latestS6.details.mcp_tool_results).length >= 35, 'director_latest.json retains full mcp_tool_results');
-      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 137, 'director_latest.json retains full 137-entry tool_routing_manifest');
+      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 139, 'director_latest.json retains full 139-entry tool_routing_manifest');
       assert.ok(Array.isArray(latestS6.details.merged_findings) && latestS6.details.merged_findings.length > 0, 'director_latest.json retains merged_findings');
 
       // 2) Manual runOnce invokes post_ready_drafts + bb_save_portal_drafts (and 24/7 opt-in autoPostDrafts: true does too)
@@ -5073,16 +5075,16 @@ print(json.dumps({
   // -------------------------------------------------------------------------
   // P7: @help (hugos.help) Offline Reference & Searchable Markdown Builder
   // -------------------------------------------------------------------------
-  await runTest('P7.1: buildHugosHelpMarkdown renders overview, all 9 topics (incl. @raptor), aliases, keyword search, topic+subquery, fallback, and dynamic package.json', async () => {
+  await runTest('P7.1: buildHugosHelpMarkdown renders overview, all 10 topics (incl. @raptor & @formal), aliases, keyword search, topic+subquery, fallback, and dynamic package.json', async () => {
     assert.deepStrictEqual(
       bridge.HUGOS_HELP_TOPICS,
-      ['all', 'hunt247', 'director', 'rfchunt', 'raptor', 'hackerone', 'agent', 'cli', 'shortcuts']
+      ['all', 'hunt247', 'director', 'rfchunt', 'raptor', 'formal', 'hackerone', 'agent', 'cli', 'shortcuts']
     );
 
     const overviewEmpty = bridge.buildHugosHelpMarkdown('');
     const overviewSlash = bridge.buildHugosHelpMarkdown('/all');
     assert.strictEqual(overviewEmpty, overviewSlash);
-    for (const part of ['@help', '@hunt247', '@director', '@rfchunt', '@raptor', '@hackerone', '@agent', '@vscode', '@terminal', '@rl', 'submission_allowed: false']) {
+    for (const part of ['@help', '@hunt247', '@director', '@rfchunt', '@raptor', '@formal', '@hackerone', '@agent', '@vscode', '@terminal', '@rl', 'submission_allowed: false']) {
       assert.ok(overviewEmpty.includes(part), `Overview missing ${part}`);
     }
 
@@ -5105,6 +5107,14 @@ print(json.dumps({
     for (const tok of ['/url', '/folder', '/host', '/scan', '/all', '/agentic', '/codeql', '/sca', '/crypto', '/openant', '/analyze', '/binary', '/describe', '/doctor', '/status', '/findings', '--authorized', '--no-exploits']) {
       assert.ok(mdRaptor.includes(tok), `raptor help missing ${tok}`);
     }
+
+    const mdFormal = bridge.buildHugosHelpMarkdown('formal');
+    for (const tok of ['/validate', '/provision', '/status', '/lean4', '/rocq', '/isabelle', '/fstar', '/dafny', '/verus', '/kani', '/aeneas', '/all', 'Mathlib', 'CSLib', 'SciLean', 'PaperLib']) {
+      assert.ok(mdFormal.includes(tok), `formal help missing ${tok}`);
+    }
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('lean4'), mdFormal);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('rocq'), mdFormal);
+    assert.strictEqual(bridge.buildHugosHelpMarkdown('verus'), mdFormal);
 
     const mdH1 = bridge.buildHugosHelpMarkdown('hackerone');
     for (const tok of ['/api', '/package-poc', '/save-portal-drafts', 'submission_allowed: false', 'auto_submit_forbidden: true']) {
@@ -5350,6 +5360,120 @@ print(json.dumps({
     });
     assert.strictEqual(runRes.status, 'ok');
     assert.deepStrictEqual(calls[0], { srv: 'raptor', tool: 'raptor_status', args: {}, lane: 'query' });
+  });
+
+  await runTest('P7.3: @formal commands, pickDefaultCpuOllamaModel(), package.json/extension.js registration, & director_orchestrator multi-prover wiring', async () => {
+    const prevHeavy = process.env.RFCHUNT_FORCE_HEAVY_CPU_MODEL;
+    try {
+      delete process.env.RFCHUNT_FORCE_HEAVY_CPU_MODEL;
+      assert.strictEqual(bridge.pickDefaultCpuOllamaModel(), 'huihui_ai/foundation-sec-abliterated:8b');
+      process.env.RFCHUNT_FORCE_HEAVY_CPU_MODEL = '1';
+      assert.strictEqual(bridge.pickDefaultCpuOllamaModel(), 'huihui_ai/glm-4.7-flash-abliterated:latest');
+    } finally {
+      if (prevHeavy === undefined) delete process.env.RFCHUNT_FORCE_HEAVY_CPU_MODEL;
+      else process.env.RFCHUNT_FORCE_HEAVY_CPU_MODEL = prevHeavy;
+    }
+
+    assert.deepStrictEqual(
+      bridge.FORMAL_PROVER_COMMANDS,
+      ['validate', 'provision', 'status', 'lean4', 'rocq', 'isabelle', 'fstar', 'dafny', 'verus', 'kani', 'aeneas', 'all']
+    );
+    assert.strictEqual(bridge.FORMAL_COMMAND_TO_PROVER_ID.lean4, 'lean4_ecosystem');
+    assert.strictEqual(bridge.FORMAL_COMMAND_TO_PROVER_ID.aeneas, 'aeneas_charon');
+
+    const pHelp = bridge.parseFormalChatCommand('help', '');
+    assert.strictEqual(pHelp.helpOnly, true);
+    assert.ok(pHelp.markdown.includes('@formal'));
+
+    const pStatus = bridge.parseFormalChatCommand('status', '');
+    assert.strictEqual(pStatus.action, 'status');
+    assert.strictEqual(pStatus.tool, 'run_multi_prover_validation');
+    assert.deepStrictEqual(pStatus.args, { status_only: true });
+
+    const pProv = bridge.parseFormalChatCommand('/provision', '--no-docker');
+    assert.strictEqual(pProv.action, 'provision');
+    assert.strictEqual(pProv.tool, 'rfchunt_provision_tools');
+    assert.deepStrictEqual(pProv.args, { install_missing: true, include_formal_stack: true, include_docker: false });
+
+    const pLean = bridge.parseFormalChatCommand('lean4', 'formal/lean4/Spec.lean', { workspaceFolder: 'C:\\ws' });
+    assert.strictEqual(pLean.action, 'validate');
+    assert.strictEqual(pLean.proverId, 'lean4_ecosystem');
+    assert.strictEqual(pLean.tool, 'run_multi_prover_validation');
+    assert.deepStrictEqual(pLean.args.provers, ['lean4_ecosystem']);
+    assert.strictEqual(pLean.args.repo_path, 'formal/lean4/Spec.lean');
+
+    const pAll = bridge.parseFormalChatCommand('all', '', { workspaceFolder: 'C:\\repo' });
+    assert.strictEqual(pAll.action, 'validate');
+    assert.strictEqual(pAll.proverId, null);
+    assert.strictEqual(pAll.args.repo_path, 'C:\\repo');
+
+    const pBad = bridge.parseFormalChatCommand('validate', '--badflag');
+    assert.ok(pBad.error && pBad.action === 'error');
+    const pCtrl = bridge.parseFormalChatCommand('validate', 'foo\nbar');
+    assert.ok(pCtrl.error && pCtrl.action === 'error');
+
+    const mdOut = bridge.formatFormalToolResultMarkdown(
+      { action: 'validate', tool: 'run_multi_prover_validation' },
+      {
+        epistemic_status: 'REFUTED',
+        anti_cheat_passed: true,
+        sorry_count: 0,
+        available_count: 59,
+        total_count: 59,
+        lean4_libraries: ['Mathlib', 'CSLib', 'SciLean', 'PaperLib'],
+        counterexample_witness: { x: 42 },
+        provers: { lean4_ecosystem: { status: 'ready', detail: 'Lean v4.36.0' } },
+      }
+    );
+    for (const tok of ['REFUTED', 'PASSED', 'sorry/admit=0', '59/59', 'Mathlib', 'CSLib', 'SciLean', 'PaperLib', 'lean4_ecosystem']) {
+      assert.ok(mdOut.includes(tok), `formatFormalToolResultMarkdown missing ${tok}`);
+    }
+
+    const formalCalls = [];
+    const formalRun = await bridge.runFormalChatCommandAsync('verus', 'src/lib.rs', {
+      invokeMcpOverride: async (srv, tool, args, opt) => {
+        formalCalls.push({ srv, tool, args, lane: opt.lane });
+        return { epistemic_status: 'PROVEN_STATIC_INVARIANT', anti_cheat_passed: true, sorry_count: 0 };
+      },
+    });
+    assert.strictEqual(formalRun.status, 'ok');
+    assert.strictEqual(formalRun.proverId, 'verus');
+    assert.strictEqual(formalCalls[0].srv, 'rfchunt');
+    assert.strictEqual(formalCalls[0].tool, 'run_multi_prover_validation');
+    assert.deepStrictEqual(formalCalls[0].args.provers, ['verus']);
+
+    const bbRun = await bridge.runFormalChatCommandAsync('validate', 'src/app.c', {
+      useBugBountyServer: true,
+      invokeMcpOverride: async (srv, tool, args) => {
+        formalCalls.push({ srv, tool, args });
+        return { epistemic_status: 'UNRESOLVED', anti_cheat_passed: true, sorry_count: 0 };
+      },
+    });
+    assert.strictEqual(bbRun.tool, 'bb_multi_prover_verify');
+    assert.strictEqual(formalCalls[1].srv, 'rfchunt-bugbounty');
+
+    // Verify package.json & extension.js registration for hugos.formal
+    const pkgPath = path.join(REPO_ROOT, 'IDE', 'VSCode-win32-x64', 'resources', 'app', 'extensions', 'copilot', 'package.json');
+    const pkgJson = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const participants = pkgJson.contributes.chatParticipants;
+    const formalPart = participants.find((p) => p.id === 'hugos.formal' && p.name === 'formal');
+    assert.ok(formalPart, 'package.json must register hugos.formal chatParticipant');
+    assert.deepStrictEqual(formalPart.commands.map((c) => c.name), [...bridge.FORMAL_PROVER_COMMANDS]);
+    const helpPart = participants.find((p) => p.id === 'hugos.help');
+    assert.ok(helpPart && helpPart.commands.some((c) => c.name === 'formal'), 'hugos.help must include /formal');
+
+    const extSrc = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'vscode', 'extensions', 'copilot', 'dist', 'extension.js'), 'utf8');
+    assert.ok(extSrc.includes('createChatParticipant("hugos.formal", _makeRfHandler("formal"))'), 'extension.js must register hugos.formal');
+    assert.ok(extSrc.includes('runFormalChatCommandAsync'), 'extension.js must dispatch to runFormalChatCommandAsync');
+
+    // Verify director_orchestrator.js catalog, Stage 1/6/7 wiring & CPU model env override
+    const orchSrc = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'), 'utf8');
+    assert.ok(orchSrc.includes("'rfchunt.run_multi_prover_validation'"));
+    assert.ok(orchSrc.includes("'rfchunt-bugbounty.bb_multi_prover_verify'"));
+    assert.ok(orchSrc.includes('include_multi_prover: true'));
+    assert.ok(orchSrc.includes('include_formal_stack: true'));
+    assert.ok(orchSrc.includes('RFCHUNT_FORCE_HEAVY_CPU_MODEL'));
+    assert.ok(orchSrc.includes('multi_prover_validations_count'));
   });
 
   // -------------------------------------------------------------------------
