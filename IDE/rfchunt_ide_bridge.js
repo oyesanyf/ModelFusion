@@ -312,7 +312,7 @@ function classifyMcpLane(toolName, explicitLane = null) {
     return explicitLane;
   }
   const name = String(toolName || '').trim();
-  if (/(?:fast_ooda|linux_poc|run_all_scan|ensemble_scan|autonomous_24x7_cycle|har_threat_hunt|attack_chain|multiturn_worker|kitesurf|raptor_(?:scan_folder|scan_project|scan_all|scan_url|scan_host|agentic|codeql|sca|crypto|openant|analyze_sarif|binary))/i.test(name)) {
+  if (/(?:fast_ooda|linux_poc|run_all_scan|ensemble_scan|autonomous_24x7_cycle|har_threat_hunt|attack_chain|multiturn_worker|kitesurf|formal_diff_fuzzer|formal_signal_shield|raptor_(?:scan_folder|scan_project|scan_all|scan_url|scan_host|agentic|codeql|sca|crypto|openant|analyze_sarif|binary))/i.test(name)) {
     return 'exec';
   }
   return 'query';
@@ -481,7 +481,7 @@ class McpLaneWorker {
         if (msg && msg.id != null && this.inFlight.has(msg.id)) {
           const pending = this.inFlight.get(msg.id);
           this.inFlight.delete(msg.id);
-          clearTimeout(pending.timer);
+          if (pending.timer) clearTimeout(pending.timer);
           if (this.inFlight.size === 0) {
             this._setStreamRefState(false);
           }
@@ -511,7 +511,7 @@ class McpLaneWorker {
         }
         if (isCurrentChild) {
           for (const [id, pending] of this.inFlight.entries()) {
-            clearTimeout(pending.timer);
+            if (pending.timer) clearTimeout(pending.timer);
             pending.reject(new Error(`MCP lane '${label}' closed (${reason})`));
             this.inFlight.delete(id);
           }
@@ -583,23 +583,32 @@ class McpLaneWorker {
         return;
       }
       this._setStreamRefState(true);
-      const timer = setTimeout(() => {
-        this.inFlight.delete(id);
-        child.__recycledOnTimeout = true;
-        if (this.child === child) {
-          this.child = null;
-        }
-        this.initialized = false;
-        this.backoffUntil = 0;
-        for (const [remId, pending] of this.inFlight.entries()) {
-          clearTimeout(pending.timer);
-          this.inFlight.delete(remId);
-          pending.reject(new Error(`RFCHunt MCP worker '${this.serverKey}-${this.lane}' recycled after '${method}' timeout (${timeoutMs}ms)`));
-        }
-        this._setStreamRefState(false);
-        this._killChildTree(child);
-        reject(new Error(`RFCHunt MCP '${method}' timed out after ${timeoutMs}ms on lane ${this.lane}`));
-      }, timeoutMs);
+      const hasFiniteTimeout = (
+        timeoutMs !== null
+        && timeoutMs !== undefined
+        && timeoutMs !== false
+        && Number.isFinite(Number(timeoutMs))
+        && Number(timeoutMs) > 0
+      );
+      const timer = hasFiniteTimeout
+        ? setTimeout(() => {
+          this.inFlight.delete(id);
+          child.__recycledOnTimeout = true;
+          if (this.child === child) {
+            this.child = null;
+          }
+          this.initialized = false;
+          this.backoffUntil = 0;
+          for (const [remId, pending] of this.inFlight.entries()) {
+            if (pending.timer) clearTimeout(pending.timer);
+            this.inFlight.delete(remId);
+            pending.reject(new Error(`RFCHunt MCP worker '${this.serverKey}-${this.lane}' recycled after '${method}' timeout (${timeoutMs}ms)`));
+          }
+          this._setStreamRefState(false);
+          this._killChildTree(child);
+          reject(new Error(`RFCHunt MCP '${method}' timed out after ${timeoutMs}ms on lane ${this.lane}`));
+        }, Number(timeoutMs))
+        : null;
 
       this.inFlight.set(id, { resolve, reject, timer });
       const line = JSON.stringify({
@@ -613,7 +622,7 @@ class McpLaneWorker {
         child.stdin.write(line);
       } catch (err) {
         this.inFlight.delete(id);
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         if (this.inFlight.size === 0) {
           this._setStreamRefState(false);
         }
@@ -683,7 +692,7 @@ class McpLaneWorker {
       this.initialized = false;
       this.initializingPromise = null;
       for (const [id, pending] of this.inFlight.entries()) {
-        clearTimeout(pending.timer);
+        if (pending.timer) clearTimeout(pending.timer);
         this.inFlight.delete(id);
         pending.reject(new Error(`RFCHunt MCP worker '${this.serverKey}-${this.lane}' recycled (${reason})`));
       }
@@ -703,7 +712,7 @@ class McpLaneWorker {
       job.reject(new Error('RfcHuntMcpClient disposed'));
     }
     for (const [id, pending] of this.inFlight.entries()) {
-      clearTimeout(pending.timer);
+      if (pending.timer) clearTimeout(pending.timer);
       pending.reject(new Error('RfcHuntMcpClient disposed'));
       this.inFlight.delete(id);
     }
@@ -848,7 +857,10 @@ class RfcHuntMcpClient {
   async invokeTool(serverKey, toolName, toolArgs = {}, options = {}) {
     const lane = classifyMcpLane(toolName, options.lane);
     const defaultTimeout = lane === 'exec' ? 300000 : 30000;
-    const timeoutMs = Number(options.timeoutMs || defaultTimeout);
+    const rawTimeout = options.timeoutMs;
+    const timeoutMs = (rawTimeout === 0 || rawTimeout === null || rawTimeout === Infinity || rawTimeout === false)
+      ? 0
+      : (rawTimeout !== undefined ? Number(rawTimeout) : defaultTimeout);
     const pool = this._getLanePool(serverKey, lane, options);
     return pool.callTool(toolName, toolArgs, timeoutMs);
   }
@@ -3788,7 +3800,30 @@ const FORMAL_PROVER_COMMANDS = Object.freeze([
   'kani',
   'aeneas',
   'all',
+  'diff-fuzz',
+  'signal-shield',
 ]);
+
+const FORMAL_COMMAND_ALIASES = Object.freeze({
+  diff_fuzz: 'diff-fuzz',
+  'diff-fuzzer': 'diff-fuzz',
+  diff_fuzzer: 'diff-fuzz',
+  fuzz: 'diff-fuzz',
+  signal_shield: 'signal-shield',
+  shield: 'signal-shield',
+});
+
+const FORMAL_DIFF_FUZZ_SUITE_ALIASES = Object.freeze({
+  all: 'all',
+  rfc9112: 'rfc9112_http_framing',
+  rfc9112_http_framing: 'rfc9112_http_framing',
+  jwt: 'jwt_oidc_protocol',
+  jwt_oidc_protocol: 'jwt_oidc_protocol',
+  crypto: 'crypto_hacl_bounds',
+  crypto_hacl_bounds: 'crypto_hacl_bounds',
+  path: 'path_uri_normalization',
+  path_uri_normalization: 'path_uri_normalization',
+});
 
 const FORMAL_COMMAND_TO_PROVER_ID = Object.freeze({
   lean4: 'lean4_ecosystem',
@@ -3814,6 +3849,8 @@ const FALLBACK_FORMAL_COMMANDS = Object.freeze([
   { name: 'kani', description: 'Validate Rust code with Kani bounded model checker' },
   { name: 'aeneas', description: 'Translate & verify Rust via Charon MIR->LLBC + Aeneas->Lean 4' },
   { name: 'all', description: 'Run all applicable formal provers on a file or repository' },
+  { name: 'diff-fuzz', description: 'Run formal-spec differential fuzzer (RFC 9112, JWT/OIDC, HACL* crypto, path confinement)' },
+  { name: 'signal-shield', description: 'Run Formal Signal Shield prover-backed false-positive refutation & anti-cheat verification (Theorems 13-14)' },
 ]);
 
 function _validateFormalTargetArg(rawVal, label = 'target') {
@@ -3827,6 +3864,9 @@ function _validateFormalTargetArg(rawVal, label = 'target') {
 
 function parseFormalChatCommand(command = '', prompt = '', options = {}) {
   let effCmd = String(command || '').trim().replace(/^\/+/, '').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(FORMAL_COMMAND_ALIASES, effCmd)) {
+    effCmd = FORMAL_COMMAND_ALIASES[effCmd];
+  }
   const rawPromptStr = String(prompt || '');
   if (/[\x00-\x1f\x7f]/.test(rawPromptStr)) {
     return { action: 'error', tool: null, proverId: null, args: {}, error: 'Invalid formal prompt: control characters are not allowed' };
@@ -3849,6 +3889,12 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
   let fileFlag = '';
   let titleFlag = '';
   let proversFlag = '';
+  let suiteFlag = 'all';
+  let findingsFlag = '';
+  let auditOutFlag = '';
+  let verifyPatchDelta = false;
+  let authorizedFlag = false;
+  let runLiveProver = true;
   let includeDocker = true;
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -3858,13 +3904,28 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
       includeDocker = false;
       continue;
     }
+    if (lower === '--verify-patch-delta' || lower === '--verify_patch_delta') {
+      verifyPatchDelta = true;
+      continue;
+    }
+    if (lower === '--authorized') {
+      authorizedFlag = true;
+      continue;
+    }
+    if (lower === '--no-live-prover' || lower === '--no_live_prover') {
+      runLiveProver = false;
+      continue;
+    }
     const eqIdx = tok.indexOf('=');
     let flagName = '';
     let flagVal = '';
     if (tok.startsWith('--') && eqIdx > 2) {
       flagName = tok.slice(0, eqIdx).toLowerCase();
       flagVal = stripSurroundingQuotes(tok.slice(eqIdx + 1));
-    } else if (['--target', '--repo', '--file', '--title', '--provers'].includes(lower)) {
+    } else if ([
+      '--target', '--repo', '--repo-root', '--file', '--title', '--provers',
+      '--suite', '--findings', '--findings-json', '--audit-out', '--audit-output-path',
+    ].includes(lower)) {
       flagName = lower;
       if (i + 1 >= tokens.length) {
         return { action: 'error', tool: null, proverId: null, args: {}, error: `Missing value for flag ${flagName}` };
@@ -3872,7 +3933,7 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
       i += 1;
       flagVal = stripSurroundingQuotes(tokens[i]);
     }
-    if (flagName === '--target' || flagName === '--repo') {
+    if (flagName === '--target' || flagName === '--repo' || flagName === '--repo-root') {
       targetFlag = flagVal;
     } else if (flagName === '--file') {
       fileFlag = flagVal;
@@ -3880,6 +3941,12 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
       titleFlag = flagVal;
     } else if (flagName === '--provers') {
       proversFlag = flagVal;
+    } else if (flagName === '--suite') {
+      suiteFlag = flagVal;
+    } else if (flagName === '--findings' || flagName === '--findings-json') {
+      findingsFlag = flagVal;
+    } else if (flagName === '--audit-out' || flagName === '--audit-output-path') {
+      auditOutFlag = flagVal;
     } else if (tok.startsWith('-')) {
       return { action: 'error', tool: null, proverId: null, args: {}, error: `Unknown or unsafe flag '${tok}'` };
     } else {
@@ -3887,10 +3954,17 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
     }
   }
 
-  if (!effCmd && positional.length > 0 && FORMAL_PROVER_COMMANDS.includes(positional[0].toLowerCase())) {
-    effCmd = positional.shift().toLowerCase();
+  if (!effCmd && positional.length > 0) {
+    const firstLow = positional[0].toLowerCase();
+    const mappedFirst = Object.prototype.hasOwnProperty.call(FORMAL_COMMAND_ALIASES, firstLow)
+      ? FORMAL_COMMAND_ALIASES[firstLow]
+      : firstLow;
+    if (FORMAL_PROVER_COMMANDS.includes(mappedFirst)) {
+      effCmd = mappedFirst;
+      positional.shift();
+    }
   }
-  if (!effCmd && positional.length === 0 && !targetFlag && !fileFlag) {
+  if (!effCmd && positional.length === 0 && !targetFlag && !fileFlag && !findingsFlag) {
     return {
       helpOnly: true,
       action: 'help',
@@ -3928,6 +4002,75 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
       proverId: null,
       tool: 'rfchunt_provision_tools',
       args: { install_missing: true, include_formal_stack: true, include_docker: includeDocker },
+    };
+  }
+
+  if (effCmd === 'diff-fuzz') {
+    const rawTarget = targetFlag || fileFlag || positional[0] || String(options.workspaceFolder || '').trim() || '.';
+    const checkedTarget = _validateFormalTargetArg(rawTarget, 'target_path');
+    if (checkedTarget.error) {
+      return { action: 'error', tool: null, proverId: null, args: {}, error: checkedTarget.error };
+    }
+    const rawSuiteLow = String(suiteFlag || 'all').trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(FORMAL_DIFF_FUZZ_SUITE_ALIASES, rawSuiteLow)) {
+      return {
+        action: 'error',
+        tool: null,
+        proverId: null,
+        args: {},
+        error: `Unknown diff-fuzz suite '${suiteFlag}'. Supported: all, rfc9112_http_framing, jwt_oidc_protocol, crypto_hacl_bounds, path_uri_normalization`,
+      };
+    }
+    return {
+      action: 'diff-fuzz',
+      proverId: null,
+      tool: 'run_formal_diff_fuzzer',
+      args: {
+        target_path: checkedTarget.value,
+        suite: FORMAL_DIFF_FUZZ_SUITE_ALIASES[rawSuiteLow],
+        verify_patch_delta: verifyPatchDelta,
+        authorized: authorizedFlag,
+      },
+    };
+  }
+
+  if (effCmd === 'signal-shield') {
+    const rawFindings = findingsFlag || positional.join(' ').trim();
+    if (!rawFindings) {
+      return {
+        action: 'error',
+        tool: null,
+        proverId: null,
+        args: {},
+        error: 'Missing findings JSON string or file path for @formal /signal-shield (pass --findings <path-or-json> or positional argument)',
+      };
+    }
+    const cleanedFindings = stripSurroundingQuotes(rawFindings).trim();
+    if (!cleanedFindings || /[\x00-\x1f\x7f]/.test(cleanedFindings) || (cleanedFindings.startsWith('-') && !cleanedFindings.startsWith('[') && !cleanedFindings.startsWith('{'))) {
+      return { action: 'error', tool: null, proverId: null, args: {}, error: `Invalid findings_json '${cleanedFindings}'` };
+    }
+    const repoCandidate = targetFlag || String(options.workspaceFolder || '').trim() || '';
+    const checkedRepo = _validateFormalTargetArg(repoCandidate, 'repo_root');
+    if (checkedRepo.error) {
+      return { action: 'error', tool: null, proverId: null, args: {}, error: checkedRepo.error };
+    }
+    const checkedAuditOut = _validateFormalTargetArg(auditOutFlag, 'audit_output_path');
+    if (checkedAuditOut.error) {
+      return { action: 'error', tool: null, proverId: null, args: {}, error: checkedAuditOut.error };
+    }
+    const shieldArgs = {
+      findings_json: cleanedFindings,
+      repo_root: checkedRepo.value,
+      run_live_prover: runLiveProver,
+    };
+    if (checkedAuditOut.value) {
+      shieldArgs.audit_output_path = checkedAuditOut.value;
+    }
+    return {
+      action: 'signal-shield',
+      proverId: null,
+      tool: 'run_formal_signal_shield',
+      args: shieldArgs,
     };
   }
 
@@ -3988,6 +4131,45 @@ function formatFormalToolResultMarkdown(parsed, rawResult) {
   }
 
   const action = (parsed && parsed.action) || 'validate';
+  if (action === 'diff-fuzz' || toolLabel === 'run_formal_diff_fuzzer' || toolLabel === 'bb_formal_diff_fuzzer') {
+    const discs = Array.isArray(res.discrepancies) ? res.discrepancies : [];
+    const lines = [
+      `### ⚖️ HugOS Formal-Spec Differential Fuzzer (\`${toolLabel}\`)`,
+      '',
+      `- **Status:** \`${res.status || 'completed'}\` · **Suite:** \`${res.suite || (parsed && parsed.args && parsed.args.suite) || 'all'}\``,
+      `- **Target:** \`${res.target || (parsed && parsed.args && parsed.args.target_path) || '.'}\``,
+      `- **Cases Executed:** \`${Number(res.cases_executed || 0)}\` · **Discrepancies:** \`${discs.length}\` · **Patch-Delta Certified:** \`${Number(res.patch_delta_certified_count || 0)}\``,
+    ];
+    if (discs.length > 0) {
+      lines.push('', '| # | Suite | Case | CWE | Severity | Target | Epistemic |', '|---|---|---|---|---|---|---|');
+      discs.forEach((d, idx) => {
+        const obj = d && typeof d === 'object' ? d : {};
+        const tgt = sanitizeMarkdownCell(obj.target_symbol ? `${obj.target_file || ''}:${obj.target_symbol}` : (obj.target_file || '—'), 90);
+        lines.push(`| ${idx + 1} | \`${sanitizeMarkdownCell(obj.suite || '', 32)}\` | \`${sanitizeMarkdownCell(obj.case_id || '', 48)}\` | \`${sanitizeMarkdownCell(obj.cwe || '', 16)}\` | \`${sanitizeMarkdownCell(obj.severity || '', 16)}\` | \`${tgt}\` | \`${sanitizeMarkdownCell(obj.epistemic_status || 'PROVEN_RUNTIME', 24)}\` |`);
+      });
+    }
+    return lines.join('\n');
+  }
+
+  if (action === 'signal-shield' || toolLabel === 'run_formal_signal_shield' || toolLabel === 'bb_formal_signal_shield') {
+    const lines = [
+      `### 🛡️ HugOS Formal Signal Shield (\`${toolLabel}\`)`,
+      '',
+      `- **Checked:** \`${Number(res.signal_shield_checked || 0)}\` · **Suppressed FP (REFUTED):** \`${Number(res.signal_shield_suppressed_fp || 0)}\``,
+      `- **Fail-Closed Blocks:** stubs=\`${Number(res.signal_shield_blocked_stub_attempt || 0)}\`, bounded-only=\`${Number(res.signal_shield_blocked_bounded_attempt || 0)}\`, anti-cheat=\`${Number(res.signal_shield_blocked_anticheat || 0)}\``,
+      '- **Lean 4 Theorems 13-14:** Only real-code grounded, anti-cheat clean, unbounded proofs refute findings; ungrounded/bounded/cheated proofs fail closed to `UNRESOLVED`.',
+    ];
+    const byProver = res.signal_shield_by_prover;
+    if (byProver && typeof byProver === 'object' && Object.keys(byProver).length > 0) {
+      lines.push('', '| Prover | Checked | Suppressed FP | Fail-Closed (UNRESOLVED) |', '|---|---|---|---|');
+      for (const [pname, stats] of Object.entries(byProver)) {
+        const st = stats && typeof stats === 'object' ? stats : {};
+        lines.push(`| \`${pname}\` | \`${Number(st.checked || 0)}\` | \`${Number(st.suppressed || 0)}\` | \`${Number(st.blocked || 0)}\` |`);
+      }
+    }
+    return lines.join('\n');
+  }
+
   const lines = [
     `### ⚖️ HugOS Multi-Prover Formal Verification (\`${action}\` · \`${toolLabel}\`)`,
     '',
@@ -4033,10 +4215,10 @@ function formatFormalToolResultMarkdown(parsed, rawResult) {
     const entries = Array.isArray(proverMap)
       ? proverMap.map((item, idx) => [String((item && (item.prover || item.tool || item.tool_id)) || `prover_${idx}`), item])
       : Object.entries(proverMap);
-    for (const [pname, pinfo] of entries.slice(0, 16)) {
+    for (const [pname, pinfo] of entries) {
       const obj = pinfo && typeof pinfo === 'object' ? pinfo : { status: String(pinfo) };
       const st = obj.status || (obj.installed || obj.available ? 'ready' : 'unavailable');
-      const det = String(obj.detail || obj.evidence || obj.path_or_source || obj.location || obj.method || '').slice(0, 100);
+      const det = String(obj.detail || obj.evidence || obj.path_or_source || obj.location || obj.method || '').slice(0, 140);
       lines.push(`| \`${pname}\` | \`${st}\` | ${det || '—'} |`);
     }
   }
@@ -4071,16 +4253,28 @@ async function runFormalChatCommandAsync(command = '', prompt = '', options = {}
     };
   }
 
-  const useBugBounty = Boolean(options.useBugBountyServer) && parsed.tool === 'run_multi_prover_validation';
+  const bbToolMap = {
+    run_multi_prover_validation: 'bb_multi_prover_verify',
+    run_formal_diff_fuzzer: 'bb_formal_diff_fuzzer',
+    run_formal_signal_shield: 'bb_formal_signal_shield',
+  };
+  const useBugBounty = Boolean(options.useBugBountyServer) && Object.prototype.hasOwnProperty.call(bbToolMap, parsed.tool);
   const serverName = useBugBounty ? 'rfchunt-bugbounty' : 'rfchunt';
-  const toolName = useBugBounty ? 'bb_multi_prover_verify' : parsed.tool;
-  const lane = parsed.action === 'provision' ? 'exec' : 'query';
+  const toolName = useBugBounty ? bbToolMap[parsed.tool] : parsed.tool;
+  const lane = (parsed.action === 'provision' || parsed.action === 'diff-fuzz' || parsed.action === 'signal-shield')
+    ? 'exec'
+    : 'query';
   const invokeMcp = typeof options.invokeMcpOverride === 'function'
     ? options.invokeMcpOverride
     : invokeRfcHuntMcpToolAsync;
+  const effectiveTimeoutMs = (
+    options.timeoutMs !== undefined && options.timeoutMs !== null && Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
+  )
+    ? Number(options.timeoutMs)
+    : 0; // Zero step timeout by default for formal verification/fuzzing
   const invokeOpts = Object.assign({}, options, {
     lane,
-    timeoutMs: Number(options.timeoutMs || (parsed.action === 'provision' ? 300000 : 60000)),
+    timeoutMs: effectiveTimeoutMs,
   });
 
   try {
@@ -4162,6 +4356,12 @@ const HELP_TOPIC_ALIASES = Object.freeze({
   aeneas: 'formal',
   scilean: 'formal',
   mathcomp: 'formal',
+  'diff-fuzz': 'formal',
+  diff_fuzz: 'formal',
+  fuzzer: 'formal',
+  'signal-shield': 'formal',
+  signal_shield: 'formal',
+  shield: 'formal',
   hackerone: 'hackerone',
   h1: 'hackerone',
   bounty: 'hackerone',
@@ -4479,7 +4679,7 @@ function formatTopicMarkdown(topic, pkgInfo) {
       `| \`@director\` | 7-stage Threat Hunt Director orchestrator | ${dirCount} commands (\`/run\`, \`/start\`, \`/pause\`, \`/resume\`, \`/stop\`, \`/plan\`, \`/status\`, \`/sync-drafts\`) |`,
       `| \`@rfchunt\` | RFCHunt MCP security & ensemble scanner | ${rfcCount} commands (\`/rfchunt-all\`, \`/rfchunt-ensemble\`, \`/autoprovision\`, \`/package-poc\`, ...) |`,
       `| \`@raptor\` | RAPTOR SAST, CodeQL, SCA, crypto, OpenAnt, SARIF, binary & URL/host audits | ${raptorCount} commands (\`/folder\`, \`/url\`, \`/host\`, \`/agentic\`, \`/codeql\`, \`/sca\`, \`/crypto\`, \`/openant\`, ...) |`,
-      `| \`@formal\` | Multi-prover formal verification (Lean 4/Mathlib/CSLib/SciLean/PaperLib, Rocq, Isabelle, F*, Dafny, Verus, Kani, Aeneas) | ${formalCount} commands (\`/validate\`, \`/provision\`, \`/status\`, \`/lean4\`, \`/rocq\`, \`/isabelle\`, \`/fstar\`, \`/dafny\`, \`/verus\`, \`/kani\`, \`/aeneas\`, \`/all\`) |`,
+      `| \`@formal\` | Multi-prover formal verification, spec diff fuzzer & Signal Shield | ${formalCount} commands (\`/validate\`, \`/provision\`, \`/status\`, \`/lean4\`, \`/rocq\`, \`/isabelle\`, \`/fstar\`, \`/dafny\`, \`/verus\`, \`/kani\`, \`/aeneas\`, \`/all\`, \`/diff-fuzz\`, \`/signal-shield\`) |`,
       `| \`@hackerone\` | HackerOne interactive HITL Computer Use | ${h1Count} commands (\`/api\`, \`/check_inbox\`, \`/inspect_scope\`, \`/stage_draft\`, \`/save-portal-drafts\`, \`/package-poc\`) |`,
       '| `@agent` | ModelFusion AI coding, Computer Use & Decision Engine | `/computer-use`, `ui-tars`, `/exam-solver`, `/decision`, `/update`, `/rfchunt`, `/hackerone` |',
       '| `@vscode` | Built-in VS Code / HugOS workbench assistant | Editor, settings, workspace search, commands |',
@@ -4578,7 +4778,7 @@ function formatTopicMarkdown(topic, pkgInfo) {
       '- **Rocq / Coq + MathComp (`rocq_mathcomp`)** · **Isabelle/HOL + AFP (`isabelle_hol`)** · **F* + HACL* / Low* (`fstar_hacl`)**',
       '- **Dafny (`dafny`)** · **Verus (`verus`)** · **Kani (`kani`)** · **Charon + Aeneas (`aeneas_charon`)**',
       '',
-      '**Epistemic Safety:** Anti-cheat gate checks `sorry`/`admit` count; never promotes straight to `PROVEN_RUNTIME`.',
+      '**Epistemic Safety:** Anti-cheat gate checks `sorry`/`admit` count; never promotes straight to `PROVEN_RUNTIME`. `/diff-fuzz` runs offline/loopback by default (`authorized=false`); `/signal-shield` enforces Lean 4 Theorems 13-14 (fail-closed `UNRESOLVED` on stubs, bounded-only BMC, or cheats).',
     ].join('\n');
   }
 
