@@ -2219,6 +2219,7 @@ function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
       tool: baseTool,
       args: baseArgs,
       timeoutMs: baseTimeoutMs,
+      noTimeout: isUnboundedTimeout,
       lane: baseLane,
       fallbackNote: 'primary',
     };
@@ -2261,6 +2262,7 @@ function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
       tool: baseTool,
       args: att2Args,
       timeoutMs,
+      noTimeout: isUnboundedTimeout,
       lane: baseLane,
       fallbackNote: notes.length > 0 ? notes.join(',') : 'scaled_timeout',
     };
@@ -2299,7 +2301,7 @@ function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
     att3Notes.push(...notes);
   }
 
-  if (MAX_DURATION_SEC_TOOLS.has(att3Tool) || MAX_DURATION_SEC_TOOLS.has(baseTool)) {
+  if (!isUnboundedTimeout && (MAX_DURATION_SEC_TOOLS.has(att3Tool) || MAX_DURATION_SEC_TOOLS.has(baseTool))) {
     att3Args.max_duration_sec = Math.max(25, Math.floor((att3TimeoutMs / 1000) * 0.85));
   }
 
@@ -2308,6 +2310,7 @@ function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
     tool: att3Tool,
     args: att3Args,
     timeoutMs: att3TimeoutMs,
+    noTimeout: isUnboundedTimeout,
     lane: att3Lane,
     fallbackNote: att3Notes.length > 0 ? att3Notes.join(',') : 'scaled_timeout_max',
   };
@@ -5158,7 +5161,7 @@ class DirectorDaemon {
                     effectiveArgs.enable_strix = true;
                   }
                 }
-                if (MAX_DURATION_SEC_TOOLS.has(spec.tool)) {
+                if (effectiveTimeoutMs > 0 && MAX_DURATION_SEC_TOOLS.has(spec.tool)) {
                   effectiveArgs.max_duration_sec = Math.max(25, Math.floor((effectiveTimeoutMs / 1000) * 0.85));
                 }
                 const dedupNote = (spec.tool === 'run_ensemble_scan' && Array.isArray(effectiveArgs.disabled_tools))
@@ -5182,6 +5185,7 @@ class DirectorDaemon {
                       tool: spec.tool,
                       args: effectiveArgs,
                       timeoutMs: effectiveTimeoutMs,
+                      noTimeout: spec.noTimeout === true || effectiveTimeoutMs === 0,
                       lane: spec.lane || 'exec',
                     },
                     (curSpec) => this._withHeartbeat(
@@ -5209,7 +5213,8 @@ class DirectorDaemon {
                       shouldStop: shouldStopStage6,
                       recycleFn,
                       onRetry: ({ attempt, maxAttempts, nextSpec, errKind, errMsg, delayMs }) => {
-                        const retryLog = `🔄 ${toolOrdinal} [${tierTag}] Retrying ${spec.tool} (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${Math.round(nextSpec.timeoutMs / 1000)}s, lane=${nextSpec.lane}, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
+                        const nextTimeoutLabel = nextSpec.timeoutMs > 0 ? `${Math.round(nextSpec.timeoutMs / 1000)}s` : 'unbounded';
+                        const retryLog = `🔄 ${toolOrdinal} [${tierTag}] Retrying ${spec.tool} (attempt ${attempt + 1}/${maxAttempts}, kind=${errKind}, backoff=${(delayMs / 1000).toFixed(1)}s, timeout=${nextTimeoutLabel}, lane=${nextSpec.lane}, fallback=${nextSpec.fallbackNote}) — prev: ${String(errMsg || '').slice(0, 120)}`;
                         this._logVerbose('stage6', retryLog, cycleOptions);
                         this.logRouter.warn('rfchunt', 'stage6', retryLog);
                       },
@@ -5989,7 +5994,7 @@ class DirectorDaemon {
                       cmd: cand.poc_cmd,
                       timeout_sec: 120,
                     },
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 130000, quietMcpLog: mcpQuiet }
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
                   );
                   const transcript = typeof pocRes === 'string'
                     ? pocRes
@@ -6058,17 +6063,9 @@ class DirectorDaemon {
                   preStagingVerification.verification_ladders_count++;
                 }
 
-                const evRes = await bridge.invokeRfcHuntMcpToolAsync(
-                  'rfchunt',
-                  'run_evidence_verifier',
-                  { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
-                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
-                if (evRes && !evRes.error) {
-                  mergeEvidenceVerifierResult(cand, evRes);
-                  preStagingVerification.evidence_verifiers_count++;
-                }
-
+                // Upgrade 1 Handoff Order: run formal proof oracles & multi-prover validation FIRST
+                // so any counterexample typed_seed is populated on `cand.formal_seed_inputs` BEFORE
+                // `run_evidence_verifier` (Hypothesis/FastCheck/Container PoE) replays runtime tests.
                 const oracleSpec = mapCandidateToProofOracleSpec(cand);
                 if (oracleSpec) {
                   const oracleRes = await bridge.invokeRfcHuntMcpToolAsync(
@@ -6079,12 +6076,20 @@ class DirectorDaemon {
                       template: oracleSpec.template,
                       params: oracleSpec.params,
                     },
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
                   ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
                   if (oracleRes && !oracleRes.error) {
-                    cand.proof_oracle_result = oracleRes.result || oracleRes;
+                    const oracleBody = (oracleRes.result && typeof oracleRes.result === 'object') ? oracleRes.result : oracleRes;
+                    cand.proof_oracle_result = oracleBody;
                     if (oracleSpec.fromCandidateParams) {
                       cand.proof_oracle_from_candidate_params = true;
+                    }
+                    if (!cand.formal_seed_inputs && oracleBody && oracleBody.witness && typeof oracleBody.witness === 'object') {
+                      if (oracleBody.witness.typed_seed && typeof oracleBody.witness.typed_seed === 'object') {
+                        cand.formal_seed_inputs = oracleBody.witness.typed_seed;
+                      } else if (Object.keys(oracleBody.witness).length > 0) {
+                        cand.formal_seed_inputs = oracleBody.witness;
+                      }
                     }
                     preStagingVerification.proof_oracles_count++;
                   }
@@ -6094,23 +6099,55 @@ class DirectorDaemon {
                   'rfchunt',
                   'run_multi_prover_validation',
                   { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
                 ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
                 if (mpRes && !mpRes.error) {
                   cand.multi_prover_validation = mpRes;
                   preStagingVerification.multi_prover_validations_count++;
-                  const mpCe = mpRes.counterexample || (mpRes.finding && mpRes.finding.counterexample);
-                  if (mpCe && typeof mpCe === 'object' && mpCe.typed_seed && typeof mpCe.typed_seed === 'object' && !cand.formal_seed_inputs) {
-                    cand.formal_seed_inputs = mpCe.typed_seed;
+                  // Unwrap MCP `result` envelope (`{ status, status_only, result: { finding, results, epistemic_status } }`)
+                  const mpBody = (mpRes.result && typeof mpRes.result === 'object') ? mpRes.result : mpRes;
+                  const mpCandidatesCe = [
+                    mpBody.counterexample,
+                    mpBody.finding && mpBody.finding.counterexample,
+                    mpRes.counterexample,
+                    mpRes.finding && mpRes.finding.counterexample,
+                  ];
+                  if (Array.isArray(mpBody.results)) {
+                    for (const item of mpBody.results) {
+                      if (item && typeof item === 'object' && item.counterexample) {
+                        mpCandidatesCe.push(item.counterexample);
+                      }
+                    }
+                  }
+                  if (!cand.formal_seed_inputs) {
+                    const foundSeed = mpCandidatesCe.find((ce) => ce && typeof ce === 'object' && ce.typed_seed && typeof ce.typed_seed === 'object');
+                    if (foundSeed) {
+                      cand.formal_seed_inputs = foundSeed.typed_seed;
+                    } else if (mpBody.finding && mpBody.finding.formal_seed_inputs && typeof mpBody.finding.formal_seed_inputs === 'object') {
+                      cand.formal_seed_inputs = mpBody.finding.formal_seed_inputs;
+                    }
                   }
                   const mpEp = String(
-                    mpRes.epistemic_status
+                    mpBody.epistemic_status
+                    || (mpBody.verdict && mpBody.verdict.epistemic_status)
+                    || mpRes.epistemic_status
                     || (mpRes.verdict && mpRes.verdict.epistemic_status)
                     || ''
                   ).trim().toUpperCase();
                   if (mpEp === 'REFUTED') {
                     cand.formal_prover_refuted = true;
                   }
+                }
+
+                const evRes = await bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt',
+                  'run_evidence_verifier',
+                  { finding: cand, repo_path: activeTarget },
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                if (evRes && !evRes.error) {
+                  mergeEvidenceVerifierResult(cand, evRes);
+                  preStagingVerification.evidence_verifiers_count++;
                 }
 
                 const candTitle = String(cand.title || cand.name || cand.summary || cand.rule_id || cand.category || cand.id || 'candidate').slice(0, 64);

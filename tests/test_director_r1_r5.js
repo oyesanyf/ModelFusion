@@ -5593,6 +5593,99 @@ print(json.dumps({
     assert.strictEqual(fb2.timeoutMs, 0);
   });
 
+  await runTest('P7.5: @formal JSON-safe tokenizer, real MCP envelope unwrapping, exec lane separation, attempt-3 unbounded retry, and Stage 7 witness-before-evidence order (Build 444)', async () => {
+    // 1. JSON-aware parseFormalChatCommand preserves double quotes, spaces, and embedded flags in inline JSON
+    const jsonPrompts = [
+      '[{"finding_id": "F1", "title": "SQL injection in login"}] --no-live-prover',
+      '--findings "[{\\"finding_id\\": \\"F1\\", \\"title\\": \\"SQL injection\\"}]" --no-live-prover',
+      '\'[{"finding_id": "F1", "title": "SQL injection"}]\' --no-live-prover',
+      '--findings=[{"finding_id":"F1","title":"flag --repo -x"}]',
+      '[{"finding_id":"F1"}] --no-live-prover',
+    ];
+    for (const jp of jsonPrompts) {
+      const parsed = bridge.parseFormalChatCommand('signal-shield', jp);
+      assert.strictEqual(parsed.action, 'signal-shield', `Expected signal-shield for: ${jp}`);
+      const arr = JSON.parse(parsed.args.findings_json);
+      assert.ok(Array.isArray(arr) && arr.length === 1 && arr[0].finding_id === 'F1', `Invalid parsed JSON for ${jp}: ${parsed.args.findings_json}`);
+    }
+    const pWinPath = bridge.parseFormalChatCommand('diff-fuzz', '"C:\\my repo\\src\\http.py" --suite rfc9112');
+    assert.strictEqual(pWinPath.args.target_path, 'C:\\my repo\\src\\http.py');
+
+    // 2. formatFormalToolResultMarkdown unwraps real MCP `multi_prover_status` and `result` envelopes
+    const statusMd = bridge.formatFormalToolResultMarkdown(
+      { action: 'status', tool: 'run_multi_prover_validation' },
+      {
+        status: 'completed',
+        status_only: true,
+        multi_prover_status: {
+          available_count: 7,
+          total_count: 7,
+          provers: {
+            lean4_ecosystem: { available: true, detail: 'Native Lean 4' },
+            dafny: { available: true, detail: 'Dafny 4.11' },
+          },
+        },
+      }
+    );
+    assert.ok(statusMd.includes('7/7'), 'Unwrapped @formal /status must render Prover Readiness 7/7');
+    assert.ok(statusMd.includes('lean4_ecosystem') && statusMd.includes('dafny'), 'Unwrapped @formal /status must render prover table');
+
+    const valMd = bridge.formatFormalToolResultMarkdown(
+      { action: 'validate', tool: 'run_multi_prover_validation' },
+      {
+        status: 'completed',
+        status_only: false,
+        result: {
+          epistemic_status: 'PROVEN_STATIC_INVARIANT',
+          clean: true,
+          results: [
+            {
+              tool: 'dafny',
+              status: 'static_counterexample',
+              evidence: 'Dafny witness x=-1',
+              counterexample: { typed_seed: { int_seeds: [-1] } },
+            },
+          ],
+        },
+      }
+    );
+    assert.ok(valMd.includes('PROVEN_STATIC_INVARIANT'), 'Unwrapped @formal /validate must show real epistemic_status');
+    assert.ok(valMd.includes('int_seeds'), 'Unwrapped @formal /validate must render counterexample witness');
+    assert.ok(valMd.includes('dafny'), 'Unwrapped @formal /validate must render prover table');
+
+    // 3. runFormalChatCommandAsync uses exec lane for heavy provers and query lane only for fast status
+    const laneCalls = [];
+    await bridge.runFormalChatCommandAsync('status', '', {
+      invokeMcpOverride: async (_s, tool, _a, opt) => {
+        laneCalls.push({ tool, lane: opt.lane, timeoutMs: opt.timeoutMs });
+        return { status: 'completed', status_only: true, multi_prover_status: { available_count: 7, total_count: 7, provers: {} } };
+      },
+    });
+    await bridge.runFormalChatCommandAsync('dafny', 'src/auth.py', {
+      invokeMcpOverride: async (_s, tool, _a, opt) => {
+        laneCalls.push({ tool, lane: opt.lane, timeoutMs: opt.timeoutMs });
+        return { status: 'completed', status_only: false, result: { epistemic_status: 'UNRESOLVED', clean: true, results: [] } };
+      },
+    });
+    assert.strictEqual(laneCalls[0].lane, 'query', '@formal /status should run on fast query lane');
+    assert.strictEqual(laneCalls[1].lane, 'exec', '@formal /dafny must run on exec lane to avoid blocking queries');
+    assert.strictEqual(laneCalls[1].timeoutMs, 0);
+
+    // 4. buildRetryFallbackSpec attempt 3 preserves unbounded timeoutMs=0 without max_duration_sec=25 clamp
+    const { buildRetryFallbackSpec } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
+    const fb3 = buildRetryFallbackSpec({ server: 'rfchunt', tool: 'run_ensemble_scan', args: {}, timeoutMs: 0, noTimeout: true, lane: 'exec' }, 3);
+    assert.strictEqual(fb3.timeoutMs, 0);
+    assert.strictEqual(fb3.noTimeout, true);
+    assert.strictEqual(fb3.args.max_duration_sec, undefined, 'Attempt 3 must not clamp unbounded MAX_DURATION_SEC_TOOLS to 25s');
+
+    // 5. Director Stage 7 executes formal provers BEFORE run_evidence_verifier and unwraps mpRes.result typed_seed
+    const orchSrc = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'), 'utf8');
+    const mpPos = orchSrc.indexOf("'run_multi_prover_validation'");
+    const evIdxAfterMp = orchSrc.indexOf("'run_evidence_verifier'", mpPos);
+    assert.ok(mpPos > 0 && evIdxAfterMp > mpPos, 'Stage 7 must invoke run_multi_prover_validation BEFORE run_evidence_verifier for Upgrade 1 witness handoff');
+    assert.ok(orchSrc.includes('(mpRes.result && typeof mpRes.result === \'object\') ? mpRes.result : mpRes'), 'Stage 7 must unwrap mpRes.result envelope');
+  });
+
   // -------------------------------------------------------------------------
   // R5: Static Safety Gate Across All Touched ModelFusion Production Files
   // -------------------------------------------------------------------------
