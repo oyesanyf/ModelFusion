@@ -223,15 +223,23 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         pkg_after = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
         p_names = {x["name"] for x in pkg_after["contributes"]["chatParticipants"]}
         p_ids = {x.get("id") for x in pkg_after["contributes"]["chatParticipants"]}
-        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names and "director" in p_names and "raptor" in p_names and "help" in p_names
-        assert "hugos.hunt247" in p_ids and "hugos.director" in p_ids and "hugos.raptor" in p_ids and "hugos.help" in p_ids
+        assert "rfchunt" in p_names and "hackerone" in p_names and "hunt247" in p_names and "director" in p_names and "raptor" in p_names and "formal" in p_names and "help" in p_names
+        assert "hugos.hunt247" in p_ids and "hugos.director" in p_ids and "hugos.raptor" in p_ids and "hugos.formal" in p_ids and "hugos.help" in p_ids
         help_cmds = {
             c["name"]
             for x in pkg_after["contributes"]["chatParticipants"]
             if x.get("id") == "hugos.help"
             for c in x.get("commands", [])
         }
-        assert help_cmds == {"all", "hunt247", "director", "rfchunt", "raptor", "hackerone", "agent", "cli", "shortcuts"}, f"Unexpected hugos.help commands: {help_cmds}"
+        assert help_cmds == {"all", "hunt247", "director", "rfchunt", "raptor", "formal", "hackerone", "agent", "cli", "shortcuts"}, f"Unexpected hugos.help commands: {help_cmds}"
+        formal_part = [x for x in pkg_after["contributes"]["chatParticipants"] if x.get("id") == "hugos.formal"]
+        assert len(formal_part) == 1 and formal_part[0].get("name") == "formal"
+        formal_cmds = {c["name"] for c in formal_part[0].get("commands", [])}
+        expected_formal_cmds = {
+            "status", "validate", "all", "lean4", "dafny", "verus", "kani",
+            "aeneas", "rocq", "isabelle", "fstar", "provision", "diff-fuzz", "signal-shield",
+        }
+        assert formal_cmds == expected_formal_cmds and len(formal_part[0].get("commands", [])) == 14, f"Unexpected hugos.formal commands: {formal_cmds}"
         raptor_part = [x for x in pkg_after["contributes"]["chatParticipants"] if x.get("id") == "hugos.raptor"]
         assert len(raptor_part) == 1 and raptor_part[0].get("name") == "raptor"
         raptor_cmds = {c["name"] for c in raptor_part[0].get("commands", [])}

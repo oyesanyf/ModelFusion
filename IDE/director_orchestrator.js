@@ -635,6 +635,7 @@ const MCP_NON_STAGE6_TOOL_CATALOG = Object.freeze({
   'rfchunt.plan_language_verification_ladder': { category: 'other_stage', reason: 'stage7:qa_and_handoff per-candidate verification ladder' },
   'rfchunt.run_evidence_verifier': { category: 'other_stage', reason: 'stage7:qa_and_handoff epistemic evidence verifier' },
   'rfchunt.run_multi_prover_validation': { category: 'other_stage', reason: 'stage7:qa_and_handoff multi-prover formal validation (Lean 4/Mathlib/CSLib/SciLean/PaperLib, Rocq/MathComp, Isabelle/HOL+AFP, F*/HACL*/Low*, Dafny, Verus, Kani, Charon+Aeneas)' },
+  'rfchunt.run_formal_signal_shield': { category: 'other_stage', reason: 'stage7:qa_and_handoff Formal Signal Shield prover-backed false-positive refutation gate (Lean 4 Theorems 13-14)' },
   'rfchunt.run_mathematical_proof_oracle': { category: 'other_stage', reason: 'stage7:qa_and_handoff Z3 mathematical proof oracle' },
   'rfchunt-bugbounty.bb_qa_drafts': { category: 'other_stage', reason: 'stage7:qa_and_handoff signal-protection draft QA' },
   'rfchunt-bugbounty.bb_check_drafts': { category: 'other_stage', reason: 'stage7:qa_and_handoff HackerOne draft checker' },
@@ -666,6 +667,8 @@ const MCP_NON_STAGE6_TOOL_CATALOG = Object.freeze({
   'rfchunt-bugbounty.bb_run_harness2_security_audit': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.run_harness2_security_audit' },
   'rfchunt-bugbounty.bb_run_semantic_boundary_audit': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.run_semantic_boundary_audit' },
   'rfchunt-bugbounty.bb_multi_prover_verify': { category: 'alias_or_subset', reason: 'Mirrored by stage7 rfchunt.run_multi_prover_validation' },
+  'rfchunt-bugbounty.bb_formal_diff_fuzzer': { category: 'alias_or_subset', reason: 'Mirrored by stage6 rfchunt.run_formal_diff_fuzzer' },
+  'rfchunt-bugbounty.bb_formal_signal_shield': { category: 'alias_or_subset', reason: 'Mirrored by stage7 rfchunt.run_formal_signal_shield' },
 
   // missing_artifact (8): require explicit per-item payload/patch/trace IDs not present in repo sweep
   'rfchunt.verify_patch_delta_reproducer': { category: 'missing_artifact', reason: 'Requires explicit vulnerable/fixed patch commit delta arguments' },
@@ -1113,6 +1116,7 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       tool: 'run_formal_verification',
       args: { folder: targetPath, output_dir: 'reports', include_multi_prover: true },
       timeoutMs: 150000,
+      noTimeout: true,
       basePriority: 73,
       boosts: { formal_crypto: 20, cloud_infra_go_rust: 16, ai_llm_mcp: 14, web_api_js: 12 },
       reason: 'Z3 SMT + Lean 4 (Mathlib/CSLib/SciLean/PaperLib) + Multi-Prover Formal Verification',
@@ -1122,9 +1126,20 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
       tool: 'bb_lean_formal_verify',
       args: { lean_dir: caps.hasLean4Workspace ? path.join(targetPath, 'formal', 'lean4') : path.join(rfchuntRoot, 'formal', 'lean4') },
       timeoutMs: 75000,
+      noTimeout: true,
       basePriority: 72,
       boosts: { formal_crypto: 22, cloud_infra_go_rust: 12 },
       reason: 'Lean 4 formal security proof kernel verifier',
+    },
+    {
+      server: 'rfchunt',
+      tool: 'run_formal_diff_fuzzer',
+      args: { target_path: targetPath, suite: 'all', verify_patch_delta: false, authorized: false },
+      timeoutMs: 0,
+      noTimeout: true,
+      basePriority: 74,
+      boosts: { formal_crypto: 24, cloud_infra_go_rust: 18, web_api_js: 16, ai_llm_mcp: 14 },
+      reason: 'Formal-spec differential fuzzer (RFC 9112, JWT/OIDC, HACL* crypto bounds, path confinement; offline local/loopback)',
     },
     {
       server: 'rfchunt',
@@ -1559,9 +1574,10 @@ function getVerifySeverityScore(sev) {
 
 function selectTopVerifiableCandidates(candidates, opts = {}) {
   if (!Array.isArray(candidates)) return [];
-  const { limit = 6, repoRoot = '' } = opts || {};
-  const maxLimit = Number(limit);
-  if (!Number.isFinite(maxLimit) || maxLimit <= 0) return [];
+  const { limit = null, repoRoot = '' } = opts || {};
+  const isUnbounded = (limit === null || limit === undefined || limit === Infinity || limit === 0);
+  const maxLimit = isUnbounded ? Infinity : Number(limit);
+  if (!isUnbounded && (!Number.isFinite(maxLimit) || maxLimit <= 0)) return [];
 
   const repoRootAbs = typeof repoRoot === 'string' && repoRoot.trim()
     ? path.resolve(repoRoot.trim())
@@ -1638,7 +1654,8 @@ function selectTopVerifiableCandidates(candidates, opts = {}) {
     return a.idx - b.idx;
   });
 
-  return ranked.slice(0, Math.floor(maxLimit)).map((entry) => entry.cand);
+  const sliced = isUnbounded ? ranked : ranked.slice(0, Math.floor(maxLimit));
+  return sliced.map((entry) => entry.cand);
 }
 
 function mergeEvidenceVerifierResult(cand, evRes) {
@@ -1900,15 +1917,23 @@ function mergeToolFindingsNonNegating(toolRuns = []) {
 function extractFindingsFromToolResult(toolName, res) {
   if (!res || typeof res !== 'object') return [];
   const out = [];
-  const listKeys = ['findings', 'vulnerabilities', 'candidates', 'hotspots', 'alerts', 'issues', 'threats', 'detections', 'scanner_findings', 'chains'];
+  const listKeys = ['findings', 'vulnerabilities', 'candidates', 'hotspots', 'alerts', 'issues', 'threats', 'detections', 'scanner_findings', 'chains', 'discrepancies'];
   for (const key of listKeys) {
     const arr = res[key];
     if (!Array.isArray(arr)) continue;
     for (const item of arr) {
       if (!item || typeof item !== 'object') continue;
-      out.push(Object.assign({}, item, {
+      const copy = Object.assign({}, item, {
         source_tool: item.source_tool || toolName,
-      }));
+      });
+      if (key === 'discrepancies') {
+        if (!copy.file_path && copy.target_file) copy.file_path = copy.target_file;
+        if (!copy.file && copy.target_file) copy.file = copy.target_file;
+        if (!copy.function_name && copy.target_symbol) copy.function_name = copy.target_symbol;
+        if (!copy.rule_id && copy.case_id) copy.rule_id = `formal_diff_${copy.case_id}`;
+        if (!copy.finding_id && copy.suite && copy.case_id) copy.finding_id = `DIFF-${copy.suite}-${copy.case_id}`;
+      }
+      out.push(copy);
     }
   }
   return out;
@@ -2176,11 +2201,17 @@ function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
   const baseServer = src.server || 'rfchunt';
   const baseTool = src.tool || '';
   const baseArgs = Object.assign({}, (src.args && typeof src.args === 'object') ? src.args : {});
-  const baseTimeoutMs = Number(src.timeoutMs || 60000) || 60000;
+  const isUnboundedTimeout = (
+    src.noTimeout === true
+    || src.timeoutMs === 0
+    || src.timeoutMs === null
+    || src.timeoutMs === Infinity
+  );
+  const baseTimeoutMs = isUnboundedTimeout ? 0 : (Number(src.timeoutMs || 60000) || 60000);
   const baseLane = src.lane || 'exec';
 
   if (!attemptIndex || attemptIndex <= 1) {
-    if (MAX_DURATION_SEC_TOOLS.has(baseTool) && baseArgs.max_duration_sec == null) {
+    if (!isUnboundedTimeout && MAX_DURATION_SEC_TOOLS.has(baseTool) && baseArgs.max_duration_sec == null) {
       baseArgs.max_duration_sec = Math.max(25, Math.floor((baseTimeoutMs / 1000) * 0.85));
     }
     return {
@@ -2216,11 +2247,13 @@ function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
   }
 
   if (attemptIndex === 2) {
-    let timeoutMs = Math.min(Math.max(360000, Math.round(baseTimeoutMs * 2)), Math.round(baseTimeoutMs * 1.8));
-    if (baseTool === 'bb_run_fast_ooda') {
+    let timeoutMs = isUnboundedTimeout
+      ? 0
+      : Math.min(Math.max(360000, Math.round(baseTimeoutMs * 2)), Math.round(baseTimeoutMs * 1.8));
+    if (!isUnboundedTimeout && baseTool === 'bb_run_fast_ooda') {
       timeoutMs = Math.max(timeoutMs, 360000);
     }
-    if (MAX_DURATION_SEC_TOOLS.has(baseTool)) {
+    if (!isUnboundedTimeout && MAX_DURATION_SEC_TOOLS.has(baseTool)) {
       att2Args.max_duration_sec = Math.max(25, Math.floor((timeoutMs / 1000) * 0.85));
     }
     return {
@@ -2233,7 +2266,9 @@ function buildRetryFallbackSpec(spec, attemptIndex, errKind = 'timeout') {
     };
   }
 
-  const att3TimeoutMs = Math.min(Math.max(600000, Math.round(baseTimeoutMs * 3)), Math.round(baseTimeoutMs * 2.5));
+  const att3TimeoutMs = isUnboundedTimeout
+    ? 0
+    : Math.min(Math.max(600000, Math.round(baseTimeoutMs * 3)), Math.round(baseTimeoutMs * 2.5));
   const att3Lane = (baseLane === 'exec' && errKind !== 'rate_limit') ? 'query' : baseLane;
   const att3Notes = [];
   if (att3Lane !== baseLane) {
@@ -5097,7 +5132,14 @@ class DirectorDaemon {
               async (spec, { ordinal, total }) => {
                 const toolOrdinal = `[${ordinal}/${total}]`;
                 const tierTag = spec.tier || 'sweep';
-                const effectiveTimeoutMs = Math.min(600000, Math.round(spec.timeoutMs * adaptiveInfo.multiplier));
+                const effectiveTimeoutMs = (
+                  spec.noTimeout === true
+                  || spec.timeoutMs === 0
+                  || spec.timeoutMs === null
+                  || spec.timeoutMs === Infinity
+                )
+                  ? 0
+                  : Math.min(600000, Math.round(spec.timeoutMs * adaptiveInfo.multiplier));
                 const effectiveArgs = Object.assign({}, spec.args);
                 if (
                   spec.tool === 'run_ensemble_scan' &&
@@ -5125,12 +5167,13 @@ class DirectorDaemon {
                 const maxDurNote = effectiveArgs.max_duration_sec != null
                   ? `, max_duration_sec=${effectiveArgs.max_duration_sec}`
                   : '';
+                const timeoutLabel = effectiveTimeoutMs > 0 ? `${Math.round(effectiveTimeoutMs / 1000)}s` : 'unbounded';
                 this._logVerbose(
                   'stage6',
-                  `${toolOrdinal} [${tierTag}] ▶ Starting ${spec.server}.${spec.tool} (priority=${spec.priority}, timeout=${Math.round(effectiveTimeoutMs / 1000)}s${dedupNote}${maxDurNote}) — ${spec.reason}`,
+                  `${toolOrdinal} [${tierTag}] ▶ Starting ${spec.server}.${spec.tool} (priority=${spec.priority}, timeout=${timeoutLabel}${dedupNote}${maxDurNote}) — ${spec.reason}`,
                   cycleOptions
                 );
-                this.logRouter.info('rfchunt', 'stage6', `Invoking ${spec.server}.${spec.tool} on ${activeTarget} (profile=${toolSelection.profile}, tier=${tierTag}, priority=${spec.priority}, timeout=${Math.round(effectiveTimeoutMs / 1000)}s${dedupNote})`);
+                this.logRouter.info('rfchunt', 'stage6', `Invoking ${spec.server}.${spec.tool} on ${activeTarget} (profile=${toolSelection.profile}, tier=${tierTag}, priority=${spec.priority}, timeout=${timeoutLabel}${dedupNote})`);
                 const toolStartMs = Date.now();
                 try {
                   const retryOut = await runMcpToolWithDynamicRetry(
@@ -5772,6 +5815,8 @@ class DirectorDaemon {
             evidence_verifiers_count: 0,
             proof_oracles_count: 0,
             multi_prover_validations_count: 0,
+            signal_shield_checked_count: 0,
+            signal_shield_suppressed_count: 0,
           };
           let synthResult = null;
           let qaResult = null;
@@ -5969,7 +6014,7 @@ class DirectorDaemon {
 
               const verifyRepoRoot = /^https?:\/\//i.test(String(activeTarget || '')) ? '' : String(activeTarget || '');
               const topVerifyCandidates = selectTopVerifiableCandidates(candidates, {
-                limit: 6,
+                limit: null,
                 repoRoot: verifyRepoRoot,
               });
               preStagingVerification.candidates_inspected = topVerifyCandidates.length;
@@ -6006,7 +6051,7 @@ class DirectorDaemon {
                   'rfchunt',
                   'plan_language_verification_ladder',
                   { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
                 ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
                 if (ladderRes && !ladderRes.error) {
                   cand.verification_ladder = ladderRes.plan || ladderRes;
@@ -6017,7 +6062,7 @@ class DirectorDaemon {
                   'rfchunt',
                   'run_evidence_verifier',
                   { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 45000, quietMcpLog: mcpQuiet }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
                 ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
                 if (evRes && !evRes.error) {
                   mergeEvidenceVerifierResult(cand, evRes);
@@ -6034,7 +6079,7 @@ class DirectorDaemon {
                       template: oracleSpec.template,
                       params: oracleSpec.params,
                     },
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
                   ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
                   if (oracleRes && !oracleRes.error) {
                     cand.proof_oracle_result = oracleRes.result || oracleRes;
@@ -6049,11 +6094,15 @@ class DirectorDaemon {
                   'rfchunt',
                   'run_multi_prover_validation',
                   { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000, quietMcpLog: mcpQuiet }
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
                 ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
                 if (mpRes && !mpRes.error) {
                   cand.multi_prover_validation = mpRes;
                   preStagingVerification.multi_prover_validations_count++;
+                  const mpCe = mpRes.counterexample || (mpRes.finding && mpRes.finding.counterexample);
+                  if (mpCe && typeof mpCe === 'object' && mpCe.typed_seed && typeof mpCe.typed_seed === 'object' && !cand.formal_seed_inputs) {
+                    cand.formal_seed_inputs = mpCe.typed_seed;
+                  }
                   const mpEp = String(
                     mpRes.epistemic_status
                     || (mpRes.verdict && mpRes.verdict.epistemic_status)
@@ -6087,9 +6136,48 @@ class DirectorDaemon {
                   logLean4QualityGate(cand.lean4_quality_gate, candLabel);
                 }
               }
+
+              // Formal Signal Shield batch check (Lean 4 Theorems 13-14: fail-closed UNRESOLVED, never overrides PROVEN_RUNTIME)
+              const shieldCandidates = topVerifyCandidates.filter(
+                (c) => c && typeof c === 'object' && String(c.epistemic_status || '').trim().toUpperCase() !== 'PROVEN_RUNTIME'
+              );
+              if (shieldCandidates.length > 0 && !signal.aborted) {
+                const shieldRes = await bridge.invokeRfcHuntMcpToolAsync(
+                  'rfchunt',
+                  'run_formal_signal_shield',
+                  {
+                    findings_json: JSON.stringify(shieldCandidates),
+                    repo_root: verifyRepoRoot,
+                    run_live_prover: true,
+                  },
+                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                if (shieldRes && !shieldRes.error && typeof shieldRes === 'object') {
+                  const checkedCnt = Number(shieldRes.signal_shield_checked || 0);
+                  const suppressedCnt = Number(shieldRes.signal_shield_suppressed_fp || 0);
+                  preStagingVerification.signal_shield_checked_count = checkedCnt;
+                  preStagingVerification.signal_shield_suppressed_count = suppressedCnt;
+                  const verdictsArr = Array.isArray(shieldRes.verdicts) ? shieldRes.verdicts : [];
+                  for (let vi = 0; vi < Math.min(shieldCandidates.length, verdictsArr.length); vi += 1) {
+                    const sc = shieldCandidates[vi];
+                    const sv = verdictsArr[vi];
+                    if (sc && sv && typeof sv === 'object') {
+                      sc.formal_signal_shield = sv;
+                      if (
+                        sv.suppressed === true
+                        && String(sc.epistemic_status || '').trim().toUpperCase() !== 'PROVEN_RUNTIME'
+                      ) {
+                        sc.formal_signal_shield_refuted = true;
+                        sc.epistemic_status = 'REFUTED';
+                        sc.ticket_state = 'informative_prevented';
+                      }
+                    }
+                  }
+                }
+              }
               this._logVerbose(
                 'qa_and_handoff',
-                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, multi_prover=${preStagingVerification.multi_prover_validations_count}, artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
+                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, multi_prover=${preStagingVerification.multi_prover_validations_count}, signal_shield=${preStagingVerification.signal_shield_checked_count}(fp=${preStagingVerification.signal_shield_suppressed_count}), artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
                 cycleOptions
               );
 

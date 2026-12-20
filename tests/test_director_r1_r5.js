@@ -3857,11 +3857,11 @@ print(json.dumps({
         p.setup(pDir);
         const sel = selectToolsForProgramAndSurface(Object.assign({ rfchuntRoot: tmpDir }, p.meta), pDir, { raptor: { installed: false } });
         assert.strictEqual(sel.profile, p.name);
-        assert.strictEqual(sel.orderedTools.length, 35, `${p.name} without HAR must route all 35 safe local tools`);
+        assert.strictEqual(sel.orderedTools.length, 36, `${p.name} without HAR must route all 36 safe local tools`);
         assert.strictEqual(
           sel.tierCounts.primary + sel.tierCounts.secondary + sel.tierCounts.sweep,
-          35,
-          `${p.name} tierCounts must sum to 35`
+          36,
+          `${p.name} tierCounts must sum to 36`
         );
         const toolNames = sel.orderedTools.map((t) => t.tool);
         for (const reqTool of required35) {
@@ -3894,22 +3894,29 @@ print(json.dumps({
       assert.strictEqual(deepCaps.hasHttpRfcOrProxyArtifacts, true, 'Depth-5 nginx.conf must be discovered');
 
       const harSel = selectToolsForProgramAndSurface({ handle: 'web_prog', lane: 'web_api', rfchuntRoot: tmpDir }, deepDir, {});
-      assert.strictEqual(harSel.orderedTools.length, 36, 'Repo with .har routes all 36 Stage 6 tools');
+      assert.strictEqual(harSel.orderedTools.length, 37, 'Repo with .har routes all 37 Stage 6 tools');
       assert.strictEqual(harSel.skippedTools.length, 0);
       const harEntry = harSel.orderedTools.find((t) => t.tool === 'har_threat_hunt');
       assert.ok(harEntry && harEntry.tier === 'primary');
 
-      // extractFindingsFromToolResult extracts scanner_findings and chains
+      // extractFindingsFromToolResult extracts scanner_findings, chains, and diff-fuzzer discrepancies
       const extSc = extractFindingsFromToolResult('run_ensemble_scan', { scanner_findings: [{ title: 'Trivy CVE' }] });
       assert.strictEqual(extSc.length, 1);
       assert.strictEqual(extSc[0].source_tool, 'run_ensemble_scan');
       const extCh = extractFindingsFromToolResult('artex_run_attack_chain', { chains: [{ title: 'Auth -> SSRF chain' }] });
       assert.strictEqual(extCh.length, 1);
       assert.strictEqual(extCh[0].source_tool, 'artex_run_attack_chain');
+      const extDiff = extractFindingsFromToolResult('run_formal_diff_fuzzer', {
+        discrepancies: [{ suite: 'path_uri_normalization', case_id: 'path_classic_traversal', target_file: 'src/router.py', target_symbol: 'resolve_path', severity: 'HIGH', cwe: 'CWE-22', epistemic_status: 'PROVEN_RUNTIME', poe_level: 3 }],
+      });
+      assert.strictEqual(extDiff.length, 1);
+      assert.strictEqual(extDiff[0].file_path, 'src/router.py');
+      assert.strictEqual(extDiff[0].function_name, 'resolve_path');
+      assert.strictEqual(extDiff[0].rule_id, 'formal_diff_path_classic_traversal');
 
-      // Verify full 139-tool manifest parity (131+ on-disk schemas + 8 newer Stage 2/4/6/7 tools)
-      assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 139);
-      assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 103);
+      // Verify full 143-tool manifest parity (131+ on-disk schemas + 12 newer Stage 2/4/6/7 tools)
+      assert.strictEqual(Object.keys(harSel.toolRoutingManifest).length, 143);
+      assert.strictEqual(Object.keys(MCP_NON_STAGE6_TOOL_CATALOG).length, 106);
       assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan_all'].category, 'alias_or_subset');
       assert.strictEqual(MCP_NON_STAGE6_TOOL_CATALOG['rfchunt.mantis_scan'], undefined);
       for (const newKey of [
@@ -3921,10 +3928,14 @@ print(json.dumps({
         'rfchunt-bugbounty.bb_package_poc_archive',
         'rfchunt.run_multi_prover_validation',
         'rfchunt-bugbounty.bb_multi_prover_verify',
+        'rfchunt.run_formal_signal_shield',
+        'rfchunt-bugbounty.bb_formal_diff_fuzzer',
+        'rfchunt-bugbounty.bb_formal_signal_shield',
       ]) {
         assert.ok(Object.prototype.hasOwnProperty.call(MCP_NON_STAGE6_TOOL_CATALOG, newKey), `Missing ${newKey} in MCP_NON_STAGE6_TOOL_CATALOG`);
         assert.ok(Object.prototype.hasOwnProperty.call(harSel.toolRoutingManifest, newKey), `Missing ${newKey} in toolRoutingManifest`);
       }
+      assert.ok(Object.prototype.hasOwnProperty.call(harSel.toolRoutingManifest, 'rfchunt.run_formal_diff_fuzzer'), 'Missing rfchunt.run_formal_diff_fuzzer in Stage 6 toolRoutingManifest');
       const mcpBase = path.join(os.homedir(), '.gemini', 'antigravity', 'mcp');
       if (fs.existsSync(path.join(mcpBase, 'rfchunt')) && fs.existsSync(path.join(mcpBase, 'rfchunt-bugbounty'))) {
         const expectedKeys = [];
@@ -3972,7 +3983,7 @@ print(json.dumps({
         const s6 = rep.stages_executed.find((s) => s.stage === 'ensemble_audit');
         assert.strictEqual(s6.status, 'ok');
         assert.strictEqual(s6.details.mcp_not_installed_count, 1);
-        assert.strictEqual(s6.details.tools_executed_count, 35, '34 ok MCP tools + 1 rfc_hunt_swarm (not_installed excluded from mcpOkCount)');
+        assert.strictEqual(s6.details.tools_executed_count, 36, '35 ok MCP tools + 1 rfc_hunt_swarm (not_installed excluded from mcpOkCount)');
         const ciscoRun = s6.details.tool_runs.find((r) => r.tool === 'cisco_scan_mcp_server');
         assert.ok(ciscoRun && ciscoRun.status === 'not_installed');
         assert.ok(s6.key_output.includes('not_installed=1'), `key_output should report not_installed=1: ${s6.key_output}`);
@@ -4081,7 +4092,7 @@ print(json.dumps({
       assert.strictEqual(stateS6.details.merged_findings, undefined, 'director_state.json strips merged_findings');
       assert.strictEqual(stateS6.details.mcp_findings, undefined, 'director_state.json strips mcp_findings');
       assert.ok(latestS6.details.mcp_tool_results && Object.keys(latestS6.details.mcp_tool_results).length >= 35, 'director_latest.json retains full mcp_tool_results');
-      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 139, 'director_latest.json retains full 139-entry tool_routing_manifest');
+      assert.ok(latestS6.details.tool_routing_manifest && Object.keys(latestS6.details.tool_routing_manifest).length === 143, 'director_latest.json retains full 143-entry tool_routing_manifest');
       assert.ok(Array.isArray(latestS6.details.merged_findings) && latestS6.details.merged_findings.length > 0, 'director_latest.json retains merged_findings');
 
       // 2) Manual runOnce invokes post_ready_drafts + bb_save_portal_drafts (and 24/7 opt-in autoPostDrafts: true does too)
@@ -5376,7 +5387,7 @@ print(json.dumps({
 
     assert.deepStrictEqual(
       bridge.FORMAL_PROVER_COMMANDS,
-      ['validate', 'provision', 'status', 'lean4', 'rocq', 'isabelle', 'fstar', 'dafny', 'verus', 'kani', 'aeneas', 'all']
+      ['validate', 'provision', 'status', 'lean4', 'rocq', 'isabelle', 'fstar', 'dafny', 'verus', 'kani', 'aeneas', 'all', 'diff-fuzz', 'signal-shield']
     );
     assert.strictEqual(bridge.FORMAL_COMMAND_TO_PROVER_ID.lean4, 'lean4_ecosystem');
     assert.strictEqual(bridge.FORMAL_COMMAND_TO_PROVER_ID.aeneas, 'aeneas_charon');
@@ -5470,10 +5481,116 @@ print(json.dumps({
     const orchSrc = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'), 'utf8');
     assert.ok(orchSrc.includes("'rfchunt.run_multi_prover_validation'"));
     assert.ok(orchSrc.includes("'rfchunt-bugbounty.bb_multi_prover_verify'"));
+    assert.ok(orchSrc.includes("'rfchunt.run_formal_signal_shield'"));
+    assert.ok(orchSrc.includes("'rfchunt-bugbounty.bb_formal_diff_fuzzer'"));
+    assert.ok(orchSrc.includes("'rfchunt-bugbounty.bb_formal_signal_shield'"));
+    assert.ok(orchSrc.includes("tool: 'run_formal_diff_fuzzer'"));
+    assert.ok(orchSrc.includes('signal_shield_checked_count'));
     assert.ok(orchSrc.includes('include_multi_prover: true'));
     assert.ok(orchSrc.includes('include_formal_stack: true'));
     assert.ok(orchSrc.includes('RFCHUNT_FORCE_HEAVY_CPU_MODEL'));
     assert.ok(orchSrc.includes('multi_prover_validations_count'));
+  });
+
+  await runTest('P7.4: @formal /diff-fuzz & /signal-shield commands, bb_* routing, zero-step-timeout, and unbounded Stage 7 candidate selection (Build 443)', async () => {
+    // 1. Parse /diff-fuzz with suite alias, --verify-patch-delta, --authorized
+    const pDiff = bridge.parseFormalChatCommand('diff-fuzz', 'src/http.py --suite=rfc9112 --verify-patch-delta', { workspaceFolder: 'C:\\ws' });
+    assert.strictEqual(pDiff.action, 'diff-fuzz');
+    assert.strictEqual(pDiff.tool, 'run_formal_diff_fuzzer');
+    assert.deepStrictEqual(pDiff.args, {
+      target_path: 'src/http.py',
+      suite: 'rfc9112_http_framing',
+      verify_patch_delta: true,
+      authorized: false,
+    });
+    const pDiffBadSuite = bridge.parseFormalChatCommand('diff-fuzz', 'src/http.py --suite=bogus');
+    assert.strictEqual(pDiffBadSuite.action, 'error');
+
+    // 2. Parse /signal-shield with JSON file path & inline JSON, --no-live-prover, --audit-out
+    const pShield = bridge.parseFormalChatCommand('signal-shield', '--findings reports/cands.json --repo C:\\ws --no-live-prover --audit-out reports/ss.json');
+    assert.strictEqual(pShield.action, 'signal-shield');
+    assert.strictEqual(pShield.tool, 'run_formal_signal_shield');
+    assert.deepStrictEqual(pShield.args, {
+      findings_json: 'reports/cands.json',
+      repo_root: 'C:\\ws',
+      run_live_prover: false,
+      audit_output_path: 'reports/ss.json',
+    });
+    const pShieldMissing = bridge.parseFormalChatCommand('signal-shield', '');
+    assert.strictEqual(pShieldMissing.action, 'error');
+
+    // 3. runFormalChatCommandAsync dispatches rfchunt + rfchunt-bugbounty (bb_*) with timeoutMs=0 (zero step timeout) & lane=exec
+    const calls = [];
+    const diffRun = await bridge.runFormalChatCommandAsync('diff-fuzz', 'src/router.py --suite path', {
+      invokeMcpOverride: async (srv, tool, args, opt) => {
+        calls.push({ srv, tool, args, lane: opt.lane, timeoutMs: opt.timeoutMs });
+        return {
+          status: 'completed',
+          suite: 'path_uri_normalization',
+          target: 'src/router.py',
+          cases_executed: 8,
+          patch_delta_certified_count: 1,
+          discrepancies: [{ suite: 'path_uri_normalization', case_id: 'path_classic_traversal', cwe: 'CWE-22', severity: 'HIGH', target_file: 'src/router.py', target_symbol: 'resolve_path', epistemic_status: 'PROVEN_RUNTIME' }],
+        };
+      },
+    });
+    assert.strictEqual(diffRun.status, 'ok');
+    assert.strictEqual(calls[0].srv, 'rfchunt');
+    assert.strictEqual(calls[0].tool, 'run_formal_diff_fuzzer');
+    assert.strictEqual(calls[0].lane, 'exec');
+    assert.strictEqual(calls[0].timeoutMs, 0);
+    assert.ok(diffRun.markdown.includes('path_classic_traversal'));
+
+    const bbDiffRun = await bridge.runFormalChatCommandAsync('diff-fuzz', 'src/router.py', {
+      useBugBountyServer: true,
+      invokeMcpOverride: async (srv, tool, args, opt) => {
+        calls.push({ srv, tool, args, lane: opt.lane, timeoutMs: opt.timeoutMs });
+        return { status: 'completed', suite: 'all', target: 'src/router.py', cases_executed: 20, discrepancies: [] };
+      },
+    });
+    assert.strictEqual(bbDiffRun.tool, 'bb_formal_diff_fuzzer');
+    assert.strictEqual(calls[1].srv, 'rfchunt-bugbounty');
+
+    const shieldRun = await bridge.runFormalChatCommandAsync('signal-shield', '[{"finding_id":"F1"}] --no-live-prover', {
+      useBugBountyServer: true,
+      invokeMcpOverride: async (srv, tool, args, opt) => {
+        calls.push({ srv, tool, args, lane: opt.lane, timeoutMs: opt.timeoutMs });
+        return {
+          signal_shield_checked: 1,
+          signal_shield_suppressed_fp: 0,
+          signal_shield_blocked_stub_attempt: 1,
+          signal_shield_blocked_bounded_attempt: 0,
+          signal_shield_blocked_anticheat: 0,
+          signal_shield_by_prover: { dafny: { checked: 1, suppressed: 0, blocked: 1 } },
+        };
+      },
+    });
+    assert.strictEqual(shieldRun.status, 'ok');
+    assert.strictEqual(shieldRun.tool, 'bb_formal_signal_shield');
+    assert.strictEqual(calls[2].srv, 'rfchunt-bugbounty');
+    assert.strictEqual(calls[2].lane, 'exec');
+    assert.strictEqual(calls[2].timeoutMs, 0);
+    assert.ok(shieldRun.markdown.includes('Formal Signal Shield') && shieldRun.markdown.includes('dafny'));
+
+    // 4. Unbounded selectTopVerifiableCandidates when limit is omitted or null (>6 candidates preserved)
+    const manyCands = Array.from({ length: 12 }, (_, idx) => ({
+      title: `Finding #${idx}`,
+      file_path: `src/file_${idx}.py`,
+      severity: 'HIGH',
+      cwe: 'CWE-22',
+      line: idx + 1,
+    }));
+    const unboundedSel = selectTopVerifiableCandidates(manyCands, { limit: null });
+    assert.strictEqual(unboundedSel.length, 12, 'selectTopVerifiableCandidates with limit=null must not cap at 6');
+    const defaultSel = selectTopVerifiableCandidates(manyCands, {});
+    assert.strictEqual(defaultSel.length, 12, 'selectTopVerifiableCandidates default must not cap at 6');
+
+    // 5. buildRetryFallbackSpec preserves timeoutMs=0 / noTimeout=true instead of coercing to 60000
+    const { buildRetryFallbackSpec } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
+    const fb1 = buildRetryFallbackSpec({ server: 'rfchunt', tool: 'run_formal_diff_fuzzer', args: {}, timeoutMs: 0, noTimeout: true, lane: 'exec' }, 1);
+    const fb2 = buildRetryFallbackSpec({ server: 'rfchunt', tool: 'run_formal_diff_fuzzer', args: {}, timeoutMs: 0, noTimeout: true, lane: 'exec' }, 2);
+    assert.strictEqual(fb1.timeoutMs, 0);
+    assert.strictEqual(fb2.timeoutMs, 0);
   });
 
   // -------------------------------------------------------------------------

@@ -806,15 +806,33 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
     ]
 
     help_commands = [
-        {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @raptor, @hackerone, @agent, @vscode, @terminal)"},
+        {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @raptor, @formal, @hackerone, @agent, @vscode, @terminal)"},
         {"name": "hunt247", "description": "Show @hunt247 24/7 autonomous hunter commands, flags, CDP :9222 reuse, and log tips"},
         {"name": "director", "description": "Show @director 7-stage Threat Hunt Director commands, local_only=true note, and log tips"},
         {"name": "rfchunt", "description": "Show @rfchunt 15 security scanner commands and CLI/ensemble flags"},
         {"name": "raptor", "description": "Show @raptor 16 RAPTOR audit commands, auto-routing, and --authorized/--no-exploits safety notes"},
+        {"name": "formal", "description": "Show @formal 14 multi-prover formal verification, diff-fuzzer, and Signal Shield commands"},
         {"name": "hackerone", "description": "Show @hackerone 15 HackerOne HITL workflow commands, /api, /package-poc, and /save-portal-drafts"},
         {"name": "agent", "description": "Show @agent Computer Use, UI-TARS, Exam Solver, Decision Engine, and update slash commands"},
         {"name": "cli", "description": "Show Master CLI binaries (cli.exe/cliide.exe/clibrowser.exe/climcp.exe), flags, and WDSI commands"},
         {"name": "shortcuts", "description": "Cheat sheet of common HugOS IDE & bug bounty workflows"},
+    ]
+
+    formal_commands = [
+        {"name": "validate", "description": "Run multi-prover formal validation on a file or repo target"},
+        {"name": "provision", "description": "Provision the multi-prover formal verification stack"},
+        {"name": "status", "description": "Show availability status across all formal theorem provers & libraries"},
+        {"name": "lean4", "description": "Validate with Lean 4 (Mathlib, CSLib, SciLean, PaperLib)"},
+        {"name": "rocq", "description": "Validate with Rocq / Coq + MathComp"},
+        {"name": "isabelle", "description": "Validate with Isabelle/HOL + Archive of Formal Proofs (AFP)"},
+        {"name": "fstar", "description": "Validate with F* + Z3 + HACL* / Low*"},
+        {"name": "dafny", "description": "Validate with Dafny SMT/Boogie verifier"},
+        {"name": "verus", "description": "Validate Rust specifications with Verus SMT verifier"},
+        {"name": "kani", "description": "Validate Rust code with Kani bounded model checker"},
+        {"name": "aeneas", "description": "Translate & verify Rust via Charon MIR->LLBC + Aeneas->Lean 4"},
+        {"name": "all", "description": "Run all applicable formal provers on a file or repository"},
+        {"name": "diff-fuzz", "description": "Run formal-spec differential fuzzer (RFC 9112, JWT/OIDC, HACL* crypto, path confinement)"},
+        {"name": "signal-shield", "description": "Run Formal Signal Shield prover-backed false-positive refutation & anti-cheat verification"},
     ]
 
     deprecated_cmds_by_id = {
@@ -872,9 +890,17 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
             "id": "hugos.help",
             "name": "help",
             "fullName": "HugOS Help",
-            "description": "Show commands, flags, and examples for @hunt247, @director, @rfchunt, @raptor, @hackerone, @agent, and CLI",
+            "description": "Show commands, flags, and examples for @hunt247, @director, @rfchunt, @raptor, @formal, @hackerone, @agent, and CLI",
             "locations": ["panel"],
             "commands": help_commands,
+        },
+        {
+            "id": "hugos.formal",
+            "name": "formal",
+            "fullName": "HugOS Formal Verifier",
+            "description": "Multi-prover formal verification, spec differential fuzzer & Formal Signal Shield (Lean 4/Mathlib/CSLib/SciLean/PaperLib, Rocq, Isabelle, F*, Dafny, Verus, Kani, Charon+Aeneas)",
+            "locations": ["panel"],
+            "commands": formal_commands,
         },
     ]:
         if np["name"] not in existing_names and np["id"] not in existing_ids:
