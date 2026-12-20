@@ -312,7 +312,7 @@ function classifyMcpLane(toolName, explicitLane = null) {
     return explicitLane;
   }
   const name = String(toolName || '').trim();
-  if (/(?:fast_ooda|linux_poc|run_all_scan|ensemble_scan|autonomous_24x7_cycle|har_threat_hunt|attack_chain|multiturn_worker|kitesurf|formal_diff_fuzzer|formal_signal_shield|raptor_(?:scan_folder|scan_project|scan_all|scan_url|scan_host|agentic|codeql|sca|crypto|openant|analyze_sarif|binary))/i.test(name)) {
+  if (/(?:fast_ooda|linux_poc|run_all_scan|ensemble_scan|autonomous_24x7_cycle|har_threat_hunt|attack_chain|multiturn_worker|kitesurf|formal_diff_fuzzer|formal_signal_shield|run_multi_prover_validation|bb_multi_prover_verify|run_formal_verification|bb_lean_formal_verify|raptor_(?:scan_folder|scan_project|scan_all|scan_url|scan_host|agentic|codeql|sca|crypto|openant|analyze_sarif|binary))/i.test(name)) {
     return 'exec';
   }
   return 'query';
@@ -3862,6 +3862,111 @@ function _validateFormalTargetArg(rawVal, label = 'target') {
   return { value: s };
 }
 
+function _scanBalancedJsonEnd(str, startIdx) {
+  const openCh = str[startIdx];
+  const closeCh = openCh === '[' ? ']' : (openCh === '{' ? '}' : '');
+  if (!closeCh) return -1;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = startIdx; i < str.length; i += 1) {
+    const ch = str[i];
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ']' || ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
+function tokenizeFormalPrompt(rawPrompt = '') {
+  const s = String(rawPrompt || '');
+  const out = [];
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    while (i < n && /\s/.test(s[i])) i += 1;
+    if (i >= n) break;
+
+    if (s[i] === '[' || s[i] === '{') {
+      const endIdx = _scanBalancedJsonEnd(s, i);
+      if (endIdx > i) {
+        out.push(s.slice(i, endIdx));
+        i = endIdx;
+        continue;
+      }
+    }
+
+    if (s[i] === "'" || s[i] === '"') {
+      const q = s[i];
+      i += 1;
+      let buf = '';
+      while (i < n && s[i] !== q) {
+        if (q === '"' && s[i] === '\\' && i + 1 < n && s[i + 1] === '"') {
+          buf += '"';
+          i += 2;
+          continue;
+        }
+        buf += s[i];
+        i += 1;
+      }
+      if (i < n && s[i] === q) i += 1;
+      out.push(buf);
+      continue;
+    }
+
+    let tok = '';
+    while (i < n && !/\s/.test(s[i])) {
+      tok += s[i];
+      i += 1;
+      if (tok.startsWith('--') && tok.endsWith('=') && i < n) {
+        if (s[i] === '[' || s[i] === '{') {
+          const endIdx = _scanBalancedJsonEnd(s, i);
+          if (endIdx > i) {
+            tok += s.slice(i, endIdx);
+            i = endIdx;
+            break;
+          }
+        } else if (s[i] === "'" || s[i] === '"') {
+          const q = s[i];
+          i += 1;
+          while (i < n && s[i] !== q) {
+            if (q === '"' && s[i] === '\\' && i + 1 < n && s[i + 1] === '"') {
+              tok += '"';
+              i += 2;
+              continue;
+            }
+            tok += s[i];
+            i += 1;
+          }
+          if (i < n && s[i] === q) i += 1;
+          break;
+        }
+      }
+    }
+    if (tok) out.push(tok);
+  }
+  return out;
+}
+
 function parseFormalChatCommand(command = '', prompt = '', options = {}) {
   let effCmd = String(command || '').trim().replace(/^\/+/, '').toLowerCase();
   if (Object.prototype.hasOwnProperty.call(FORMAL_COMMAND_ALIASES, effCmd)) {
@@ -3871,7 +3976,7 @@ function parseFormalChatCommand(command = '', prompt = '', options = {}) {
   if (/[\x00-\x1f\x7f]/.test(rawPromptStr)) {
     return { action: 'error', tool: null, proverId: null, args: {}, error: 'Invalid formal prompt: control characters are not allowed' };
   }
-  const tokens = tokenizeRaptorPrompt(rawPromptStr);
+  const tokens = tokenizeFormalPrompt(rawPromptStr);
 
   if (effCmd === 'help' || tokens.some((t) => t === '--help' || t === '-h')) {
     return {
@@ -4170,21 +4275,35 @@ function formatFormalToolResultMarkdown(parsed, rawResult) {
     return lines.join('\n');
   }
 
+  const inner = (res.multi_prover_status && typeof res.multi_prover_status === 'object')
+    ? res.multi_prover_status
+    : ((res.result && typeof res.result === 'object') ? res.result : res);
+
   const lines = [
     `### ⚖️ HugOS Multi-Prover Formal Verification (\`${action}\` · \`${toolLabel}\`)`,
     '',
   ];
 
-  const verdictObj = res.verdict && typeof res.verdict === 'object' ? res.verdict : {};
-  const epistemic = res.epistemic_status || verdictObj.epistemic_status || (action === 'status' ? 'STATUS' : 'UNRESOLVED');
-  const antiCheat = res.anti_cheat && typeof res.anti_cheat === 'object' ? res.anti_cheat : null;
-  const antiCheatOk = res.anti_cheat_passed !== undefined
-    ? Boolean(res.anti_cheat_passed)
-    : (antiCheat && antiCheat.passed !== undefined ? Boolean(antiCheat.passed) : true);
+  const verdictObj = (inner.verdict && typeof inner.verdict === 'object')
+    ? inner.verdict
+    : ((res.verdict && typeof res.verdict === 'object') ? res.verdict : {});
+  const epistemic = inner.epistemic_status || res.epistemic_status || verdictObj.epistemic_status || (action === 'status' ? 'STATUS' : 'UNRESOLVED');
+  const antiCheat = (inner.anti_cheat && typeof inner.anti_cheat === 'object')
+    ? inner.anti_cheat
+    : ((res.anti_cheat && typeof res.anti_cheat === 'object') ? res.anti_cheat : null);
+  const antiCheatOk = inner.anti_cheat_passed !== undefined
+    ? Boolean(inner.anti_cheat_passed)
+    : (inner.clean !== undefined
+      ? Boolean(inner.clean)
+      : (res.anti_cheat_passed !== undefined
+        ? Boolean(res.anti_cheat_passed)
+        : (antiCheat && antiCheat.passed !== undefined ? Boolean(antiCheat.passed) : true)));
   const sorryCount = Number(
-    res.sorry_count !== undefined
-      ? res.sorry_count
-      : (antiCheat && antiCheat.sorry_count !== undefined ? antiCheat.sorry_count : 0)
+    inner.sorry_count !== undefined
+      ? inner.sorry_count
+      : (res.sorry_count !== undefined
+        ? res.sorry_count
+        : (antiCheat && antiCheat.sorry_count !== undefined ? antiCheat.sorry_count : 0))
   );
 
   lines.push(`- **Epistemic Verdict:** \`${epistemic}\``);
@@ -4192,24 +4311,37 @@ function formatFormalToolResultMarkdown(parsed, rawResult) {
     lines.push(`- **Anti-Cheat Gate:** \`${antiCheatOk ? 'PASSED' : 'FAILED'}\` (\`sorry/admit=${sorryCount}\`)`);
   }
 
-  const leanLibs = Array.isArray(res.lean4_libraries)
-    ? res.lean4_libraries
+  const leanLibs = Array.isArray(inner.lean4_libraries || res.lean4_libraries)
+    ? (inner.lean4_libraries || res.lean4_libraries)
     : ['Mathlib', 'CSLib', 'SciLean', 'PaperLib'];
   lines.push(`- **Lean 4 Ecosystem:** ${leanLibs.map((l) => `\`${l}\``).join(', ')}`);
 
-  if (res.installed_count !== undefined && res.total !== undefined) {
-    lines.push(`- **Provisioned / Available:** \`${res.installed_count}/${res.total}\``);
-  } else if (res.available_count !== undefined && res.total_count !== undefined) {
-    lines.push(`- **Prover Readiness:** \`${res.available_count}/${res.total_count}\``);
+  const instCnt = inner.installed_count !== undefined ? inner.installed_count : res.installed_count;
+  const totCnt = inner.total !== undefined ? inner.total : res.total;
+  const availCnt = inner.available_count !== undefined ? inner.available_count : res.available_count;
+  const totalCnt = inner.total_count !== undefined ? inner.total_count : res.total_count;
+  if (instCnt !== undefined && totCnt !== undefined) {
+    lines.push(`- **Provisioned / Available:** \`${instCnt}/${totCnt}\``);
+  } else if (availCnt !== undefined && totalCnt !== undefined) {
+    lines.push(`- **Prover Readiness:** \`${availCnt}/${totalCnt}\``);
   }
 
-  const witnessRaw = res.counterexample_witness || res.counterexample || verdictObj.counterexample;
+  let witnessRaw = inner.counterexample_witness
+    || inner.counterexample
+    || (inner.finding && (inner.finding.counterexample || inner.finding.formal_seed_inputs))
+    || res.counterexample_witness
+    || res.counterexample
+    || verdictObj.counterexample;
+  if (!witnessRaw && Array.isArray(inner.results)) {
+    const withCe = inner.results.find((item) => item && typeof item === 'object' && item.counterexample && Object.keys(item.counterexample).length > 0);
+    if (withCe) witnessRaw = withCe.counterexample;
+  }
   if (witnessRaw && (typeof witnessRaw === 'string' ? witnessRaw.trim() : Object.keys(witnessRaw).length > 0)) {
     const witnessStr = typeof witnessRaw === 'string' ? witnessRaw : JSON.stringify(witnessRaw);
     lines.push(`- **Counterexample Witness:** \`${witnessStr.slice(0, 320)}\``);
   }
 
-  const proverMap = res.provers || res.runtimes || res.tools || res.results;
+  const proverMap = inner.provers || inner.runtimes || inner.tools || inner.results || res.provers || res.runtimes || res.tools || res.results;
   if (proverMap && typeof proverMap === 'object') {
     lines.push('', '| Prover / Tool | Status | Detail |', '|---|---|---|');
     const entries = Array.isArray(proverMap)
@@ -4261,9 +4393,7 @@ async function runFormalChatCommandAsync(command = '', prompt = '', options = {}
   const useBugBounty = Boolean(options.useBugBountyServer) && Object.prototype.hasOwnProperty.call(bbToolMap, parsed.tool);
   const serverName = useBugBounty ? 'rfchunt-bugbounty' : 'rfchunt';
   const toolName = useBugBounty ? bbToolMap[parsed.tool] : parsed.tool;
-  const lane = (parsed.action === 'provision' || parsed.action === 'diff-fuzz' || parsed.action === 'signal-shield')
-    ? 'exec'
-    : 'query';
+  const lane = parsed.action === 'status' ? 'query' : 'exec';
   const invokeMcp = typeof options.invokeMcpOverride === 'function'
     ? options.invokeMcpOverride
     : invokeRfcHuntMcpToolAsync;
