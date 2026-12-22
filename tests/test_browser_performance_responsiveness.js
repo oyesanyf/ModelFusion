@@ -101,20 +101,30 @@ const probeIpcMatch = appContent.match(/async function probeIpc\(\) \{([\s\S]*?)
 assert.ok(probeIpcMatch && !probeIpcMatch[1].includes('refreshModelFusionStatus()'), 'probeIpc must not redundantly invoke refreshModelFusionStatus');
 console.log('  ✅ Test 3.11 Passed: 800ms fetchWithTimeout and zero redundant probe polling verified.');
 
-// 4. Verify Universal File Acceptance Logic
-console.log('\nTest 4: Verifying Universal File Acceptance logic...');
-const isNonFileToolRegex = /^(?:@agent\s+)?(?:updatedb|update|sys[-_ ]?info|benchmark|export|db-check|db-prune|db-rebuild|db-vacuum|rest-rl|restrl|audit-menus|model|help)\b/i;
+// 4. Verify Universal File Acceptance Logic (extracted directly from real browser/ui/app.js)
+console.log('\nTest 4: Verifying Universal File Acceptance logic from browser/ui/app.js...');
+const vm = require('vm');
+const realAppPath = path.resolve(__dirname, '../browser/ui/app.js');
+const realAppContent = fs.readFileSync(realAppPath, 'utf8');
+const isNonFileMatch = realAppContent.match(
+  /const\s+isNonFileTool\s*=\s*(\/[^\r\n;]+\/[a-z]*)\.test\s*\(\s*cmd\.trim\(\)\s*\)\s*;[\r\n]+\s*const\s+isFileTool\s*=\s*!isNonFileTool\s*;/
+);
+assert.ok(isNonFileMatch, 'browser/ui/app.js must define real isNonFileTool and isFileTool classification logic');
 
 function testIsFileTool(cmd) {
-  return !isNonFileToolRegex.test(cmd.trim());
+  return vm.runInNewContext(
+    `(function(cmd){ ${isNonFileMatch[0]} return isFileTool; })(${JSON.stringify(cmd)})`
+  );
 }
 
-// Maintenance commands should NOT require file
+// Maintenance & system commands from app.js should NOT require file
 assert.strictEqual(testIsFileTool('@agent update'), false, 'update should not be file tool');
 assert.strictEqual(testIsFileTool('@agent updatedb'), false, 'updatedb should not be file tool');
 assert.strictEqual(testIsFileTool('@agent sys-info'), false, 'sys-info should not be file tool');
 assert.strictEqual(testIsFileTool('@agent benchmark'), false, 'benchmark should not be file tool');
 assert.strictEqual(testIsFileTool('@agent db-check'), false, 'db-check should not be file tool');
+assert.strictEqual(testIsFileTool('@agent trending-models'), false, 'trending-models should not be file tool');
+assert.strictEqual(testIsFileTool('@agent audit-menus'), false, 'audit-menus should not be file tool');
 
 // Modality and domain tools SHOULD accept files universally
 assert.strictEqual(testIsFileTool('@agent classify deberta'), true, 'classify should be file tool');
@@ -126,7 +136,7 @@ assert.strictEqual(testIsFileTool('@agent code qwen2.5'), true, 'code should be 
 assert.strictEqual(testIsFileTool('@agent vision moondream'), true, 'vision should be file tool');
 assert.strictEqual(testIsFileTool('@agent audio whisper'), true, 'audio should be file tool');
 assert.strictEqual(testIsFileTool('@agent tabular chronos'), true, 'tabular should be file tool');
-console.log('  ✅ Test 4 Passed: Universal file acceptance correctly classifies file vs system tools.');
+console.log('  ✅ Test 4 Passed: Real app.js isNonFileTool/isFileTool logic correctly classifies file vs system tools.');
 
 // 5. Verify CFP Exam Solver & HITL Workspace
 console.log('\nTest 5: Verifying CFP Exam Solver & Anti-Hallucination instructions...');

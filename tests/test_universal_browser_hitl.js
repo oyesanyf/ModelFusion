@@ -76,7 +76,7 @@ console.log('  ✅ Test 1 Passed: classifyPageArchetype accurately identifies al
 // Test 2: Structured E-Commerce Product Extraction (DOM & Text)
 // =====================================================================
 console.log('Test 2: extractProducts from DOM and plain text with Best Deal detection...');
-const extractProductsMatch = appJs.match(/function extractProducts\(doc,\s*text\)\s*\{([\s\S]*?)\n  \}/);
+const extractProductsMatch = appJs.match(/function extractProducts\(doc,\s*text(?:,\s*goal\s*=\s*[^)]*)?\)\s*\{([\s\S]*?)\n  \}/);
 assert.ok(extractProductsMatch, 'extractProducts must be defined in app.js');
 eval(extractProductsMatch[0]);
 
@@ -327,8 +327,7 @@ console.log('  ✅ Test 6 Passed: Generic HITL gate protects arbitrary sensitive
 console.log('Test 7: Context token budgeting and isolateContext guarantee...');
 // Verify app.js contains the fast structured grounding logic
 assert.ok(
-  appJs.includes('const hasStructuredItems = detectedJobs.length > 0 || detectedExamQuestions.length > 0 || detectedProducts.length > 0 || detectedTickets.length > 0;') ||
-  appJs.includes('const hasStructuredItems = detectedExamQuestions.length > 0 || detectedProducts.length > 0 || detectedTickets.length > 0;'),
+  /const hasStructuredItems\s*=\s*[^;]*detectedExamQuestions\.length\s*>\s*0\s*\|\|\s*detectedProducts\.length\s*>\s*0\s*\|\|\s*detectedTickets\.length\s*>\s*0/.test(appJs),
   'app.js must detect hasStructuredItems to avoid dumping raw DOM text into LLM prompt'
 );
 assert.ok(

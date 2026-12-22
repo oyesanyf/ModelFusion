@@ -45,12 +45,16 @@ const hasBtnWvHomeInControls = /id=["']btn-wv-home["']/i.test(wvControlsMatch[1]
 assert.strictEqual(hasBtnWvHomeInControls, false, 'index.html .wv-controls should not contain btn-wv-home');
 console.log('  ✅ No duplicate #btn-wv-home in .wv-controls');
 
-// 3. Verify floating-return-chat-container is hidden
+// 3. Verify floating-return-chat-container starts hidden cleanly (toggleable, without !important trap)
 const floatingContainerMatch = indexHtmlContent.match(/<div class="floating-return-chat-container"([^>]*)>/i);
 assert.ok(floatingContainerMatch, 'floating-return-chat-container must exist in index.html');
-const hasHiddenStyle = /display:\s*none\s*!important/i.test(floatingContainerMatch[1]) || /hidden/i.test(floatingContainerMatch[1]);
-assert.strictEqual(hasHiddenStyle, true, 'floating-return-chat-container must have display: none !important or hidden');
-console.log('  ✅ .floating-return-chat-container is cleanly hidden');
+const hasImportantTrap = /display:\s*none\s*!important/i.test(floatingContainerMatch[1]);
+assert.strictEqual(hasImportantTrap, false, 'floating-return-chat-container must NOT use display: none !important (breaks JS toggle)');
+const hasHiddenState = /display:\s*none/i.test(floatingContainerMatch[1]) || /\bhidden\b/i.test(floatingContainerMatch[1]);
+assert.strictEqual(hasHiddenState, true, 'floating-return-chat-container must start hidden via toggleable display: none or hidden');
+assert.ok(appJsContent.includes("floatRet.style.display = 'flex'"), 'navigateTo() must reveal floating-return-chat-container HUD with display = flex');
+assert.ok(appJsContent.includes("floatRet.style.display = 'none'"), 'showDashboard() must hide floating-return-chat-container HUD with display = none');
+console.log('  ✅ .floating-return-chat-container starts hidden and is cleanly toggleable via navigateTo()/showDashboard()');
 
 // 4. Verify fallback card structure and retry button
 assert.ok(indexHtmlContent.includes('id="btn-fallback-retry"'), 'index.html must contain #btn-fallback-retry');

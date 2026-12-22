@@ -95,8 +95,10 @@ while ((catBlockMatch = catBlockRegex.exec(indexHtml)) !== null) {
   catIdx++;
 }
 
-assert.strictEqual(totalToolsCount, 131, `Expected exactly 131 tools, found ${totalToolsCount}`);
-console.log(`  ✅ Exactly 131 tool buttons verified with non-empty labels, tags, and actions across all 19 categories!`);
+const uniqueToolIds = new Set(allExtractedTools.map(t => t.toolId).filter(Boolean));
+assert.strictEqual(uniqueToolIds.size, allExtractedTools.length, `Expected zero duplicate data-tool-ids across ${allExtractedTools.length} tools`);
+assert.strictEqual(totalToolsCount, 152, `Expected exactly 152 tools, found ${totalToolsCount}`);
+console.log(`  ✅ Exactly 152 unique tool buttons verified with non-empty labels, tags, and actions across all 19 categories!`);
 
 // =========================================================================
 // TEST 3: Intent Routing & Non-Falling-Through to Default Web Search

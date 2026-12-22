@@ -25,6 +25,7 @@ pub use decision_engine::{
 };
 pub mod tool_help;
 pub use tool_help::{format_tool_help_card, is_help_token, is_known_tool_or_model, is_conversational_prompt};
+pub mod rlm_bridge;
 pub mod gmail_sync;
 
 use anyhow::Result;
@@ -320,10 +321,70 @@ pub struct SystemResourceSummary {
     pub disks: Vec<DiskResourceInfo>,
 }
 
-/// Queries hardware resources (CPU, RAM, GPU VRAM, Disk) using native Rust sysinfo and nvidia-smi / WMI.
+/// Run an external command with a bounded timeout, killing the child if it exceeds the deadline.
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    status.map(|st| std::process::Output {
+        status: st,
+        stdout,
+        stderr,
+    })
+}
+
+/// Queries hardware resources (CPU, RAM, GPU VRAM, Disk) using native Rust sysinfo and bounded nvidia-smi / WMI probes.
 pub fn query_system_resources() -> SystemResourceSummary {
-    let mut sys = sysinfo::System::new_all();
-    sys.refresh_all();
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::new()
+            .with_memory(sysinfo::MemoryRefreshKind::everything())
+            .with_cpu(sysinfo::CpuRefreshKind::new()),
+    );
 
     let total_ram_gb = sys.total_memory() as f64 / 1_073_741_824.0;
     let free_ram_gb = sys.available_memory() as f64 / 1_073_741_824.0;
@@ -342,9 +403,9 @@ pub fn query_system_resources() -> SystemResourceSummary {
     let mut free_vram_mb = 0u64;
     let mut has_gpu = false;
 
-    if let Ok(output) = hidden_std_command("nvidia-smi")
-        .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
-        .output()
+    let mut nvidia_cmd = hidden_std_command("nvidia-smi");
+    nvidia_cmd.args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]);
+    if let Some(output) = run_command_with_timeout(nvidia_cmd, std::time::Duration::from_secs(3))
     {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -358,11 +419,11 @@ pub fn query_system_resources() -> SystemResourceSummary {
         }
     }
 
-    // Windows WMI fallback if nvidia-smi wasn't available
+    // Windows WMI fallback if nvidia-smi wasn't available (bounded 3s timeout)
     if !has_gpu && cfg!(windows) {
-        if let Ok(output) = hidden_std_command("wmic")
-            .args(["path", "win32_videocard", "get", "name"])
-            .output()
+        let mut wmic_cmd = hidden_std_command("wmic");
+        wmic_cmd.args(["path", "win32_videocard", "get", "name"]);
+        if let Some(output) = run_command_with_timeout(wmic_cmd, std::time::Duration::from_secs(3))
         {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4999,6 +5060,33 @@ struct Args {
     pub efficiency_reward: Option<usize>,
 
     // ---------------------------------------------------------
+    // RLM (Recursive Language Model - alexzhang13/rlm) Flags
+    // ---------------------------------------------------------
+    #[arg(long, help = "Execute Recursive Language Model (alexzhang13/rlm) persistent REPL synthesis")]
+    pub rlm: Option<String>,
+
+    #[arg(long, help = "Optional massive file/corpus path loaded into RLM context")]
+    pub rlm_context_file: Option<String>,
+
+    #[arg(long, default_value_t = 2, help = "Maximum recursive sub-call depth for RLM")]
+    pub rlm_max_depth: usize,
+
+    #[arg(long, default_value_t = 15, help = "Maximum REPL loop iterations for RLM")]
+    pub rlm_max_iterations: usize,
+
+    #[arg(long, help = "Root planning model for RLM")]
+    pub rlm_root_model: Option<String>,
+
+    #[arg(long, help = "Sub-query worker model for RLM")]
+    pub rlm_sub_model: Option<String>,
+
+    #[arg(long, default_value = "auto", help = "Sandbox execution mode for RLM: auto, job, or docker")]
+    pub rlm_sandbox: String,
+
+    #[arg(long, help = "Reset persistent workspace REPL state for RLM")]
+    pub rlm_reset: bool,
+
+    // ---------------------------------------------------------
     // Evaluation / Scoring Flags
     // ---------------------------------------------------------
     #[arg(long, help = "Enable response evaluation scoring")]
@@ -7894,6 +7982,35 @@ where
                 }
                 return args;
             }
+            if (sub_clean == "rlm" || sub_clean == "rlm-ide" || sub_clean == "rlm_ide") && !has_combinator {
+                args.remove(1);
+                let is_reset = args.len() > 2 && (args[2].to_lowercase() == "reset" || args[2] == "--reset" || args[2] == "-reset");
+                if is_reset {
+                    args[1] = "--rlm-reset".to_string();
+                    if args.len() > 2 {
+                        args.remove(2);
+                    }
+                    return args;
+                }
+                args[1] = "--rlm".to_string();
+                if args.len() > 2 {
+                    let flag_pos = args[2..].iter().position(|a| a.starts_with("--"));
+                    if let Some(pos) = flag_pos {
+                        if pos > 0 {
+                            let query_tokens = args[2..2 + pos].join(" ");
+                            let remaining_flags = args[2 + pos..].to_vec();
+                            args.truncate(2);
+                            args.push(query_tokens);
+                            args.extend(remaining_flags);
+                        }
+                    } else {
+                        let combined = args[2..].join(" ");
+                        args.truncate(2);
+                        args.push(combined);
+                    }
+                }
+                return args;
+            }
             if (sub_clean == "rl-route" || sub_clean == "rl_route" || sub_clean == "rlroute") && !has_combinator {
                 args.remove(1);
                 args[1] = "--rl-route".to_string();
@@ -8171,6 +8288,32 @@ where
         }
         "browser-extract" => {
             args[1] = "--browser-extract".to_string();
+        }
+        "rlm" | "/rlm" | "@rlm" => {
+            let is_reset = args.len() > 2 && (args[2].to_lowercase() == "reset" || args[2] == "--reset" || args[2] == "-reset");
+            if is_reset {
+                args[1] = "--rlm-reset".to_string();
+                args.remove(2);
+                return args;
+            }
+            args[1] = "--rlm".to_string();
+            if args.len() > 2 {
+                let flag_pos = args[2..].iter().position(|a| a.starts_with("--"));
+                if let Some(pos) = flag_pos {
+                    if pos > 0 {
+                        let query_tokens = args[2..2 + pos].join(" ");
+                        let remaining_flags = args[2 + pos..].to_vec();
+                        args.truncate(2);
+                        args.push(query_tokens);
+                        args.extend(remaining_flags);
+                    }
+                } else {
+                    let combined = args[2..].join(" ");
+                    args.truncate(2);
+                    args.push(combined);
+                }
+            }
+            return args;
         }
         "ide" => {
             args[1] = "--ide".to_string();
@@ -9011,7 +9154,32 @@ where
         while i < args.len() {
             if args[i].starts_with('-') {
                 flag_tokens.push(args[i].clone());
-                if (args[i] == "--choices" || args[i] == "--schema" || args[i] == "--decision-schema") && i + 1 < args.len() {
+                if !args[i].contains('=')
+                    && matches!(
+                        args[i].as_str(),
+                        "--choices"
+                            | "-choices"
+                            | "--schema"
+                            | "--decision-schema"
+                            | "--decision-mode"
+                            | "--decision-engine"
+                            | "--decision-temperature"
+                            | "--model"
+                            | "--db-path"
+                            | "--query"
+                            | "--prompt"
+                            | "--text"
+                            | "--file"
+                            | "--folder"
+                            | "--budget"
+                            | "--selection-strategy"
+                            | "--treatment"
+                            | "--output"
+                            | "--format"
+                    )
+                    && i + 1 < args.len()
+                    && !args[i + 1].starts_with('-')
+                {
                     flag_tokens.push(args[i + 1].clone());
                     i += 1;
                 }
@@ -9710,7 +9878,7 @@ async fn run(args: Args) -> Result<()> {
     handler.ensure_database_exists()?;
 
     if args.mcp {
-        run_mcp_server(args.db_path.clone()).await?;
+        run_mcp_server(handler).await?;
         return Ok(());
     }
 
@@ -10539,6 +10707,136 @@ async fn run(args: Args) -> Result<()> {
             .or(args.text.as_deref());
         let result = run_raptor_pipeline(&args.raptor_mode, target_input);
         println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+
+    // ── Recursive Language Model (RLM - alexzhang13/rlm) CLI Dispatch ──
+    if args.rlm.is_some() || args.rlm_reset {
+        let ws_dir = if let Some(ref folder) = args.folder {
+            std::path::PathBuf::from(folder)
+        } else if let Some(ref file) = args.file {
+            std::path::Path::new(file).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        };
+
+        if args.rlm_reset {
+            let res = rlm_bridge::get_rlm_orchestrator().reset(&ws_dir.to_string_lossy()).await;
+            match res {
+                Ok(_) => println!("🧬 [RLM] Persistent REPL workspace state reset successfully for '{}'", ws_dir.display()),
+                Err(e) => eprintln!("❌ [RLM] Failed to reset REPL state: {}", e),
+            }
+            return Ok(());
+        }
+
+        let raw_rlm_prompt = args.rlm.as_deref().unwrap_or("");
+        let prompt_text = if !raw_rlm_prompt.trim().is_empty() {
+            raw_rlm_prompt.trim().to_string()
+        } else if let Some(ref p) = args.prompt {
+            p.trim().to_string()
+        } else if let Some(ref q) = args.query {
+            q.trim().to_string()
+        } else if let Some(ref t) = args.text {
+            t.trim().to_string()
+        } else {
+            String::new()
+        };
+
+        if prompt_text.is_empty() {
+            println!("🧬 **Recursive Language Model (RLM - alexzhang13/rlm)**\n\nUnbounded-context persistent Python REPL slicing, parallel sub-query deliberation, and safe diff staging without context rot.\n\n**Usage**:\n- `cli.exe --rlm \"Audit and refactor all API endpoints\" --folder .`\n- `cli.exe @agent rlm \"Analyze performance bottlenecks across repository\"`\n- `cli.exe @agent rlm --reset`\n\n*Key Flags*: `--rlm <prompt>`, `--folder <path>`, `--file <path>`, `--rlm-context-file <path>`, `--rlm-max-depth <int>`, `--rlm-max-iterations <int>`, `--rlm-root-model <name>`, `--rlm-sub-model <name>`, `--rlm-sandbox <auto|job|docker>`, `--rlm-reset`.");
+            return Ok(());
+        }
+
+        // Load optional context file
+        let mut context_payload = None;
+        let ctx_file = args.rlm_context_file.as_ref().or(args.file.as_ref());
+        if let Some(target_file) = ctx_file {
+            if let Ok(c) = std::fs::read_to_string(target_file) {
+                context_payload = Some(c);
+            }
+        }
+
+        eprintln!("🧬 [RLM] Initializing synthesis in workspace '{}' (depth={}, max_iters={}, sandbox='{}')...",
+            ws_dir.display(), args.rlm_max_depth, args.rlm_max_iterations, args.rlm_sandbox);
+
+        // Subscribe to live SSE events from daemon
+        let mut event_rx = rlm_bridge::get_rlm_orchestrator().subscribe_events();
+        let event_handle = tokio::spawn(async move {
+            while let Ok(evt) = event_rx.recv().await {
+                let evt_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let msg = evt.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                let step = evt.get("step").and_then(|v| v.as_u64());
+
+                match evt_type {
+                    "step" => {
+                        if let Some(s) = step {
+                            eprintln!("  🔹 [RLM Step {}] {}", s, msg);
+                        } else {
+                            eprintln!("  🔹 [RLM Step] {}", msg);
+                        }
+                    }
+                    "sub_batch" => {
+                        let batch_size = evt.get("batch_size").and_then(|v| v.as_u64()).unwrap_or(1);
+                        eprintln!("  ⚡ [RLM Sub-Batch] Executing {} parallel sub-queries...", batch_size);
+                    }
+                    "staged_patch" => {
+                        let file = evt.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                        eprintln!("  📝 [RLM Staged Patch] Staged change for '{}'", file);
+                    }
+                    _ => {
+                        if !msg.is_empty() {
+                            eprintln!("  [RLM] {}", msg);
+                        }
+                    }
+                }
+            }
+        });
+
+        let req = rlm_bridge::RlmCompleteRequest {
+            prompt: prompt_text,
+            workspace_path: Some(ws_dir.to_string_lossy().to_string()),
+            active_file: args.file.clone(),
+            selection: None,
+            open_buffers: None,
+            git_diff: None,
+            browser_tabs: None,
+            context_payload,
+            max_depth: args.rlm_max_depth,
+            max_iterations: args.rlm_max_iterations,
+            root_model: args.rlm_root_model.clone(),
+            sub_model: args.rlm_sub_model.clone(),
+            sandbox_mode: args.rlm_sandbox.clone(),
+            persistent: true,
+            run_id: None,
+        };
+
+        match rlm_bridge::get_rlm_orchestrator().execute_complete(req).await {
+            Ok(resp) => {
+                event_handle.abort();
+                if let Some(resp_str) = resp.get("response").and_then(|v| v.as_str()) {
+                    println!("\n{}\n", resp_str);
+                } else if let Some(res_str) = resp.as_str() {
+                    println!("\n{}\n", res_str);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                }
+
+                if let Some(staged) = resp.get("staged_patches").and_then(|v| v.as_array()) {
+                    if !staged.is_empty() {
+                        println!("📋 **Staged Patches (Review via /api/rlm/apply-patch or IDE diff editor):**");
+                        for p in staged {
+                            let path = p.get("rel_path").or_else(|| p.get("file")).and_then(|v| v.as_str()).unwrap_or("unknown");
+                            let diff_path = p.get("diff_file").and_then(|v| v.as_str()).unwrap_or("");
+                            println!(" - `{}` (diff: `{}`)", path, diff_path);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                event_handle.abort();
+                eprintln!("❌ [RLM Error] Synthesis failed: {}", e);
+            }
+        }
         return Ok(());
     }
 
@@ -15974,7 +16272,7 @@ async fn discover_active_modelfusion_port(client: &reqwest::Client, preferred_po
             candidates.push(saved);
         }
     }
-    for p in [5000u16, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5050, 5055] {
+    for p in [5000u16, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5055] {
         if !candidates.contains(&p) {
             candidates.push(p);
         }
@@ -16375,9 +16673,9 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
                 );
 
                 // First check if a verified ModelFusion server is already active on any failover port
-                let failover_candidates: [u16; 16] = [
+                let failover_candidates: [u16; 15] = [
                     5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010,
-                    5011, 5012, 5013, 5014, 5050, 5055,
+                    5011, 5012, 5013, 5014, 5055,
                 ];
                 for &cand in &failover_candidates {
                     if cand != port && is_verified_modelfusion_server(&probe_client, cand).await {
@@ -16393,6 +16691,9 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
                     if cand == port {
                         continue;
                     }
+                    if cand == 5005 {
+                        eprintln!("⚠️  Port {} is occupied. Attempting fallback port 5005...", port);
+                    }
                     let cand_addr = format!("{}:{}", host, cand);
                     if let Ok(l) = tokio::net::TcpListener::bind(&cand_addr).await {
                         eprintln!("✅ [SERVER] Port {} is in use by another application; dynamically bound ModelFusion Server to port {}", port, cand);
@@ -16404,27 +16705,31 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
                 if let Some((l, p)) = failover_bound {
                     (l, p)
                 } else {
-                    eprintln!("⚠️  Port 5000 is occupied. Attempting fallback port 5005...");
                     let fallback_port = 5005u16;
-                    let fallback_addr = format!("{}:{}", host, fallback_port);
-                    match tokio::net::TcpListener::bind(&fallback_addr).await {
-                        Ok(l) => {
-                            eprintln!("✅ [SERVER] Successfully bound to fallback port {}", fallback_port);
-                            (l, fallback_port)
+                    let fallback_conflict = reclaim_port(fallback_port);
+                    let mut reclaimed_listener = None;
+                    if let Some((_, ref f_name, _)) = fallback_conflict {
+                        if is_modelfusion_process_name(f_name) {
+                            let fallback_addr = format!("{}:{}", host, fallback_port);
+                            if let Ok(l) = tokio::net::TcpListener::bind(&fallback_addr).await {
+                                eprintln!("✅ [SERVER] Successfully reclaimed and bound to fallback port {}", fallback_port);
+                                reclaimed_listener = Some((l, fallback_port));
+                            }
                         }
-                        Err(e_fallback) => {
-                            let fallback_conflict = reclaim_port(fallback_port);
-                            let (f_name, f_pid, f_path) = if let Some((p, name, path)) = fallback_conflict {
-                                (name, p.to_string(), path)
-                            } else {
-                                ("Unknown".to_string(), "Unknown".to_string(), "Unknown".to_string())
-                            };
-                            eprintln!(
-                                "❌ [PORT CONFLICT ERROR] Fallback port 5005 is also occupied. PID {} (Process: '{}', Path: '{}'). Exiting.",
-                                f_pid, f_name, f_path
-                            );
-                            return Err(e_fallback.into());
-                        }
+                    }
+                    if let Some((l, p)) = reclaimed_listener {
+                        (l, p)
+                    } else {
+                        let (f_name, f_pid, f_path) = if let Some((p, name, path)) = fallback_conflict {
+                            (name, p.to_string(), path)
+                        } else {
+                            ("Unknown".to_string(), "Unknown".to_string(), "Unknown".to_string())
+                        };
+                        eprintln!(
+                            "❌ [PORT CONFLICT ERROR] Fallback port 5005 is also occupied. PID {} (Process: '{}', Path: '{}'). Exiting.",
+                            f_pid, f_name, f_path
+                        );
+                        return Err(e.into());
                     }
                 }
             }
@@ -20949,6 +21254,233 @@ public class ShortcutHelper {
                 return;
             }
 
+            // ── RLM Status Endpoint (/api/rlm/status) ──
+            if request_path == "/api/rlm/status" {
+                let ws_param = raw_request_uri.split('?').nth(1).and_then(|q| {
+                    q.split('&').find_map(|pair| {
+                        let mut kv = pair.split('=');
+                        if kv.next() == Some("workspace") || kv.next() == Some("folder") {
+                            kv.next()
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let status_res = rlm_bridge::get_rlm_orchestrator().status(ws_param).await;
+                let resp_json = match status_res {
+                    Ok(val) => val,
+                    Err(e) => serde_json::json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                    }),
+                };
+                let resp_body = serde_json::to_string(&resp_json).unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RLM Event Stream SSE Endpoint (/api/rlm/events) ──
+            if request_path == "/api/rlm/events" {
+                let mut rx = rlm_bridge::get_rlm_orchestrator().subscribe_events();
+                let headers = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+                if socket.write_all(headers.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = socket.flush().await;
+
+                let _ = socket.write_all(b": connected\n\n").await;
+                let _ = socket.flush().await;
+
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            if socket.write_all(b": keepalive\n\n").await.is_err() {
+                                break;
+                            }
+                            if socket.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        res = rx.recv() => {
+                            match res {
+                                Ok(msg) => {
+                                    let sse_chunk = format!("data: {}\n\n", serde_json::to_string(&msg).unwrap_or_default());
+                                    if socket.write_all(sse_chunk.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    if socket.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            // ── RLM Completion Endpoint (/api/rlm) ──
+            if request_path == "/api/rlm" || request_path == "/rlm" {
+                let prompt = request_json.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                if prompt.is_empty() {
+                    let err_json = serde_json::json!({
+                        "ok": false,
+                        "error": "Field 'prompt' is required in request body"
+                    });
+                    let resp_body = serde_json::to_string(&err_json).unwrap_or_default();
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let req = rlm_bridge::RlmCompleteRequest {
+                    prompt: prompt.to_string(),
+                    workspace_path: request_json.get("workspace_path").or_else(|| request_json.get("folder")).and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    active_file: request_json.get("active_file").or_else(|| request_json.get("file")).and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    selection: request_json.get("selection").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    open_buffers: request_json.get("open_buffers").cloned(),
+                    git_diff: request_json.get("git_diff").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    browser_tabs: request_json.get("browser_tabs").cloned(),
+                    context_payload: request_json.get("context_payload").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    max_depth: request_json.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize,
+                    max_iterations: request_json.get("max_iterations").and_then(|v| v.as_u64()).unwrap_or(15) as usize,
+                    root_model: request_json.get("root_model").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    sub_model: request_json.get("sub_model").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    sandbox_mode: request_json.get("sandbox_mode").and_then(|v| v.as_str()).unwrap_or("auto").to_string(),
+                    persistent: request_json.get("persistent").and_then(|v| v.as_bool()).unwrap_or(true),
+                    run_id: request_json.get("run_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                };
+
+                let result = rlm_bridge::get_rlm_orchestrator().execute_complete(req).await;
+                let (resp_body, status_code, status_text) = match result {
+                    Ok(val) => (serde_json::to_string(&val).unwrap_or_default(), 200, "OK"),
+                    Err(e) => {
+                        let err_json = serde_json::json!({
+                            "ok": false,
+                            "error": e.to_string(),
+                        });
+                        (serde_json::to_string(&err_json).unwrap_or_default(), 500, "Internal Server Error")
+                    }
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_code,
+                    status_text,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RLM Cancel Endpoint (/api/rlm/cancel) ──
+            if request_path == "/api/rlm/cancel" {
+                let ws = request_json.get("workspace_path").or_else(|| request_json.get("folder")).and_then(|v| v.as_str());
+                let run_id = request_json.get("run_id").and_then(|v| v.as_str());
+                let cancel_res = rlm_bridge::get_rlm_orchestrator().cancel(ws, run_id).await;
+                let resp_json = match cancel_res {
+                    Ok(cancelled) => serde_json::json!({ "ok": true, "cancelled": cancelled }),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                };
+                let resp_body = serde_json::to_string(&resp_json).unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RLM Reset Endpoint (/api/rlm/reset) ──
+            if request_path == "/api/rlm/reset" {
+                let ws = request_json.get("workspace_path").or_else(|| request_json.get("folder")).and_then(|v| v.as_str()).unwrap_or(".");
+                let reset_res = rlm_bridge::get_rlm_orchestrator().reset(ws).await;
+                let resp_json = match reset_res {
+                    Ok(reset) => serde_json::json!({ "ok": true, "reset": reset }),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                };
+                let resp_body = serde_json::to_string(&resp_json).unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RLM Apply Staged Patch Endpoint (/api/rlm/apply-patch) ──
+            if request_path == "/api/rlm/apply-patch" {
+                let ws = request_json.get("workspace_path").or_else(|| request_json.get("folder")).and_then(|v| v.as_str()).unwrap_or(".");
+                let rel_path = request_json.get("rel_path").or_else(|| request_json.get("file")).and_then(|v| v.as_str()).unwrap_or("");
+                let candidate_content = request_json.get("candidate_content").or_else(|| request_json.get("content")).and_then(|v| v.as_str()).unwrap_or("");
+                let base_sha256 = request_json.get("base_sha256").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let force = request_json.get("force").and_then(|v| v.as_bool());
+
+                if rel_path.is_empty() {
+                    let err_json = serde_json::json!({ "ok": false, "error": "Field 'rel_path' or 'file' is required" });
+                    let resp_body = serde_json::to_string(&err_json).unwrap_or_default();
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let patch_req = rlm_bridge::StagedPatchRequest {
+                    workspace_path: ws.to_string(),
+                    rel_path: rel_path.to_string(),
+                    candidate_content: candidate_content.to_string(),
+                    base_sha256,
+                    force,
+                };
+
+                let (resp_body, status_code, status_text) = match rlm_bridge::apply_staged_patch(patch_req) {
+                    Ok(applied) => (serde_json::to_string(&applied).unwrap_or_default(), 200, "OK"),
+                    Err(e) => {
+                        let err_msg = e.to_string();
+                        let is_conflict = err_msg.starts_with("Conflict:");
+                        let code = if is_conflict { 409 } else { 400 };
+                        let status = if is_conflict { "Conflict" } else { "Bad Request" };
+                        let err_json = serde_json::json!({ "ok": false, "error": err_msg });
+                        (serde_json::to_string(&err_json).unwrap_or_default(), code, status)
+                    }
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_code,
+                    status_text,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
             // ── Live arXiv Search Endpoint (/api/arxiv) ──
             if request_path == "/api/arxiv" {
                 let (query, max_results) = parse_query_and_limit_from_request(&raw_request_uri, &request_json);
@@ -22630,7 +23162,12 @@ public class ShortcutHelper {
                                          },
 
                                      // ── MCP tools routed through CLI ──
-                                     "quick_answer" => {
+                                         "rlm" => {
+                                             let cmd_args = vec!["--rlm".to_string(), args_owned.clone()];
+                                             let result = run_cli_subcommand(&cmd_args, db_resolved).await;
+                                             (idx, format!("🧬 **Recursive Language Model (RLM)**\n\n{}", result))
+                                         },
+                                         "quick_answer" => {
                                          let question = if args_owned.is_empty() { "Hello".to_string() } else { args_owned.clone() };
                                          let code_payload = resolve_code_for_command(&question, &prompt_for_cmd);
                                          let endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT")
@@ -25977,11 +26514,28 @@ async fn run_cli_subcommand(cmd_args: &[String], db_path: &std::path::Path) -> S
     }
 
     if let Ok(exe_path) = std::env::current_exe() {
-        let output = hidden_tokio_command(exe_path)
-            .args(&args)
+        let mut cmd = hidden_tokio_command(exe_path);
+        cmd.args(&args)
             .env("MODELFUSION_SUBPROCESS", "1")
-            .output()
-            .await;
+            .kill_on_drop(true);
+        let timeout_secs: u64 = std::env::var("MODELFUSION_MCP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(150);
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            cmd.output(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return format!(
+                    "Error: ModelFusion CLI subcommand timed out after {}s (killed child process). Args: {:?}",
+                    timeout_secs, args
+                );
+            }
+        };
 
         match output {
             Ok(out) => {
@@ -26245,11 +26799,9 @@ async fn route_and_execute(
     (result_text, context, arm)
 }
 
-async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
+async fn run_mcp_server(handler: ComprehensiveTaskHandler) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     
-    let handler = ComprehensiveTaskHandler::new(db_path.as_deref())?;
-    handler.ensure_database_exists()?;
     let db_path_resolved = handler.db_path.clone();
 
     let stdin = tokio::io::stdin();
@@ -26302,6 +26854,11 @@ async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
             let arguments = &params["arguments"];
 
             let result_text = match name {
+                "fusion_status" => {
+                    tokio::task::spawn_blocking(generate_fusion_status_report)
+                        .await
+                        .unwrap_or_else(|e| format!("Error generating fusion status: {}", e))
+                }
                 "execute" => {
                     let args_val = arguments["args"].as_array();
                     if let Some(args_arr) = args_val {
@@ -26687,6 +27244,31 @@ async fn run_mcp_server(db_path: Option<String>) -> Result<()> {
                 }
                 "get_ml_analytics" => {
                     handler.handle_ml_analytics().content
+                }
+                "rlm" => {
+                    let prompt = arguments["prompt"].as_str().unwrap_or("").to_string();
+                    let mut cmd_args = vec!["--rlm".to_string(), prompt];
+                    if let Some(folder) = arguments["folder"].as_str() {
+                        cmd_args.push("--folder".to_string());
+                        cmd_args.push(folder.to_string());
+                    }
+                    if let Some(file) = arguments["file"].as_str().or_else(|| arguments["rlm_context_file"].as_str()) {
+                        cmd_args.push("--file".to_string());
+                        cmd_args.push(file.to_string());
+                    }
+                    if let Some(d) = arguments["rlm_max_depth"].as_u64() {
+                        cmd_args.push("--rlm-max-depth".to_string());
+                        cmd_args.push(d.to_string());
+                    }
+                    if let Some(iters) = arguments["rlm_max_iterations"].as_u64() {
+                        cmd_args.push("--rlm-max-iterations".to_string());
+                        cmd_args.push(iters.to_string());
+                    }
+                    if let Some(sandbox) = arguments["rlm_sandbox"].as_str() {
+                        cmd_args.push("--rlm-sandbox".to_string());
+                        cmd_args.push(sandbox.to_string());
+                    }
+                    run_cli_subcommand(&cmd_args, &db_path_resolved).await
                 }
                 "quick_answer" => {
                     let question = arguments["question"].as_str().unwrap_or("").to_string();
@@ -29896,6 +30478,31 @@ public class Pr {
 
         let res_sys = preprocess_cli_args(["cli", "--sys-info"]);
         assert_eq!(res_sys, vec!["cli".to_string(), "--sys-info".to_string()]);
+    }
+
+    #[test]
+    fn test_preprocess_cli_args_decision_mode_space_separated() {
+        use super::preprocess_cli_args;
+        use clap::Parser;
+        let res = preprocess_cli_args([
+            "cli",
+            "--decision",
+            "Which language?",
+            "--choices",
+            "Rust, Go",
+            "--decision-mode",
+            "strands",
+            "--decision-engine",
+            "strands-decider-2b",
+            "--decision-temperature",
+            "0.5",
+        ]);
+        let parsed = super::Args::try_parse_from(&res).expect("Args::try_parse_from should accept space-separated --decision-mode");
+        assert_eq!(parsed.decision.as_deref(), Some("Which language?"));
+        assert_eq!(parsed.choices.as_deref(), Some("Rust, Go"));
+        assert_eq!(parsed.decision_mode, "strands");
+        assert_eq!(parsed.decision_engine, "strands-decider-2b");
+        assert!((parsed.decision_temperature - 0.5).abs() < 1e-9);
     }
 
     #[test]

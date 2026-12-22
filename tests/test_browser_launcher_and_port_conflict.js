@@ -124,10 +124,13 @@ assert(
   'crates/cli/src/main.rs /health endpoint must return \\"version\\":\\"1.0.0\\"'
 );
 
-// Assert run_server checks modelfusion before reusing existing instance
+// Assert run_server strictly verifies ModelFusion service JSON before reusing existing instance
 assert(
-  mainRsContent.includes('text.contains("modelfusion")'),
-  'run_server must verify that the running instance returns "modelfusion" before reusing port'
+  mainRsContent.includes('fn is_verified_modelfusion_server') &&
+    mainRsContent.includes('is_verified_modelfusion_server(&probe_client, port)') &&
+    (mainRsContent.includes('\\"service\\":\\"modelfusion\\"') ||
+      mainRsContent.includes('parsed.get("service").and_then(|s| s.as_str()) == Some("modelfusion")')),
+  'run_server must verify ModelFusion service identity via is_verified_modelfusion_server before reusing port'
 );
 
 // Assert run_server falls back to port 5005 when port 5000 is occupied

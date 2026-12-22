@@ -245,13 +245,17 @@ function buildSimulatedEnvironment(originProtocol = 'http:') {
   }
 
   // Parse all tool items from index.html
-  const toolBtnRegex = /<button\s+[^>]*class="[^"]*(tool-item-btn|tool-command-btn)[^"]*"[^>]*data-cmd="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g;
+  const toolBtnRegex = /<button\s+[^>]*class="[^"]*(tool-item-btn|tool-command-btn)[^"]*"[^>]*>([\s\S]*?)<\/button>/g;
   let toolMatch;
   while ((toolMatch = toolBtnRegex.exec(indexHtmlContent)) !== null) {
+    const tagAttrs = toolMatch[0];
     const btnType = toolMatch[1];
-    const dataCmd = toolMatch[2];
+    const cmdM = tagAttrs.match(/data-cmd="([^"]+)"/);
+    const idM = tagAttrs.match(/data-tool-id="([^"]+)"/);
+    const dataCmd = cmdM ? cmdM[1] : '';
     const toolEl = new MockElement('button', '', `${btnType}`);
     toolEl.setAttribute('data-cmd', dataCmd);
+    if (idM) toolEl.setAttribute('data-tool-id', idM[1]);
     toolButtons.push(toolEl);
     doc.register(toolEl);
   }
@@ -383,8 +387,11 @@ for (let i = 0; i < env.categoryHeaders.length; i++) {
 }
 console.log(`  ✅ All 19 category accordion panels expand and collapse cleanly`);
 
-assert(env.toolButtons.length === 150 || env.toolButtons.length === 151, `Expected 150 or 151 tool items, found ${env.toolButtons.length}`);
-console.log(`  ✅ All ${env.toolButtons.length} tool items confirmed present in DOM`);
+const extractedToolIds = env.toolButtons.map(b => b.getAttribute('data-tool-id')).filter(Boolean);
+assert.strictEqual(new Set(extractedToolIds).size, extractedToolIds.length, 'Zero duplicate data-tool-id attributes allowed');
+assert(env.toolButtons.length >= 152, `Expected at least 152 tool items, found ${env.toolButtons.length}`);
+assert.strictEqual(env.toolButtons.length, 152, `Expected 152 tool items, found ${env.toolButtons.length}`);
+console.log(`  ✅ All ${env.toolButtons.length} unique tool items confirmed present in DOM`);
 
 // ============================================================================
 // PART 5: Origin Resilience (file:// vs http://)

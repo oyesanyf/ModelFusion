@@ -1,10 +1,55 @@
 // HugOS Browser Extension Background Service Worker
 // Manages Side Panel, CDP connection bridging, and ModelFusion IPC
 
-const MODELFUSION_IPC_ENDPOINT = 'http://127.0.0.1:5000';
+const MODELFUSION_DEFAULT_PORT = 5000;
+const MODELFUSION_CANDIDATE_PORTS = [5000, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5055];
 const OLLAMA_ENDPOINT = 'http://127.0.0.1:11434';
 
+let activeIpcPort = MODELFUSION_DEFAULT_PORT;
 let lastHackerOneTabStatus = null;
+
+async function fetchWithShortTimeout(url, options = {}, timeoutMs = 350) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeModelFusionPort(port, timeoutMs = 350) {
+  if (!port || port === 5050) return null; // Exclude Docker Desktop port 5050
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const res = await fetchWithShortTimeout(`${baseUrl}/health`, { method: 'GET' }, timeoutMs);
+    if (!res || !res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (data && typeof data.service === 'string' && data.service.toLowerCase() === 'modelfusion') {
+      return { port, baseUrl };
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function discoverModelFusionIpcEndpoint() {
+  const fastPorts = Array.from(new Set([activeIpcPort, MODELFUSION_DEFAULT_PORT].filter(p => p && p !== 5050)));
+  const fastResults = await Promise.all(fastPorts.map(p => probeModelFusionPort(p, 350)));
+  const fastHit = fastResults.find(Boolean);
+  if (fastHit) {
+    activeIpcPort = fastHit.port;
+    return fastHit.baseUrl;
+  }
+
+  const failoverPorts = MODELFUSION_CANDIDATE_PORTS.filter(p => p !== 5050 && !fastPorts.includes(p));
+  const failoverResults = await Promise.all(failoverPorts.map(p => probeModelFusionPort(p, 350)));
+  const failoverHit = failoverResults.find(Boolean);
+  if (failoverHit) {
+    activeIpcPort = failoverHit.port;
+    return failoverHit.baseUrl;
+  }
+  return null;
+}
 
 function isHackerOneUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return false;
@@ -55,15 +100,26 @@ function relayHackerOneTabStatus(tab) {
   // Relay read-only tab URL/title status to local HugOS Browser UI tabs (never inject into HackerOne tabs).
   try {
     if (chrome.tabs && chrome.tabs.query && chrome.scripting && chrome.scripting.executeScript) {
-      chrome.tabs.query({ url: ['http://127.0.0.1:5000/*', 'http://localhost:5000/*'] }, (uiTabs) => {
-        if (chrome.runtime.lastError || !Array.isArray(uiTabs)) return;
+      chrome.tabs.query({}, (allTabs) => {
+        if (chrome.runtime.lastError || !Array.isArray(allTabs)) return;
+        const uiTabs = allTabs.filter((t) => {
+          if (!t || typeof t.url !== 'string') return false;
+          const u = t.url.toLowerCase();
+          if (u.startsWith('file://') && (u.includes('/browser/ui/index.html') || u.includes('/hugos browser/ui/index.html'))) {
+            return true;
+          }
+          return MODELFUSION_CANDIDATE_PORTS.some(
+            p => u.startsWith(`http://127.0.0.1:${p}/`) || u.startsWith(`http://localhost:${p}/`)
+          );
+        });
         for (const uiTab of uiTabs) {
           if (!uiTab || typeof uiTab.id !== 'number') continue;
           chrome.scripting.executeScript({
             target: { tabId: uiTab.id },
             func: (statusPayload) => {
               try {
-                window.postMessage({ source: 'hugos-extension', ...statusPayload }, window.location.origin);
+                const targetOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : '*';
+                window.postMessage({ source: 'hugos-extension', ...statusPayload }, targetOrigin);
               } catch (_) {}
             },
             args: [payload]
@@ -179,20 +235,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 async function checkModelFusionStatus() {
   try {
-    const res = await fetch(`${OLLAMA_ENDPOINT}/api/tags`, { method: 'GET' });
+    const res = await fetchWithShortTimeout(`${OLLAMA_ENDPOINT}/api/tags`, { method: 'GET' }, 400);
     if (res.ok) {
       const data = await res.json();
       return { online: true, models: (data.models || []).map(m => m.name) };
     }
   } catch (e) {
-    // Fallback probe
+    // Fallback probe via ModelFusion IPC proxy
   }
+  try {
+    const ipcEndpoint = await discoverModelFusionIpcEndpoint();
+    if (ipcEndpoint) {
+      const res = await fetchWithShortTimeout(`${ipcEndpoint}/api/tags`, { method: 'GET' }, 500);
+      if (res.ok) {
+        const data = await res.json();
+        return { online: true, ipcEndpoint, models: (data.models || []).map(m => m.name) };
+      }
+    }
+  } catch (_) {}
   return { online: false, models: [] };
 }
 
 async function executeCliCommand(command) {
   try {
-    const res = await fetch(`${MODELFUSION_IPC_ENDPOINT}/api/cli`, {
+    const ipcEndpoint = await discoverModelFusionIpcEndpoint();
+    if (!ipcEndpoint) {
+      return { error: 'ModelFusion IPC offline across ports 5000..5010, 5055' };
+    }
+    const res = await fetch(`${ipcEndpoint}/api/cli`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ command })

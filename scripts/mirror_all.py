@@ -256,6 +256,36 @@ for c_dst in copilot_dests:
             except Exception as e:
                 print(f"[ERROR COPYING COPILOT EXTENSION] {src_cf} -> {dst_cf}: {e}")
 
+# Mirror rest_rl files (RLM engine & sidecar daemons)
+rest_rl_src_dir = os.path.abspath("IDE/rest_rl")
+rest_rl_dests = [
+    os.path.abspath(r"IDE\VSCode-win32-x64\resources\app\rest_rl"),
+    os.path.join(localappdata, r"HugOS IDE\resources\app\rest_rl"),
+]
+rest_rl_files = [
+    "rlm_engine.py",
+    "rlm_ide_daemon.py",
+    "Dockerfile.rlm",
+    "sandbox.py",
+    "rest_rl_daemon.py",
+]
+
+for r_dst in rest_rl_dests:
+    for rf in rest_rl_files:
+        src_rf = os.path.join(rest_rl_src_dir, rf)
+        dst_rf = os.path.join(r_dst, rf)
+        if os.path.exists(src_rf):
+            try:
+                os.makedirs(os.path.dirname(dst_rf), exist_ok=True)
+                if os.path.exists(dst_rf) and get_sha256(dst_rf) == get_sha256(src_rf):
+                    print(f"[MATCH REST_RL] {dst_rf}")
+                    continue
+                shutil.copy2(src_rf, dst_rf)
+                print(f"[COPIED REST_RL] {src_rf} -> {dst_rf}")
+            except Exception as e:
+                print(f"[ERROR COPYING REST_RL] {src_rf} -> {dst_rf}: {e}")
+
+
 
 
 
