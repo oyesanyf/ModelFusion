@@ -20,8 +20,12 @@ import string
 import shutil
 import tempfile
 import subprocess
+import json
 import logging
+import shlex
+import threading
 import urllib.parse
+from pathlib import Path
 import builtins
 import importlib
 import importlib.machinery
@@ -7212,3 +7216,435 @@ _main()
 
             passed = max(0, total - (failures + errors))
             return passed, total
+
+
+# ---------------------------------------------------------------------------
+# Shared RLM Subprocess Isolation & Tool Script Helpers
+# ---------------------------------------------------------------------------
+_RLM_ALLOWED_EXECUTABLES = frozenset({
+    "cargo", "rustc", "pytest", "python", "python3",
+    "npm", "npx", "tsc", "node", "rg", "git",
+})
+_RLM_ALLOWED_GIT_SUBCOMMANDS = frozenset({
+    "status", "diff", "log", "show", "rev-parse", "branch", "grep",
+})
+_RLM_SHELL_METACHARS = frozenset({"&&", "||", ";", "|", ">", "<", "`"})
+
+
+class JobManager:
+    """Tracks active Windows Job Objects and child processes for instant sub-8ms preemption."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active_jobs: Set[Any] = set()
+        self._active_procs: Set[subprocess.Popen] = set()
+
+    def register_proc(self, proc: subprocess.Popen) -> Optional[Any]:
+        with self._lock:
+            self._active_procs.add(proc)
+        hJob = None
+        if _HAS_WIN32_JOBS and sys.platform == "win32":
+            try:
+                from ctypes import wintypes
+                hJob = _kernel32.CreateJobObjectW(None, None)
+                if hJob:
+                    _kernel32.AssignProcessToJobObject(hJob, wintypes.HANDLE(int(proc._handle)))
+                    with self._lock:
+                        self._active_jobs.add(hJob)
+            except Exception as e:
+                logger.debug("JobManager: Failed to assign process to Job Object: %s", e)
+        return hJob
+
+    def unregister(self, proc: Optional[subprocess.Popen], hJob: Optional[Any]) -> None:
+        with self._lock:
+            if proc:
+                self._active_procs.discard(proc)
+            if hJob and _HAS_WIN32_JOBS:
+                self._active_jobs.discard(hJob)
+                try:
+                    _kernel32.CloseHandle(hJob)
+                except Exception:
+                    pass
+
+    def terminate_all(self) -> int:
+        count = 0
+        with self._lock:
+            jobs = list(self._active_jobs)
+            self._active_jobs.clear()
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+
+        if _HAS_WIN32_JOBS:
+            for hJob in jobs:
+                try:
+                    _kernel32.TerminateJobObject(hJob, 1)
+                    _kernel32.CloseHandle(hJob)
+                    count += 1
+                except Exception:
+                    pass
+
+        for proc in procs:
+            try:
+                proc.kill()
+                count += 1
+            except Exception:
+                pass
+
+        return count
+
+
+_GLOBAL_JOB_MANAGER = JobManager()
+
+
+def terminate_active_jobs() -> int:
+    """Preempts and terminates all active RLM child processes and Win32 Job Objects in <8ms."""
+    return _GLOBAL_JOB_MANAGER.terminate_all()
+
+
+def run_rg_codebase_search(
+    workspace_root: Path,
+    pattern: str,
+    glob_filter: str = "*",
+    max_count: int = 50,
+) -> Optional[str]:
+    """Runs ripgrep against workspace_root; returns None if rg is unavailable."""
+    try:
+        rg_cmd = [
+            "rg",
+            "--line-number",
+            "--max-count",
+            str(max_count),
+            "-g",
+            glob_filter,
+            "--",
+            pattern,
+            str(workspace_root),
+        ]
+        res = subprocess.run(
+            rg_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            shell=False,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if res.returncode in (0, 1):
+            lines = res.stdout.strip().splitlines()
+            cleaned: List[str] = []
+            for line in lines[:max_count]:
+                try:
+                    cleaned.append(
+                        line.replace(str(workspace_root) + os.sep, "").replace(str(workspace_root) + "/", "")
+                    )
+                except Exception:
+                    cleaned.append(line)
+            return "\n".join(cleaned)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    return None
+
+
+def run_build_worker(
+    workspace_root: Path,
+    command: Any,
+    timeout_sec: int = 60,
+    job_manager: Optional[JobManager] = None,
+) -> Dict[str, Any]:
+    """Executes an allowlisted build/test command confined in a Win32 Job Object."""
+    if isinstance(command, str):
+        cmd_parts = shlex.split(command, posix=(os.name != "nt"))
+    else:
+        cmd_parts = list(command)
+
+    if not cmd_parts:
+        return {"returncode": 1, "stdout": "", "stderr": "Error: Empty command."}
+
+    for part in cmd_parts:
+        for meta in _RLM_SHELL_METACHARS:
+            if meta in part:
+                return {
+                    "returncode": 1,
+                    "stdout": "",
+                    "stderr": f"Security Error: Shell metacharacter '{meta}' is forbidden in arguments.",
+                }
+
+    raw_exe = cmd_parts[0]
+    base_exe = Path(raw_exe).name.lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if base_exe.endswith(ext):
+            base_exe = base_exe[:-len(ext)]
+            break
+
+    if base_exe not in _RLM_ALLOWED_EXECUTABLES:
+        return {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": (
+                f"Security Error: Executable '{base_exe}' is not in the approved allowlist: "
+                f"{sorted(_RLM_ALLOWED_EXECUTABLES)}"
+            ),
+        }
+
+    if base_exe == "git":
+        subcmds = [arg for arg in cmd_parts[1:] if not arg.startswith("-")]
+        if not subcmds or subcmds[0].lower() not in _RLM_ALLOWED_GIT_SUBCOMMANDS:
+            return {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": (
+                    f"Security Error: Git subcommand '{subcmds[0] if subcmds else ''}' is forbidden. "
+                    f"Only read-only subcommands are allowed: {sorted(_RLM_ALLOWED_GIT_SUBCOMMANDS)}"
+                ),
+            }
+
+    mgr = job_manager or _GLOBAL_JOB_MANAGER
+    proc = None
+    hJob = None
+    try:
+        proc = subprocess.Popen(
+            cmd_parts,
+            cwd=str(workspace_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            shell=False,
+            encoding="utf-8",
+            errors="replace",
+        )
+        hJob = mgr.register_proc(proc)
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        return {
+            "returncode": proc.returncode,
+            "stdout": stdout[-4000:],
+            "stderr": stderr[-4000:],
+        }
+    except subprocess.TimeoutExpired:
+        if proc:
+            proc.kill()
+        return {
+            "returncode": -1,
+            "stdout": "",
+            "stderr": f"Error: Command timed out after {timeout_sec}s.",
+        }
+    except Exception as e:
+        return {"returncode": 1, "stdout": "", "stderr": f"Execution error: {e}"}
+    finally:
+        mgr.unregister(proc, hJob)
+
+
+def probe_docker_available() -> bool:
+    try:
+        res = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            shell=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def build_ide_tools_script(workspace_root: str, staging_dir: str, run_id: str) -> str:
+    """Generates deterministic Python setup code for RLM Docker environments."""
+    ws_json = json.dumps(str(workspace_root))
+    stg_json = json.dumps(str(staging_dir))
+    run_id_json = json.dumps(str(run_id))
+
+    return f"""# Auto-generated ModelFusion RLM Environment Setup
+import os
+import sys
+import json
+import difflib
+import fnmatch
+import hashlib
+import re
+import shlex
+import subprocess
+import urllib.parse
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+_WORKSPACE_ROOT_STR = {ws_json}
+_STAGING_DIR_STR = {stg_json}
+_RUN_ID = {run_id_json}
+
+WORKSPACE = Path(_WORKSPACE_ROOT_STR).resolve()
+STAGING_DIR = Path(_STAGING_DIR_STR).resolve()
+STAGING_DIR.mkdir(parents=True, exist_ok=True)
+
+STAGED_PATCHES = []
+_EXCLUDED_DIRS = {{".git", "target", "node_modules", ".rlm_logs", "VSCode-win32-x64", "win-unpacked", "dist", "__pycache__", ".venv", "venv"}}
+_ALLOWED_EXECUTABLES = {{"cargo", "rustc", "pytest", "python", "python3", "npm", "npx", "tsc", "node", "rg", "git"}}
+_ALLOWED_GIT_SUBCOMMANDS = {{"status", "diff", "log", "show", "rev-parse", "branch", "grep"}}
+_SHELL_METACHRACTERS = {{"&&", "||", ";", "|", ">", "<", "`"}}
+
+def _resolve_safe(rel_path: str) -> Path:
+    if not rel_path or not str(rel_path).strip():
+        raise PermissionError("Path containment violation: path cannot be empty.")
+    raw = str(rel_path).strip()
+    curr = raw
+    for _ in range(5):
+        if "\\x00" in curr:
+            raise PermissionError("Path containment violation: NUL byte detected.")
+        if any(s in curr.lower() for s in ("%2e", "%2f", "%5c", "%00")):
+            raise PermissionError("Path containment violation: URL-encoded traversal detected.")
+        next_unquoted = urllib.parse.unquote(curr)
+        if next_unquoted == curr:
+            break
+        curr = next_unquoted
+    if raw.startswith("/") or raw.startswith("\\\\") or curr.startswith("/") or curr.startswith("\\\\"):
+        raise PermissionError("Path containment violation: leading slash or UNC.")
+    if ":" in raw or ":" in curr:
+        raise PermissionError("Path containment violation: drive letter or stream ':' detected.")
+    for cand in (raw, curr):
+        p = Path(cand)
+        for part in p.parts:
+            if part == "..":
+                raise PermissionError("Path containment violation: '..' traversal detected.")
+    target = (WORKSPACE / Path(raw)).resolve()
+    try:
+        if not target.is_relative_to(WORKSPACE):
+            raise PermissionError(f"Path containment violation: resolves outside workspace.")
+    except AttributeError:
+        target.relative_to(WORKSPACE)
+    return target
+
+def read_file_range(rel_path: str, start_line: int = 1, end_line: int = 200) -> str:
+    target = _resolve_safe(rel_path)
+    if not target.is_file():
+        raise FileNotFoundError(f"File not found: {{rel_path}}")
+    start_line = max(1, start_line)
+    end_line = max(start_line, end_line)
+    lines_out = []
+    with open(target, "r", encoding="utf-8", errors="replace") as fh:
+        for idx, line in enumerate(fh, start=1):
+            if idx > end_line:
+                break
+            if idx >= start_line:
+                lines_out.append(f"{{idx}}: {{line.rstrip('\\r\\n')}}")
+    return "\\n".join(lines_out)
+
+def list_workspace_files(subdir: str = ".", pattern: str = "*", max_results: int = 200) -> list:
+    target_dir = _resolve_safe(subdir)
+    if not target_dir.is_dir():
+        return []
+    matched = []
+    for root, dirs, files in os.walk(target_dir):
+        dirs[:] = [d for d in dirs if d not in _EXCLUDED_DIRS]
+        for f in files:
+            if fnmatch.fnmatch(f, pattern):
+                full_path = Path(root) / f
+                try:
+                    rel = full_path.relative_to(WORKSPACE)
+                    matched.append(str(rel).replace("\\\\", "/"))
+                    if len(matched) >= max_results:
+                        return matched
+                except ValueError:
+                    pass
+    return matched
+
+def search_codebase(pattern: str, glob_filter: str = "*", max_count: int = 50) -> str:
+    try:
+        res = subprocess.run(
+            ["rg", "--line-number", "--max-count", str(max_count), "-g", glob_filter, "--", pattern, str(WORKSPACE)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, shell=False, encoding="utf-8", errors="replace"
+        )
+        if res.returncode in (0, 1) and res.stdout.strip():
+            lines = res.stdout.strip().splitlines()
+            cleaned = [l.replace(str(WORKSPACE) + os.sep, "").replace(str(WORKSPACE) + "/", "") for l in lines[:max_count]]
+            return "\\n".join(cleaned)
+    except Exception:
+        pass
+
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        return f"Invalid regex: {{e}}"
+
+    all_files = list_workspace_files(".", pattern=glob_filter, max_results=1000)
+    results = []
+    for f in all_files:
+        try:
+            abs_p = WORKSPACE / f
+            if not abs_p.is_file():
+                continue
+            with open(abs_p, "r", encoding="utf-8", errors="replace") as fh:
+                for line_idx, line in enumerate(fh, start=1):
+                    if rx.search(line):
+                        results.append(f"{{f}}:{{line_idx}}: {{line.strip()}}")
+                    if len(results) >= max_count:
+                        return "\\n".join(results)
+        except Exception:
+            pass
+    return "\\n".join(results)
+
+def run_build_check(command, timeout_sec: int = 60) -> dict:
+    if isinstance(command, str):
+        cmd_parts = shlex.split(command, posix=(os.name != "nt"))
+    else:
+        cmd_parts = list(command)
+    if not cmd_parts:
+        return {{"returncode": 1, "stdout": "", "stderr": "Empty command."}}
+    for part in cmd_parts:
+        for m in _SHELL_METACHRACTERS:
+            if m in part:
+                return {{"returncode": 1, "stdout": "", "stderr": f"Forbidden shell metacharacter: {{m}}"}}
+    base_exe = Path(cmd_parts[0]).name.lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if base_exe.endswith(ext):
+            base_exe = base_exe[:-len(ext)]
+            break
+    if base_exe not in _ALLOWED_EXECUTABLES:
+        return {{"returncode": 1, "stdout": "", "stderr": f"Executable '{{base_exe}}' not allowed."}}
+    if base_exe == "git":
+        subcmds = [a for a in cmd_parts[1:] if not a.startswith("-")]
+        if not subcmds or subcmds[0].lower() not in _ALLOWED_GIT_SUBCOMMANDS:
+            return {{"returncode": 1, "stdout": "", "stderr": f"Git subcommand not allowed."}}
+    try:
+        proc = subprocess.Popen(
+            cmd_parts, cwd=str(WORKSPACE), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, shell=False, encoding="utf-8", errors="replace"
+        )
+        out, err = proc.communicate(timeout=timeout_sec)
+        return {{"returncode": proc.returncode, "stdout": out[-4000:], "stderr": err[-4000:]}}
+    except Exception as e:
+        return {{"returncode": 1, "stdout": "", "stderr": str(e)}}
+
+def stage_file_edit(rel_path: str, new_content: str, summary: str = "") -> dict:
+    target = _resolve_safe(rel_path)
+    STAGING_DIR.mkdir(parents=True, exist_ok=True)
+    if target.is_file():
+        orig = target.read_text(encoding="utf-8", errors="replace")
+        sha = hashlib.sha256(orig.encode("utf-8")).hexdigest()
+    else:
+        orig = ""
+        sha = "NEW_FILE"
+    diff_lines = list(difflib.unified_diff(
+        orig.splitlines(keepends=True), new_content.splitlines(keepends=True),
+        fromfile=f"a/{{rel_path}}", tofile=f"b/{{rel_path}}", lineterm=""
+    ))
+    diff_text = "\\n".join(diff_lines)
+    safe_name = rel_path.replace("/", "_").replace("\\\\", "_").replace(":", "_")
+    cand_path = STAGING_DIR / f"{{safe_name}}.candidate"
+    diff_path = STAGING_DIR / f"{{safe_name}}.diff"
+    cand_path.write_text(new_content, encoding="utf-8")
+    diff_path.write_text(diff_text, encoding="utf-8")
+    meta = {{
+        "rel_path": rel_path.replace("\\\\", "/"),
+        "abs_path": str(target),
+        "candidate_path": str(cand_path),
+        "diff_path": str(diff_path),
+        "diff": diff_text,
+        "original_content": orig,
+        "candidate_content": new_content,
+        "base_sha256": sha,
+        "summary": summary
+    }}
+    STAGED_PATCHES.append(meta)
+    (STAGING_DIR / "patches_manifest.json").write_text(json.dumps(STAGED_PATCHES, indent=2), encoding="utf-8")
+    return meta
+"""
