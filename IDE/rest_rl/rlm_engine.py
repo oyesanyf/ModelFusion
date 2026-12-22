@@ -19,6 +19,7 @@ import ast
 import difflib
 import fnmatch
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -878,16 +879,6 @@ _BLOCKED_HTTP_METHODS = frozenset({"TRACE", "TRACK", "CONNECT"})
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "POST"})
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuses HTTP redirects to prevent SSRF redirect bypasses."""
-
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        raise PermissionError(f"HTTP redirect ({code}) blocked by SSRF policy.")
-
-
-_SAFE_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
 def _is_loopback_host(host: str) -> bool:
     h = host.strip().lower().strip("[]")
     if h == "localhost":
@@ -898,21 +889,11 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _get_allowed_remote_hosts() -> Set[str]:
-    hosts = set(_ALLOWED_REMOTE_AUTH_HOSTS)
-    extra = os.getenv("MODELFUSION_ALLOWED_LLM_HOSTS", "")
-    for item in extra.split(","):
-        cleaned = item.strip().lower()
-        if cleaned:
-            hosts.add(cleaned)
-    return hosts
-
-
-def _validate_http_endpoint(url: str, method: str = "GET") -> Tuple[str, str, bool]:
+def _validate_http_endpoint(url: str, method: str = "GET") -> Tuple[str, str, int, str, str, bool]:
     """
     Validates outbound HTTP URL and method against SSRF, private/metadata IPs,
     redirect smuggling, and unsafe TRACE/TRACK methods.
-    Returns (validated_url, host_lower, is_loopback).
+    Returns (validated_url, scheme, port, host_lower, request_target, is_loopback).
     """
     norm_method = method.strip().upper()
     if norm_method in _BLOCKED_HTTP_METHODS or norm_method not in _ALLOWED_HTTP_METHODS:
@@ -934,9 +915,9 @@ def _validate_http_endpoint(url: str, method: str = "GET") -> Tuple[str, str, bo
         raise PermissionError("Missing hostname in endpoint URL.")
     host_lower = hostname.lower()
     is_loopback = _is_loopback_host(host_lower)
+    port = parsed.port or (443 if scheme == "https" else 80)
 
     if not is_loopback:
-        port = parsed.port or (443 if scheme == "https" else 80)
         try:
             addr_infos = socket.getaddrinfo(host_lower, port, type=socket.SOCK_STREAM)
         except OSError as exc:
@@ -961,34 +942,10 @@ def _validate_http_endpoint(url: str, method: str = "GET") -> Tuple[str, str, bo
             ):
                 raise PermissionError(f"SSRF blocked non-public address {ip_obj} for host '{host_lower}'.")
 
-    rebuilt = urllib.parse.urlunparse((scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
-    return rebuilt, host_lower, is_loopback
-
-
-def _build_validated_request(
-    url: str,
-    method: str,
-    data: Optional[bytes] = None,
-    api_key: Optional[str] = None,
-) -> urllib.request.Request:
-    validated_url, host_lower, is_loopback = _validate_http_endpoint(url, method=method)
-    parsed = urllib.parse.urlparse(validated_url)
-    headers: Dict[str, str] = {
-        "Content-Type": "application/json",
-        "User-Agent": "ModelFusion-RLM/1.0",
-    }
-    if api_key:
-        if parsed.scheme == "https" and not is_loopback and host_lower in _get_allowed_remote_hosts():
-            headers["Authorization"] = f"Bearer {api_key}"
-        elif is_loopback:
-            # Never transmit cloud credentials over plaintext HTTP to loopback unless HTTPS
-            if parsed.scheme == "https":
-                headers["Authorization"] = f"Bearer {api_key}"
-        else:
-            raise PermissionError(
-                f"Refusing to attach Authorization credential for unallowlisted or non-HTTPS endpoint '{host_lower}'."
-            )
-    return urllib.request.Request(validated_url, data=data, headers=headers, method=method.strip().upper())
+    path_part = parsed.path or "/"
+    request_target = f"{path_part}?{parsed.query}" if parsed.query else path_part
+    rebuilt = urllib.parse.urlunparse((scheme, parsed.netloc, path_part, "", parsed.query, ""))
+    return rebuilt, scheme, port, host_lower, request_target, is_loopback
 
 
 def _safe_http_request_json(
@@ -998,11 +955,46 @@ def _safe_http_request_json(
     api_key: Optional[str] = None,
     timeout: float = 60.0,
 ) -> Dict[str, Any]:
+    norm_method = method.strip().upper()
+    if norm_method in ("TRACE", "TRACK", "CONNECT") or norm_method not in ("GET", "POST"):
+        raise PermissionError(f"HTTP method '{norm_method}' rejected by endpoint policy.")
+
+    validated_url, scheme, port, host_lower, request_target, is_loopback = _validate_http_endpoint(
+        url, method=norm_method
+    )
     req_data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_obj = _build_validated_request(url, method=method, data=req_data, api_key=api_key)
-    with _SAFE_HTTP_OPENER.open(req_obj, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
-        return json.loads(body)
+    headers: Dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": "ModelFusion-RLM/1.0",
+        "Connection": "close",
+    }
+    if req_data is not None:
+        headers["Content-Length"] = str(len(req_data))
+
+    if api_key:
+        if scheme == "https" and not is_loopback and host_lower in _ALLOWED_REMOTE_AUTH_HOSTS:
+            headers["Authorization"] = f"Bearer {api_key}"
+        elif not is_loopback:
+            raise PermissionError(
+                f"Refusing Authorization injection for unallowlisted or non-HTTPS host '{host_lower}'."
+            )
+
+    if scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host_lower, port=port, timeout=timeout)
+    elif is_loopback:
+        conn = http.client.HTTPConnection(host_lower, port=port, timeout=timeout)
+    else:
+        raise PermissionError(f"Plaintext HTTP forbidden for non-loopback host '{host_lower}'.")
+
+    try:
+        conn.request(norm_method, request_target, body=req_data, headers=headers)
+        resp = conn.getresponse()
+        raw_body = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(validated_url, resp.status, resp.reason or "", resp.headers, None)
+        return json.loads(raw_body)
+    finally:
+        conn.close()
 
 
 def discover_best_ollama_model(base_url: str = "http://127.0.0.1:11434") -> Optional[str]:
@@ -1769,25 +1761,31 @@ class NativeRLMRunner:
                 raise NameError(f"FINAL_VAR: Variable '{var_name}' not defined in REPL scope.")
             raise FinalAnswerException(runner_ref.repl_globals[var_name])
 
+        subcall_lock = threading.Lock()
+
         def _llm_query(prompt: str, model: Optional[str] = None) -> str:
             if runner_ref.cancel_event.is_set():
                 raise InterruptedError("Cancelled by user request.")
             clean_prompt = str(prompt) if not isinstance(prompt, str) else prompt
-            target_model = model or runner_ref.sub_model
+            clean_prompt = clean_prompt.replace("\x00", "")
+            raw_model = model if model is not None else runner_ref.sub_model
+            if not isinstance(raw_model, str) or any(ch in raw_model for ch in ("\r", "\n", "\x00")):
+                raise ValueError("Invalid sub-model identifier.")
             res = call_chat_completions(
                 runner_ref.base_url,
-                target_model,
+                raw_model.strip(),
                 [{"role": "user", "content": clean_prompt}],
                 api_key=runner_ref.api_key,
                 cancel_event=runner_ref.cancel_event,
             )
-            runner_ref.subcall_count += 1
+            with subcall_lock:
+                runner_ref.subcall_count += 1
             return res
 
         def _llm_query_batched(prompts: List[str], max_concurrency: int = 4) -> List[str]:
             if runner_ref.cancel_event.is_set():
                 raise InterruptedError("Cancelled by user request.")
-            prompt_list = [str(p) for p in prompts]
+            prompt_list = [str(p).replace("\x00", "") for p in prompts[:64]]
             concurrency = max(1, min(int(max_concurrency), 8))
             sem = threading.Semaphore(concurrency)
             t0 = time.time()

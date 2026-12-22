@@ -14,6 +14,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -126,6 +127,7 @@ class RLMController:
         )
 
         self._state_lock = threading.Lock()
+        self._task_lock = threading.Lock()
         self.current_run_id: Optional[str] = None
         self.is_running: bool = False
         self.started_at: Optional[float] = None
@@ -178,7 +180,7 @@ class RLMController:
 
         run_id = _sanitize_run_id(params.get("run_id"))
         raw_prompt = params.get("prompt") if params.get("prompt") is not None else params.get("task")
-        prompt = raw_prompt if isinstance(raw_prompt, str) else (str(raw_prompt) if raw_prompt is not None else "")
+        prompt = (raw_prompt if isinstance(raw_prompt, str) else (str(raw_prompt) if raw_prompt is not None else "")).replace("\x00", "")
 
         # Rich IDE / Browser context bundle support
         extra_keys = ("active_file", "selection", "open_buffers", "git_diff", "browser_tabs")
@@ -195,83 +197,84 @@ class RLMController:
             context = params.get("context") or params.get("context_payload") or ""
 
         raw_sys = params.get("custom_system_prompt")
-        custom_system_prompt = raw_sys if isinstance(raw_sys, str) else None
+        custom_system_prompt = raw_sys.replace("\x00", "") if isinstance(raw_sys, str) else None
 
-        # Per-request validated overrides
-        try:
-            if params.get("root_model"):
-                rm = _validate_model_name(params["root_model"], "root_model")
-                self.engine.root_model = rm
-                self.engine.native_runner.root_model = rm
-            if params.get("sub_model"):
-                sm = _validate_model_name(params["sub_model"], "sub_model")
-                self.engine.sub_model = sm
-                self.engine.native_runner.sub_model = sm
-            if params.get("max_iterations") is not None:
-                iters = max(1, min(50, int(params["max_iterations"])))
-                self.engine.native_runner.max_iterations = iters
-            if params.get("sandbox_mode"):
-                mode = str(params["sandbox_mode"]).strip().lower()
-                if mode == "auto":
-                    mode = "job"
-                if mode not in ("job", "docker"):
-                    raise ValueError(f"Unsupported sandbox_mode '{mode}'")
-                self.engine.sandbox_mode = mode
-                self.engine.native_runner.sandbox_mode = mode
-            if "persistent" in params:
-                self.engine.persistent = bool(params["persistent"])
-                self.engine.native_runner.persistent = bool(params["persistent"])
-        except (TypeError, ValueError) as ve:
-            send_rpc({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "ok": False,
-                "error": {"code": -32602, "message": f"Invalid params: {ve}"},
-            })
-            return
+        with self._task_lock:
+            # Per-request validated overrides
+            try:
+                if params.get("root_model"):
+                    rm = _validate_model_name(params["root_model"], "root_model")
+                    self.engine.root_model = rm
+                    self.engine.native_runner.root_model = rm
+                if params.get("sub_model"):
+                    sm = _validate_model_name(params["sub_model"], "sub_model")
+                    self.engine.sub_model = sm
+                    self.engine.native_runner.sub_model = sm
+                if params.get("max_iterations") is not None:
+                    iters = max(1, min(50, int(params["max_iterations"])))
+                    self.engine.native_runner.max_iterations = iters
+                if params.get("sandbox_mode"):
+                    mode = str(params["sandbox_mode"]).strip().lower()
+                    if mode == "auto":
+                        mode = "job"
+                    if mode not in ("job", "docker"):
+                        raise ValueError(f"Unsupported sandbox_mode '{mode}'")
+                    self.engine.sandbox_mode = mode
+                    self.engine.native_runner.sandbox_mode = mode
+                if "persistent" in params:
+                    self.engine.persistent = bool(params["persistent"])
+                    self.engine.native_runner.persistent = bool(params["persistent"])
+            except (TypeError, ValueError) as ve:
+                send_rpc({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "ok": False,
+                    "error": {"code": -32602, "message": f"Invalid params: {ve}"},
+                })
+                return
 
-        with self._state_lock:
-            self.is_running = True
-            self.current_run_id = run_id
-            self.started_at = time.time()
-
-        # Wire live event callback to stream rlm/event notifications
-        def on_event(ev: Dict[str, Any]) -> None:
-            send_rpc({
-                "jsonrpc": "2.0",
-                "method": "rlm/event",
-                "params": ev,
-            })
-
-        try:
-            result = self.engine.complete(
-                task_prompt=prompt,
-                context_payload=context,
-                run_id=run_id,
-                custom_system_prompt=custom_system_prompt,
-                event_callback=on_event,
-            )
-            send_rpc({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "ok": True,
-                "result": result,
-            })
-        except Exception as e:
-            logger.exception("Task execution failed: %s", e)
-            send_rpc({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "ok": False,
-                "error": {
-                    "code": -32603,
-                    "message": f"Internal error during execution: {e}",
-                },
-            })
-        finally:
             with self._state_lock:
-                self.is_running = False
-                self.current_run_id = None
+                self.is_running = True
+                self.current_run_id = run_id
+                self.started_at = time.time()
+
+            # Wire live event callback to stream rlm/event notifications
+            def on_event(ev: Dict[str, Any]) -> None:
+                send_rpc({
+                    "jsonrpc": "2.0",
+                    "method": "rlm/event",
+                    "params": ev,
+                })
+
+            try:
+                result = self.engine.complete(
+                    task_prompt=prompt,
+                    context_payload=context,
+                    run_id=run_id,
+                    custom_system_prompt=custom_system_prompt,
+                    event_callback=on_event,
+                )
+                send_rpc({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "ok": True,
+                    "result": result,
+                })
+            except Exception as e:
+                logger.exception("Task execution failed: %s", e)
+                send_rpc({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "ok": False,
+                    "error": {
+                        "code": -32603,
+                        "message": f"Internal error during execution: {e}",
+                    },
+                })
+            finally:
+                with self._state_lock:
+                    self.is_running = False
+                    self.current_run_id = None
 
 
 def run_daemon(controller: RLMController) -> None:
@@ -433,14 +436,13 @@ def main() -> None:
     try:
         _rpc_fd = os.dup(sys.stdout.fileno())
         _rpc_out = os.fdopen(_rpc_fd, "w", encoding="utf-8", buffering=1)
-        # Redirect sys.stdout to sys.stderr to protect JSON-RPC framing
-        sys.stdout = sys.stderr
     except Exception as e:
         logger.warning("Could not dup stdout (%s); using default stdout", e)
         _rpc_out = sys.stdout
 
     logger.info("RLM IDE Daemon online for workspace: %s (PID %d)", ws_path, os.getpid())
-    run_daemon(controller)
+    with contextlib.redirect_stdout(sys.stderr):
+        run_daemon(controller)
 
 
 if __name__ == "__main__":
