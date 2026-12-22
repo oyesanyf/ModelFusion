@@ -188,7 +188,8 @@ def test_codebase_static_guardrails():
     """Scans all source files to ensure no forbidden registry manipulation calls exist."""
     print("\n=== [2/3] Scanning Codebase for Forbidden Environment Mutations ===")
 
-    target_extensions = {".rs", ".py", ".js", ".ps1", ".bat"}
+    import re
+    target_extensions = {".rs", ".py", ".js", ".ps1", ".bat", ".vbs"}
     ignore_dirs = {".git", "target", "node_modules", "dist", ".history", "reports", "backups", "VSCode-win32-x64", "win-unpacked"}
     ignore_files = {"test_no_env_variable_tampering.py"}
 
@@ -215,21 +216,42 @@ def test_codebase_static_guardrails():
             try:
                 with open(filepath, "r", encoding="utf-8", errors="ignore") as fh:
                     for line_no, line in enumerate(fh, start=1):
-                        # Allow test assertions checking that HKCU\Environment was NOT modified
-                        if "assert_ne!" in line and "HKCU" in line:
+                        stripped = line.strip()
+                        low = line.lower()
+
+                        # Allow test assertions checking that HKCU\Environment / HKLM was NOT modified
+                        if "assert_ne!" in line and ("HKCU" in line or "HKLM" in line):
                             continue
-                        if "Get-ItemProperty" in line and "assert" in line.lower():
+                        if "Get-ItemProperty" in line and "assert" in low:
                             continue
                         if "Remove-ItemProperty" in line:
                             continue
 
-                        # Check for forbidden patterns
-                        if "HKCU\\Environment" in line and ("add" in line or "REG_" in line or "Set" in line):
-                            violations.append((relpath, line_no, line.strip()))
-                        elif "SetEnvironmentVariable" in line and ("'User'" in line or '"User"' in line):
-                            # Allow pure informational comments or prompt text if any
-                            if not line.strip().startswith("//") and not line.strip().startswith("#"):
-                                violations.append((relpath, line_no, line.strip()))
+                        is_comment = (
+                            stripped.startswith("//")
+                            or stripped.startswith("#")
+                            or (ext == ".vbs" and stripped.startswith("'"))
+                            or (ext == ".bat" and (stripped.lower().startswith("rem ") or stripped.startswith("::")))
+                        )
+                        if is_comment:
+                            continue
+
+                        # Check for forbidden registry environment patterns (HKCU\Environment and HKLM Session Manager\Environment)
+                        touches_env_reg = (
+                            "hkcu\\environment" in low
+                            or "hklm\\system\\currentcontrolset\\control\\session manager\\environment" in low
+                            or "hkey_current_user\\environment" in low
+                            or "hkey_local_machine\\system\\currentcontrolset\\control\\session manager\\environment" in low
+                        )
+                        if touches_env_reg and any(op in low for op in ("add", "reg_", "set", "regwrite", "regdelete")):
+                            violations.append((relpath, line_no, stripped))
+                        elif "setenvironmentvariable" in low and any(scope in low for scope in ("'user'", '"user"', "'machine'", '"machine"')):
+                            violations.append((relpath, line_no, stripped))
+                        elif re.search(r'(?:^|[;&|\s"\'])setx(?:\.exe)?\b', low):
+                            # Ignore test/scanner regex/literal assertions checking against setx
+                            is_test_regex_literal = relpath.startswith("tests" + os.sep) and ("r'setx" in low or 'r"setx' in low)
+                            if not is_test_regex_literal and "assert" not in low and "forbidden" not in low and "never " not in low:
+                                violations.append((relpath, line_no, stripped))
             except Exception as e:
                 print(f"  [WARN] Failed to read {relpath}: {e}")
 

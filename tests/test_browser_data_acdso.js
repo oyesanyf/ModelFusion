@@ -53,7 +53,7 @@ assert.ok(btnFull.includes('ACDSO: Automated Causal Decision Science Optimizatio
 console.log('  ✓ tool_acdso title contains full descriptive title');
 
 // =========================================================================
-// TEST 2: Strict Alphabetical Ordering of All 6 Tools in Category
+// TEST 2: Strict Alphabetical Ordering of All 7 Tools in Category
 // =========================================================================
 console.log('\n--- Test 2: Strict Alphabetical Order of Tools in Data Category ---');
 
@@ -64,13 +64,15 @@ while ((lMatch = labelRegex.exec(catContent)) !== null) {
   toolLabels.push(lMatch[1].replace(/&amp;/g, '&').trim());
 }
 
-assert.strictEqual(toolLabels.length, 6, `Expected exactly 6 tools in Data & Spreadsheets, found ${toolLabels.length}`);
+assert.strictEqual(toolLabels.length, 7, `Expected exactly 7 tools in Data & Spreadsheets, found ${toolLabels.length}`);
+assert.ok(catContent.includes('data-tool-id="tool_goose_tabular"'), 'Data & Spreadsheets must contain tool_goose_tabular');
 
 const expectedLabels = [
   'ACDSO AutoML',
   'Data Insights',
   'Data Science Flow',
   'Decision Optimizer',
+  'Goose Tabular Data SQL Agent',
   'Predict Outcome',
   'Time-Series Forecast'
 ];
@@ -79,7 +81,7 @@ assert.deepStrictEqual(toolLabels, expectedLabels, `Tool labels do not match exp
 
 const sortedCopy = [...toolLabels].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 assert.deepStrictEqual(toolLabels, sortedCopy, 'Tools are not alphabetically sorted A-Z');
-console.log('  ✓ All 6 items in Data & Spreadsheets are strictly sorted alphabetically:');
+console.log('  ✓ All 7 items in Data & Spreadsheets are strictly sorted alphabetically:');
 toolLabels.forEach((l, idx) => console.log(`     ${idx + 1}. ${l}`));
 
 // =========================================================================

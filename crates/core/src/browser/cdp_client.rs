@@ -468,6 +468,7 @@ impl CdpClient {
     }
 
     /// Decodes a server-to-client RFC-6455 unmasked text frame.
+    #[allow(dead_code)]
     fn try_decode_ws_text_frame(buffer: &mut Vec<u8>) -> Option<String> {
         let (_fin, opcode, payload) = Self::try_decode_ws_frame(buffer)?;
         if opcode == 1 {

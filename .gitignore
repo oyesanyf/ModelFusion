@@ -43,3 +43,5 @@ __pycache__/
 IDE/HugOS.msi
 IDE/cli.exe
 browser/dist/
+.rlm_logs/
+mcp/bin/db/

@@ -683,7 +683,7 @@ mod tests {
             // 2. Bare filename resolution
             let res_bare = detect_watermark_input("AI-Application-Security-Resume-2026C.pdf");
             assert!(res_bare.is_ok(), "Bare filename detection should succeed: {:?}", res_bare.err());
-            if let Ok(WatermarkReport::Text { target, result }) = res_bare {
+            if let Ok(WatermarkReport::Text { target: _, result }) = res_bare {
                 assert!(result.total_evaluated > 100, "Should evaluate resume document tokens, got {}", result.total_evaluated);
             }
         }

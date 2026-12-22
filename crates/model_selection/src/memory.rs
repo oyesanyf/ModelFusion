@@ -147,8 +147,11 @@ impl SystemMemory {
 
     /// Dynamically detect current runtime system resources (probed live without caching).
     pub fn detect_live() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        let sys = System::new_with_specifics(
+            sysinfo::RefreshKind::new()
+                .with_memory(sysinfo::MemoryRefreshKind::everything())
+                .with_cpu(sysinfo::CpuRefreshKind::new()),
+        );
 
         let total_ram_gb = sys.total_memory() as f64 / 1_073_741_824.0;
         let free_ram_gb = sys.available_memory() as f64 / 1_073_741_824.0;
@@ -682,14 +685,71 @@ pub fn evaluate_hardware_suitability(
     }
 }
 
-/// Detect GPU name and VRAM via nvidia-smi.
+/// Run an external command with a bounded timeout, killing the child if it exceeds the deadline.
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    status.map(|st| std::process::Output {
+        status: st,
+        stdout,
+        stderr,
+    })
+}
+
+/// Detect GPU name and VRAM via nvidia-smi with a bounded 3s timeout.
 fn detect_gpu() -> (Option<String>, f64, f64) {
-    let output = create_hidden_command("nvidia-smi")
-        .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
-        .output();
+    let mut cmd = create_hidden_command("nvidia-smi");
+    cmd.args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]);
+    let output = run_command_with_timeout(cmd, std::time::Duration::from_secs(3));
 
     match output {
-        Ok(o) if o.status.success() => {
+        Some(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);
             let line = text.trim();
             let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();

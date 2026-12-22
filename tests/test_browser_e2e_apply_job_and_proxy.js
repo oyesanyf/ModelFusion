@@ -15,11 +15,16 @@
 
 const http = require('http');
 const https = require('https');
-const { spawn } = require('child_process');
+const net = require('net');
+const { spawn, execFileSync } = require('child_process');
+const { pathToFileURL } = require('url');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const assert = require('assert');
+
+const indexHtmlPath = path.resolve(__dirname, '../browser/ui/index.html');
+const indexFileUrl = pathToFileURL(indexHtmlPath).href;
 
 console.log('===============================================================');
 console.log('🧪 Starting Real Browser E2E Job Application & Proxy Test Suite');
@@ -41,15 +46,77 @@ async function fetchHttp(url, options = {}) {
   };
 }
 
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', () => resolve(false));
+    srv.listen(port, '127.0.0.1', () => {
+      srv.close(() => resolve(true));
+    });
+  });
+}
+
+function getEphemeralPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function killProcessTree(proc) {
+  if (!proc || !proc.pid) return;
+  try {
+    if (proc.stderr) proc.stderr.destroy();
+    if (proc.stdout) proc.stdout.destroy();
+    if (proc.stdin) proc.stdin.destroy();
+  } catch (_) {}
+  try {
+    if (process.platform === 'win32') {
+      execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5000 });
+    } else {
+      proc.kill('SIGKILL');
+    }
+  } catch (_) {
+    try { proc.kill(); } catch (_) {}
+  }
+}
+
 function findBrowserBinary() {
+  const localAppData = process.env.LOCALAPPDATA || '';
   const candidates = [
+    path.resolve(__dirname, '../browser/Chromium-win32-x64/chrome.exe'),
+  ];
+
+  const pwDir = path.join(localAppData, 'ms-playwright');
+  if (fs.existsSync(pwDir)) {
+    try {
+      const entries = fs.readdirSync(pwDir).sort().reverse();
+      for (const entry of entries) {
+        if (entry.startsWith('chromium-')) {
+          candidates.push(path.join(pwDir, entry, 'chrome-win64', 'chrome.exe'));
+          candidates.push(path.join(pwDir, entry, 'chrome-win', 'chrome.exe'));
+        } else if (entry.startsWith('chromium_headless_shell-')) {
+          candidates.push(path.join(pwDir, entry, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'));
+        }
+      }
+    } catch (_) {}
+  }
+
+  candidates.push(
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    path.resolve(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
-    path.resolve(process.env.LOCALAPPDATA || '', 'Microsoft\\Edge\\Application\\msedge.exe')
-  ];
+    path.resolve(localAppData, 'Google\\Chrome\\Application\\chrome.exe'),
+    path.resolve(localAppData, 'Microsoft\\Edge\\Application\\msedge.exe')
+  );
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (c && fs.existsSync(c)) return c;
   }
   return null;
 }
@@ -115,68 +182,102 @@ async function sleep(ms) {
 async function runSuite() {
   let masterServerProcess = null;
   let browserProcess = null;
+  let tempProfileDir = null;
   let cdp = null;
 
   try {
     // -------------------------------------------------------------
-    // STEP 1: Verify / Launch Master Server on Port 5000
+    // STEP 1: Verify / Launch Master Server via Dynamic Port Discovery
     // -------------------------------------------------------------
-    console.log('--- Step 1: Probing Master Server (:5000 /health) ---');
+    console.log('--- Step 1: Dynamic Master Server Discovery (/health) ---');
+    const candidatePorts = [5000, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5055];
+    let serverPort = null;
     let isServerUp = false;
-    try {
-      const healthRes = await fetchHttp('http://127.0.0.1:5000/health', { timeout: 1500 });
-      if (healthRes.statusCode === 200) {
-        console.log('  ✅ Master Server is already online on port 5000.');
-        isServerUp = true;
-      }
-    } catch (_) {}
 
-    if (!isServerUp) {
-      console.log('  ⏳ Starting Master Server on port 5000...');
-      const cliBin = [
-        path.resolve(__dirname, '../target/release/cli.exe'),
-        path.resolve(__dirname, '../browser/bin/clibrowser.exe'),
-        path.resolve(__dirname, '../IDE/bin/cliide.exe')
-      ].find(p => fs.existsSync(p));
-
-      assert(cliBin, 'FAIL: Could not locate cli.exe / clibrowser.exe binary');
-      console.log(`  Spawning: ${cliBin} --server --port 5000`);
-      masterServerProcess = spawn(cliBin, ['--server', '--port', '5000'], {
-        cwd: path.resolve(__dirname, '..'),
-        stdio: 'ignore'
-      });
-
-      // Poll until healthy
-      for (let attempt = 1; attempt <= 20; attempt++) {
-        await sleep(500);
-        try {
-          const res = await fetchHttp('http://127.0.0.1:5000/health', { timeout: 1000 });
-          if (res.statusCode === 200) {
-            console.log(`  ✅ Master Server became healthy on attempt ${attempt} (200 OK)!`);
+    for (const port of candidatePorts) {
+      try {
+        const healthRes = await fetchHttp(`http://127.0.0.1:${port}/health`, { timeout: 600 });
+        if (healthRes.statusCode === 200) {
+          let data = null;
+          try { data = JSON.parse(healthRes.body); } catch (_) {}
+          if (data && data.service === 'modelfusion') {
+            console.log(`  ✅ Master Server is already online on port ${port}.`);
+            serverPort = port;
             isServerUp = true;
             break;
           }
-        } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    if (!isServerUp) {
+      for (const port of candidatePorts) {
+        if (await isPortFree(port)) {
+          serverPort = port;
+          break;
+        }
+      }
+      assert(serverPort !== null, 'FAIL: No free port found in ModelFusion candidate ports');
+      console.log(`  ⏳ Starting Master Server on port ${serverPort}...`);
+      // Browser Execution Law: prefer signed dedicated browser/bin/clibrowser.exe first (avoids SAC 4551 on unsigned target/release/cli.exe)
+      const cliCandidates = [
+        path.resolve(__dirname, '../browser/bin/clibrowser.exe'),
+        path.resolve(__dirname, '../IDE/bin/cliide.exe'),
+        path.resolve(__dirname, '../target/release/cli.exe')
+      ].filter(p => fs.existsSync(p));
+
+      assert(cliCandidates.length > 0, 'FAIL: Could not locate clibrowser.exe / cliide.exe / cli.exe binary');
+
+      for (const cliBin of cliCandidates) {
+        console.log(`  Spawning: ${cliBin} --server --port ${serverPort}`);
+        let spawnFailed = false;
+        const proc = spawn(cliBin, ['--server', '--port', String(serverPort)], {
+          cwd: path.resolve(__dirname, '..'),
+          stdio: 'ignore'
+        });
+        proc.on('error', () => { spawnFailed = true; });
+        masterServerProcess = proc;
+
+        // Poll until healthy
+        for (let attempt = 1; attempt <= 20; attempt++) {
+          if (spawnFailed || proc.exitCode !== null) break;
+          await sleep(500);
+          try {
+            const res = await fetchHttp(`http://127.0.0.1:${serverPort}/health`, { timeout: 1000 });
+            if (res.statusCode === 200) {
+              const data = JSON.parse(res.body);
+              if (data && data.service === 'modelfusion') {
+                console.log(`  ✅ Master Server became healthy on port ${serverPort} (attempt ${attempt}, 200 OK)!`);
+                isServerUp = true;
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+        if (isServerUp) break;
+        killProcessTree(proc);
+        masterServerProcess = null;
       }
     }
-    assert(isServerUp, 'FAIL: Master Server failed to start on port 5000');
+    assert(isServerUp && serverPort !== null, 'FAIL: Master Server failed to start');
+    const baseServerUrl = `http://127.0.0.1:${serverPort}`;
 
     // -------------------------------------------------------------
     // STEP 2: Verify Master Server Endpoints (/api/proxy & /api/hf/...)
     // -------------------------------------------------------------
     console.log('\n--- Step 2: Testing Master Server Proxy & HF Live Sync Endpoints ---');
     const indeedJobUrl = 'https://www.indeed.com/jobs?q=Software+Engineer';
-    const proxyUrl = `http://127.0.0.1:5000/api/proxy?url=${encodeURIComponent(indeedJobUrl)}`;
+    const proxyUrl = `${baseServerUrl}/api/proxy?url=${encodeURIComponent(indeedJobUrl)}`;
     console.log(`  Fetching proxy: ${proxyUrl}`);
     const proxyRes = await fetchHttp(proxyUrl, { timeout: 10000 });
     assert.strictEqual(proxyRes.statusCode, 200, `FAIL: Proxy endpoint returned status ${proxyRes.statusCode}`);
     assert(proxyRes.body.length > 50, 'FAIL: Proxy body is empty');
     assert(!proxyRes.body.includes('Offline (Port 5000 not responding)'), 'FAIL: Proxy returned offline placeholder');
-    console.log(`  ✅ Port 5000 /api/proxy returned 200 OK (${proxyRes.body.length} bytes proxied successfully)`);
+    console.log(`  ✅ Port ${serverPort} /api/proxy returned 200 OK (${proxyRes.body.length} bytes proxied successfully)`);
 
     // Verify /api/hf/sync-models
     console.log('  Testing /api/hf/sync-models?repo=Qwen/Qwen2.5-Coder-32B-Instruct...');
-    const syncRes = await fetchHttp('http://127.0.0.1:5000/api/hf/sync-models?repo=Qwen/Qwen2.5-Coder-32B-Instruct', { timeout: 30000 });
+    const syncRes = await fetchHttp(`${baseServerUrl}/api/hf/sync-models?repo=Qwen/Qwen2.5-Coder-32B-Instruct`, { timeout: 30000 });
     assert.strictEqual(syncRes.statusCode, 200, `FAIL: /api/hf/sync-models returned status ${syncRes.statusCode}`);
     const syncData = JSON.parse(syncRes.body);
     assert.strictEqual(syncData.status, 'ok', 'FAIL: /api/hf/sync-models status must be ok');
@@ -184,7 +285,7 @@ async function runSuite() {
 
     // Verify /api/hf/model-status
     console.log('  Testing /api/hf/model-status?repo=Qwen/Qwen2.5-Coder-32B-Instruct...');
-    const statusRes = await fetchHttp('http://127.0.0.1:5000/api/hf/model-status?repo=Qwen/Qwen2.5-Coder-32B-Instruct', { timeout: 30000 });
+    const statusRes = await fetchHttp(`${baseServerUrl}/api/hf/model-status?repo=Qwen/Qwen2.5-Coder-32B-Instruct`, { timeout: 30000 });
     assert.strictEqual(statusRes.statusCode, 200, `FAIL: /api/hf/model-status returned status ${statusRes.statusCode}`);
     const statusData = JSON.parse(statusRes.body);
     assert.strictEqual(statusData.status, 'ok', 'FAIL: /api/hf/model-status status must be ok');
@@ -193,41 +294,52 @@ async function runSuite() {
     // -------------------------------------------------------------
     // STEP 3: Launch Headless Browser via Chrome DevTools Protocol
     // -------------------------------------------------------------
-    console.log('\n--- Step 3: Launching Real Headless Browser with CDP ---');
+    console.log('\n--- Step 3: Launching Real Headless Browser with CDP (file:// protocol) ---');
     const browserBin = findBrowserBinary();
     assert(browserBin, 'FAIL: Could not locate Chrome or Edge executable on this system');
     console.log(`  Found browser: ${browserBin}`);
 
-    const cdpPort = 9222;
-    const tempProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hugos-browser-e2e-'));
+    const cdpPort = await getEphemeralPort();
+    tempProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hugos-browser-e2e-'));
 
     browserProcess = spawn(browserBin, [
       '--headless=new',
       `--remote-debugging-port=${cdpPort}`,
+      '--remote-allow-origins=*',
+      '--allow-file-access-from-files',
       '--disable-gpu',
       '--no-first-run',
       '--no-default-browser-check',
       `--user-data-dir=${tempProfileDir}`,
-      'http://127.0.0.1:5000/index.html'
-    ], { stdio: 'ignore' });
+      indexFileUrl
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
-    // Wait for CDP /json/list endpoint
+    let browserStderr = '';
+    browserProcess.stderr.on('data', (chunk) => {
+      browserStderr += chunk.toString('utf8');
+    });
+
+    // Wait for CDP /json/list endpoint (up to 45s)
     let wsUrl = null;
-    for (let i = 0; i < 30; i++) {
-      await sleep(300);
+    const cdpDeadline = Date.now() + 45000;
+    while (Date.now() < cdpDeadline) {
+      if (browserProcess.exitCode !== null) {
+        throw new Error(`Headless browser exited early (code=${browserProcess.exitCode}): ${browserStderr.slice(0, 400)}`);
+      }
+      await sleep(250);
       try {
         const jsonRes = await fetchHttp(`http://127.0.0.1:${cdpPort}/json/list`, { timeout: 1000 });
         if (jsonRes.statusCode === 200) {
           const targets = JSON.parse(jsonRes.body);
           console.log('  CDP targets:', targets.map(t => ({ title: t.title, url: t.url, type: t.type })));
-          const pageTarget = targets.find(t => (t.url.includes('index.html') || t.url.includes('5000')) && !t.url.includes('/api/proxy')) ||
+          const pageTarget = targets.find(t => t.url.includes('index.html') && !t.url.includes('/api/proxy')) ||
                              targets.find(t => t.type === 'page') || targets[0];
-          wsUrl = pageTarget.webSocketDebuggerUrl;
+          wsUrl = pageTarget && pageTarget.webSocketDebuggerUrl;
           if (wsUrl) break;
         }
       } catch (_) {}
     }
-    assert(wsUrl, 'FAIL: Could not obtain CDP webSocketDebuggerUrl from headless browser');
+    assert(wsUrl, `FAIL: Could not obtain CDP webSocketDebuggerUrl from headless browser (stderr: ${browserStderr.slice(0, 400)})`);
     console.log(`  ✅ Headless browser active. CDP WebSocket: ${wsUrl}`);
 
     cdp = new CdpClient(wsUrl);
@@ -237,12 +349,12 @@ async function runSuite() {
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
-    // Explicitly navigate to HugOS Browser UI
-    console.log('  Navigating to http://127.0.0.1:5000/index.html...');
-    await cdp.send('Page.navigate', { url: 'http://127.0.0.1:5000/index.html' });
-    await sleep(1200);
+    // Explicitly navigate to HugOS Browser UI over file:// protocol (matching hugos-browser.bat/vbs)
+    console.log(`  Navigating to ${indexFileUrl}...`);
+    await cdp.send('Page.navigate', { url: indexFileUrl });
+    await sleep(1000);
 
-    // Wait for document ready
+    // Wait for document ready and dynamic IPC discovery
     let isDocReady = false;
     for (let i = 0; i < 20; i++) {
       const readyState = await cdp.eval('document.readyState');
@@ -255,18 +367,26 @@ async function runSuite() {
     assert(isDocReady, 'FAIL: HugOS Browser UI failed to reach interactive state');
     console.log('  ✅ HugOS Browser UI DOM loaded (document.readyState === complete).');
 
-    // Verify key UI elements exist
-    const elementsExist = await cdp.eval(`({
-      hasPromptInput: !!document.getElementById('cli-prompt-input'),
-      hasBrowserFrame: !!document.getElementById('browser-frame'),
-      hasFrameFallback: !!document.getElementById('frame-fallback'),
-      isIpcOnline: window.isIpcOnline,
-      title: document.title
-    })`);
+    // Verify key UI elements exist and dynamic IPC probe connects to serverPort
+    let elementsExist = null;
+    for (let i = 0; i < 20; i++) {
+      elementsExist = await cdp.eval(`({
+        hasPromptInput: !!document.getElementById('cli-prompt-input'),
+        hasBrowserFrame: !!document.getElementById('browser-frame'),
+        hasFrameFallback: !!document.getElementById('frame-fallback'),
+        isIpcOnline: Boolean(window.isIpcOnline),
+        activeServerPort: window.activeServerPort,
+        title: document.title
+      })`);
+      if (elementsExist.isIpcOnline) break;
+      await sleep(250);
+    }
     console.log('  Browser UI State:', elementsExist);
     assert(elementsExist.hasPromptInput, 'FAIL: #cli-prompt-input must exist');
     assert(elementsExist.hasBrowserFrame, 'FAIL: #browser-frame must exist');
     assert(elementsExist.hasFrameFallback, 'FAIL: #frame-fallback must exist');
+    assert.strictEqual(elementsExist.isIpcOnline, true, 'FAIL: window.isIpcOnline must become true via dynamic port discovery');
+    assert.strictEqual(elementsExist.activeServerPort, serverPort, `FAIL: activeServerPort must match discovered server port ${serverPort}`);
 
     // -------------------------------------------------------------
     // STEP 4: Execute Autonomous Job Application Agent Workflow
@@ -274,11 +394,13 @@ async function runSuite() {
     console.log('\n--- Step 4: Executing @agent apply-jobs Software Engineer ---');
     const jobCommand = '@agent apply-jobs Software Engineer --skip-resume';
 
-    // Trigger the command in page context
+    // Trigger the command in page context (non-blocking dispatch matching UI submit so polling observes HITL workspace)
     await cdp.eval(`
-      (async function() {
+      (function() {
         if (typeof executeCliCommand === 'function') {
-          await executeCliCommand(${JSON.stringify(jobCommand)});
+          window.__e2eJobCmdPromise = executeCliCommand(${JSON.stringify(jobCommand)}).catch(err => {
+            window.__e2eJobCmdError = err ? (err.message || String(err)) : 'unknown';
+          });
         } else {
           const input = document.getElementById('cli-prompt-input');
           if (input) {
@@ -385,16 +507,17 @@ async function runSuite() {
   } finally {
     // Cleanup
     if (cdp) cdp.close();
-    if (browserProcess) {
-      try { browserProcess.kill(); } catch (_) {}
-    }
-    if (masterServerProcess) {
-      try { masterServerProcess.kill(); } catch (_) {}
+    if (browserProcess) killProcessTree(browserProcess);
+    if (masterServerProcess) killProcessTree(masterServerProcess);
+    if (tempProfileDir) {
+      try { fs.rmSync(tempProfileDir, { recursive: true, force: true }); } catch (_) {}
     }
   }
 }
 
-runSuite().catch(err => {
+runSuite().then(() => {
+  process.exit(0);
+}).catch(err => {
   console.error('\n❌ E2E TEST SUITE FAILED:', err);
   process.exit(1);
 });

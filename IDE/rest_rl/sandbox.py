@@ -4452,6 +4452,19 @@ def _main():
                 import _pytest.nodes as _sb_pytest_nodes
             except ImportError:
                 _sb_pytest_nodes = None
+            for _cm_name in (
+                "colorama",
+                "colorama.win32",
+                "colorama.winterm",
+                "colorama.ansitowin32",
+                "colorama.initialise",
+                "_pytest._io.terminalwriter",
+                "_pytest.terminal",
+            ):
+                try:
+                    __import__(_cm_name)
+                except Exception:
+                    pass
         try:
             import _ctypes as _sb_uctypes
         except Exception:
@@ -6874,6 +6887,7 @@ def _main():
         sys.addaudithook(_audit)
         return None
 
+    import importlib.util as _sb_importlib_util
     _install_guards(
         runner_type,
         test_file,
@@ -6889,6 +6903,7 @@ def _main():
 
     if runner_type == "pytest":
         basetemp_dir = os.path.join(real_temp, "_pytest_tmp")
+        root_dir = real_temp
         del real_temp
         rc = pytest.main([
             test_file,
@@ -6896,11 +6911,24 @@ def _main():
             "--tb=short",
             "-p",
             "no:cacheprovider",
+            "--noconftest",
+            "--color=no",
+            f"--rootdir={root_dir}",
             f"--basetemp={basetemp_dir}",
         ])
         sys.exit(rc)
     else:
+        abs_test_path = os.path.join(real_temp, test_file) if not os.path.isabs(test_file) else test_file
         del real_temp
+        if os.path.isfile(abs_test_path):
+            _ut_spec = _sb_importlib_util.spec_from_file_location("_sandbox_test_module", abs_test_path)
+            if _ut_spec is not None and _ut_spec.loader is not None:
+                _ut_mod = _sb_importlib_util.module_from_spec(_ut_spec)
+                sys.modules["_sandbox_test_module"] = _ut_mod
+                _ut_spec.loader.exec_module(_ut_mod)
+                _ut_suite = unittest.defaultTestLoader.loadTestsFromModule(_ut_mod)
+                _ut_res = unittest.TextTestRunner(verbosity=1).run(_ut_suite)
+                sys.exit(0 if _ut_res.wasSuccessful() else 1)
         sys.argv = ["unittest", test_file]
         unittest.main(module=None)
 

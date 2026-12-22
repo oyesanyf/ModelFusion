@@ -127,14 +127,38 @@ If Not alreadyOpen Then
 End If
 
 ' 6. Coordinate Splash -> Foreground Promotion (z-order #1) & Non-blocking Background Daemons
+Function IsModelFusionServerHealthy(port)
+    IsModelFusionServerHealthy = False
+    On Error Resume Next
+    Dim http
+    Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    If Err.Number <> 0 Or http Is Nothing Then
+        Err.Clear
+        Exit Function
+    End If
+    http.setTimeouts 300, 300, 300, 300
+    http.Open "GET", "http://127.0.0.1:" & CStr(port) & "/health", False
+    http.Send
+    If Err.Number = 0 And http.Status = 200 Then
+        If InStr(1, LCase(http.ResponseText), "modelfusion", 1) > 0 Then
+            IsModelFusionServerHealthy = True
+        End If
+    End If
+    On Error GoTo 0
+End Function
+
 If cliBin <> "" Then
     cliDir = fso.GetParentFolderName(cliBin)
     If fso.FolderExists(cliDir) Then
         objShell.CurrentDirectory = cliDir
     End If
     On Error Resume Next
+    ' Process-scoped only (Zero-Touch Windows Environment Law)
+    objShell.Environment("Process")("OLLAMA_ORIGINS") = "*"
     objShell.Run Chr(34) & cliBin & Chr(34) & " --focus-browser", 0, False
-    objShell.Run Chr(34) & cliBin & Chr(34) & " --server --port 5000", 0, False
     objShell.Run Chr(34) & cliBin & Chr(34) & " --ensure-ollama", 0, False
+    If Not IsModelFusionServerHealthy(5000) And Not IsModelFusionServerHealthy(5005) Then
+        objShell.Run Chr(34) & cliBin & Chr(34) & " --server --port 5000", 0, False
+    End If
     On Error GoTo 0
 End If

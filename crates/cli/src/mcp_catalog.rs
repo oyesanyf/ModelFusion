@@ -31,6 +31,26 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string", "description": "Task prompt or instruction"}, "budget": {"type": "number", "description": "Model parameter budget in billions"}, "selection_strategy": {"type": "string", "description": "Selection strategy"}, "gpu": {"type": "boolean"}, "cpu": {"type": "boolean"}, "fusion": {"type": "boolean", "description": "Enable multi-model consensus"}}, "required": ["prompt"]}
         }),
         serde_json::json!({
+            "name": "rlm",
+            "cmd": "@agent rlm ",
+            "icon": "🧬",
+            "category": "core",
+            "label": "Recursive Language Model (RLM)",
+            "description": "Unbounded-context Recursive Language Model (alexzhang13/rlm): persistent Python REPL slicing, parallel llm_query_batched sub-calls, and safe diff staging without context rot",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Task prompt or instruction for Recursive Language Model"},
+                    "folder": {"type": "string", "description": "Optional workspace root directory path"},
+                    "file": {"type": "string", "description": "Optional file path loaded into RLM context"},
+                    "rlm_max_depth": {"type": "integer", "description": "Maximum recursive sub-call depth (default 2)"},
+                    "rlm_max_iterations": {"type": "integer", "description": "Maximum REPL loop iterations (default 15)"},
+                    "rlm_sandbox": {"type": "string", "enum": ["auto", "job", "docker"], "description": "Sandbox isolation mode: auto, job, or docker"}
+                },
+                "required": ["prompt"]
+            }
+        }),
+        serde_json::json!({
             "name": "analyze_file",
             "cmd": "@agent file ",
             "icon": "📄",

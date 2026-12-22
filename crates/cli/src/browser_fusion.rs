@@ -432,6 +432,50 @@ mod tests {
         let path = chromium.unwrap();
         assert!(path.is_file(), "Found chromium executable must be a valid file");
     }
+
+    #[test]
+    fn test_is_genuine_browser_window_filters_non_browser_windows() {
+        assert!(is_genuine_browser_window(
+            "HugOS Browser | ModelFusion",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(is_genuine_browser_window(
+            "HugOS Browser | ModelFusion",
+            ""
+        ));
+        assert!(is_genuine_browser_window(
+            "HugOS Browser - Chromium",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(!is_genuine_browser_window(
+            "HugOS Browser | ModelFusion - Debug",
+            ""
+        ));
+        assert!(!is_genuine_browser_window(
+            "Starting HugOS Browser...",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(!is_genuine_browser_window(
+            "HugOS Browser - Visual Studio Code",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(!is_genuine_browser_window(
+            "browser_fusion.rs - HugOS IDE",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(!is_genuine_browser_window(
+            "HugOS Browser - Code.exe",
+            "Chrome_WidgetWin_1"
+        ));
+        assert!(!is_genuine_browser_window(
+            "HugOS Browser",
+            "CabinetWClass"
+        ));
+        assert!(!is_genuine_browser_window(
+            "HugOS Browser | ModelFusion",
+            "CASCADIA_HOSTING_WINDOW_CLASS"
+        ));
+    }
 }
 
 /// Helper to strip verbatim extended-length UNC prefix (`\\?\`) returned by `canonicalize()` on Windows.
@@ -623,12 +667,6 @@ pub fn launch_hugos_browser(url: Option<&str>) -> Result<(), String> {
             }
         }
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-
         cmd.spawn().map_err(|e| format!("Failed to spawn {}: {}", chrome_bin.display(), e))?;
         return Ok(());
     }
@@ -686,13 +724,14 @@ mod win32_focus {
     #[link(name = "user32")]
     extern "system" {
         fn OpenDesktopW(lpszDesktop: *const u16, dwFlags: u32, fInherit: BOOL, dwDesiredAccess: u32) -> HDESK;
-        fn SetThreadDesktop(hDesktop: HDESK) -> BOOL;
+        fn CloseDesktop(hDesktop: HDESK) -> BOOL;
         fn EnumDesktopWindows(hDesktop: HDESK, lpfn: WNDENUMPROC, lParam: LPARAM) -> BOOL;
         fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
         fn IsWindowVisible(hWnd: HWND) -> BOOL;
         fn IsIconic(hWnd: HWND) -> BOOL;
         fn GetWindowTextLengthW(hWnd: HWND) -> i32;
         fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
+        fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
         fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
         fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: UINT) -> BOOL;
         fn SetForegroundWindow(hWnd: HWND) -> BOOL;
@@ -725,14 +764,24 @@ mod win32_focus {
             let default_name: [u16; 8] = [b'D' as u16, b'e' as u16, b'f' as u16, b'a' as u16, b'u' as u16, b'l' as u16, b't' as u16, 0];
             let hdesk = OpenDesktopW(default_name.as_ptr(), 0, 0, 0x01FF);
             if !hdesk.is_null() {
-                let _ = SetThreadDesktop(hdesk);
                 let _ = EnumDesktopWindows(hdesk, enum_cb, &mut out as *mut _ as LPARAM);
+                let _ = CloseDesktop(hdesk);
             }
             if out.is_empty() {
                 let _ = EnumWindows(enum_cb, &mut out as *mut _ as LPARAM);
             }
         }
         out
+    }
+
+    pub fn get_window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let copied = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if copied > 0 {
+            String::from_utf16_lossy(&buf[..copied as usize])
+        } else {
+            String::new()
+        }
     }
 
     pub fn promote_topmost(hwnd: HWND, iconic: bool) {
@@ -766,13 +815,48 @@ mod win32_focus {
     }
 }
 
+pub fn is_genuine_browser_window(title: &str, class_name: &str) -> bool {
+    let t_lower = title.to_ascii_lowercase();
+    if t_lower.contains("starting hugos browser")
+        || t_lower.contains("visual studio code")
+        || t_lower.contains("hugos ide")
+        || t_lower.contains("code.exe")
+    {
+        return false;
+    }
+
+    // Reject obvious non-browser host windows (File Explorer, Windows Terminal, CMD, editors)
+    if matches!(
+        class_name,
+        "CabinetWClass"
+            | "ExploreWClass"
+            | "ConsoleWindowClass"
+            | "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "Notepad"
+            | "AutoHotkeyGUI"
+    ) {
+        return false;
+    }
+
+    let is_chromium_class = class_name == "Chrome_WidgetWin_1";
+    if title.contains("HugOS Browser | ModelFusion") {
+        if class_name.is_empty() {
+            return title == "HugOS Browser | ModelFusion";
+        }
+        return is_chromium_class || class_name == "MozillaWindowClass";
+    }
+
+    is_chromium_class
+        && (title.contains("HugOS Browser")
+            || (title.contains("HugOS") && title.contains("ui/index.html")))
+}
+
 pub fn check_browser_window_exists() -> bool {
     #[cfg(windows)]
     {
-        for (_, _, title) in win32_focus::enumerate_windows() {
-            if title.contains("HugOS Browser | ModelFusion")
-                || (title.contains("HugOS Browser") && !title.contains("Starting HugOS Browser"))
-            {
+        for (hwnd, _, title) in win32_focus::enumerate_windows() {
+            let class_name = win32_focus::get_window_class_name(hwnd);
+            if is_genuine_browser_window(&title, &class_name) {
                 return true;
             }
         }
@@ -796,10 +880,9 @@ pub fn focus_browser_and_close_splash(dedup: bool) {
                 .collect();
             let browser_hwnds: Vec<(isize, bool, String)> = wins
                 .iter()
-                .filter(|(_, _, t)| {
-                    t.contains("HugOS Browser | ModelFusion")
-                        || (t.contains("HugOS Browser") && !t.contains("Starting HugOS Browser"))
-                        || (t.contains("HugOS") && t.contains("ui/index.html"))
+                .filter(|(hwnd, _, t)| {
+                    let class_name = win32_focus::get_window_class_name(*hwnd);
+                    is_genuine_browser_window(t, &class_name)
                 })
                 .cloned()
                 .collect();

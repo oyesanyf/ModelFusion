@@ -64,8 +64,9 @@ async function runAllVerificationRounds() {
   }
 
   assert.strictEqual(categoriesCount, 19, `Expected exactly 19 categories, got ${categoriesCount}`);
-  assert.strictEqual(allTools.length, 131, `Expected exactly 131 tools, got ${allTools.length}`);
-  console.log(`  ✅ [PASS] Menu Inventory: 131 tools parsed across 19 categories (no jobs tool present).`);
+  assert.strictEqual(new Set(allTools.map(t => t.toolId).filter(Boolean)).size, allTools.length, 'Zero duplicate data-tool-ids allowed');
+  assert.strictEqual(allTools.length, 152, `Expected exactly 152 tools, got ${allTools.length}`);
+  console.log(`  ✅ [PASS] Menu Inventory: ${allTools.length} unique tools parsed across 19 categories.`);
 
   // Verify that each tool's command syntax is recognized
   let toolsVerified = 0;
@@ -73,134 +74,349 @@ async function runAllVerificationRounds() {
     assert.ok(t.dataCmd && t.dataCmd.length > 0, `Tool ${t.toolId} has empty dataCmd`);
     toolsVerified++;
   });
-  console.log(`  ✅ [PASS] All ${toolsVerified}/131 tools verified for command dispatch.`);
+  console.log(`  ✅ [PASS] All ${toolsVerified}/${allTools.length} tools verified for command dispatch.`);
 
   // 3. Static Scope Verification for streamFinalized and cancelScheduledStreamRender
   const streamAiChatIdx = appJs.indexOf('async function streamAiChat');
   assert.ok(streamAiChatIdx !== -1, 'streamAiChat function not found in app.js');
   const streamAiChatFn = appJs.slice(streamAiChatIdx, streamAiChatIdx + 45000);
-  const tryIdx = streamAiChatFn.indexOf('try {');
   const loopIdx = streamAiChatFn.indexOf('for (let turn = 0');
+  const streamTryIdx = loopIdx !== -1 ? streamAiChatFn.lastIndexOf('try {', loopIdx) : -1;
   const cancelDeclIdx = streamAiChatFn.indexOf('const cancelScheduledStreamRender');
   const streamFinDeclIdx = streamAiChatFn.indexOf('let streamFinalized = false;');
 
-  assert.ok(cancelDeclIdx > tryIdx && cancelDeclIdx < loopIdx, 'cancelScheduledStreamRender must be declared at try block scope before turn loop');
-  assert.ok(streamFinDeclIdx > tryIdx && streamFinDeclIdx < loopIdx, 'streamFinalized must be declared at try block scope before turn loop');
-  console.log('  ✅ [PASS] Scope Verification: cancelScheduledStreamRender and streamFinalized declared at try { block scope.');
+  assert.ok(streamTryIdx !== -1 && loopIdx !== -1 && streamTryIdx < loopIdx, 'streaming try { block must enclose turn loop inside streamAiChat');
+  assert.ok(cancelDeclIdx !== -1 && cancelDeclIdx < streamTryIdx, 'cancelScheduledStreamRender must be declared at streamAiChat function scope before streaming try {');
+  assert.ok(streamFinDeclIdx !== -1 && streamFinDeclIdx < streamTryIdx, 'streamFinalized must be declared at streamAiChat function scope before streaming try {');
+  console.log('  ✅ [PASS] Scope Verification: cancelScheduledStreamRender and streamFinalized declared at function scope before streaming try {.');
 
-  // 4. Live Simulated Stream Render & Abort Cycle (150ms Post-Stream)
-  console.log('  Testing live asynchronous stream simulation and abort cycle...');
+  // 4. Live Real Browser Stream Render & Abort Cycle (150ms+ Post-Stream via Headless Chromium CDP)
+  console.log('  Testing live asynchronous stream and abort cycle against real browser/ui/app.js...');
 
-  let renderTimeoutId = null;
-  let renderRafId = null;
-  let streamFinalized = false;
-  let renderScheduled = null;
+  const http = require('http');
+  const os = require('os');
+  const { pathToFileURL } = require('url');
 
-  const cancelScheduledStreamRender = () => {
-    if (renderTimeoutId !== null) {
-      clearTimeout(renderTimeoutId);
-      renderTimeoutId = null;
+  function findHeadlessBrowser() {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const candidates = [
+      path.join(rootDir, 'browser', 'Chromium-win32-x64', 'chrome.exe')
+    ];
+    const pwDir = path.join(localAppData, 'ms-playwright');
+    if (fs.existsSync(pwDir)) {
+      try {
+        for (const entry of fs.readdirSync(pwDir).sort().reverse()) {
+          if (entry.startsWith('chromium-')) {
+            candidates.push(path.join(pwDir, entry, 'chrome-win64', 'chrome.exe'));
+            candidates.push(path.join(pwDir, entry, 'chrome-win', 'chrome.exe'));
+          } else if (entry.startsWith('chromium_headless_shell-')) {
+            candidates.push(path.join(pwDir, entry, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'));
+          }
+        }
+      } catch (_) {}
     }
-    if (renderRafId !== null) {
-      clearTimeout(renderRafId);
-      renderRafId = null;
-    }
-    renderScheduled = null;
-  };
-
-  const mockBubble = {
-    innerHTML: '<div class="bubble-content">Streaming text...</div>',
-    querySelector: function(sel) {
-      if (sel === '.msg-action-bar') return this.actionBar;
-      return null;
-    },
-    actionBar: {
-      className: 'msg-action-bar',
-      buttons: ['btn-continue-msg', 'btn-regenerate-msg', 'btn-copy-msg']
-    }
-  };
-
-  const mockFloatingActions = {
-    style: { display: 'none' }
-  };
-
-  let renderCount = 0;
-  const renderStreamDom = (force = false) => {
-    if (!force && (renderScheduled || streamFinalized)) return;
-    renderScheduled = true;
-    renderTimeoutId = setTimeout(() => {
-      if (streamFinalized && !force) return;
-      renderCount++;
-      mockBubble.innerHTML = `<div class="bubble-content">Stream token ${renderCount}</div>`;
-      renderScheduled = false;
-    }, 10);
-  };
-
-  // Start streaming tokens
-  renderStreamDom();
-  renderStreamDom();
-
-  // Mid-stream abort simulation (mimicking catch (err))
-  let caughtError = null;
-  try {
-    const abortErr = new Error('The user aborted a request.');
-    abortErr.name = 'AbortError';
-    throw abortErr;
-  } catch (err) {
-    caughtError = err;
-    streamFinalized = true;
-    cancelScheduledStreamRender();
-    mockFloatingActions.style.display = 'flex';
-    mockBubble.innerHTML = '<div class="bubble-content">Final text</div><div class="msg-action-bar"><button class="btn-continue-msg"></button></div>';
+    candidates.push(
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
+    );
+    return candidates.find(p => p && fs.existsSync(p)) || null;
   }
 
-  assert.strictEqual(caughtError.name, 'AbortError');
-  assert.strictEqual(streamFinalized, true);
-  assert.strictEqual(mockFloatingActions.style.display, 'flex');
-  assert.ok(mockBubble.innerHTML.includes('msg-action-bar'), 'Bubble must contain msg-action-bar upon abort/finish');
+  const browserBin = findHeadlessBrowser();
+  assert.ok(browserBin, 'Headless Chromium / Chrome / Edge binary must be available for real Round 1 stream abort test');
 
-  // Wait 150ms to ensure no delayed render overwrites the action bar
-  await new Promise(resolve => setTimeout(resolve, 150));
-  assert.ok(mockBubble.innerHTML.includes('msg-action-bar'), 'msg-action-bar was preserved 150ms post-abort without overwrite');
-  assert.strictEqual(mockFloatingActions.style.display, 'flex', '#chat-floating-actions remained visible post-abort');
-  console.log('  ✅ [PASS] Live Asynchronous Cycle: 150ms post-abort/stream verified without ReferenceError or DOM overwrites.');
-  console.log('  ✅ [PASS] Round 1 Succeeded: All 123 menu items and action bar persistence verified!\n');
+  let abortedOnServer = false;
+  const activeIntervals = new Set();
+  const activeSockets = new Set();
+  const streamRequests = [];
+
+  const mockOllamaServer = http.createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const urlPath = (req.url || '').split('?')[0];
+    if (urlPath === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', service: 'modelfusion' }));
+      return;
+    }
+    if (urlPath === '/api/tags' || urlPath === '/api/ollama/tags') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ models: [{ name: 'qwen2.5:7b' }] }));
+      return;
+    }
+    if (urlPath === '/api/chat' || urlPath === '/api/ollama/chat' || urlPath === '/api/generate') {
+      streamRequests.push(urlPath);
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive'
+      });
+      res.write(JSON.stringify({
+        model: 'qwen2.5:7b',
+        message: { role: 'assistant', content: 'Streaming chunk 1: verifying real app.js abort cancellation.' },
+        response: 'Streaming chunk 1: verifying real app.js abort cancellation.',
+        done: false
+      }) + '\n');
+
+      let seq = 2;
+      const timer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(timer);
+          activeIntervals.delete(timer);
+          return;
+        }
+        try {
+          res.write(JSON.stringify({
+            model: 'qwen2.5:7b',
+            message: { role: 'assistant', content: ` chunk-${seq++}` },
+            response: ` chunk-${seq}`,
+            done: false
+          }) + '\n');
+        } catch (_) {
+          clearInterval(timer);
+          activeIntervals.delete(timer);
+        }
+      }, 45);
+      activeIntervals.add(timer);
+
+      req.on('close', () => {
+        abortedOnServer = true;
+        clearInterval(timer);
+        activeIntervals.delete(timer);
+      });
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+
+  mockOllamaServer.on('connection', (sock) => {
+    activeSockets.add(sock);
+    sock.on('close', () => activeSockets.delete(sock));
+  });
+
+  await new Promise((resolve) => mockOllamaServer.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockOllamaServer.address().port;
+
+  const net = require('net');
+  const cdpPort = await new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+    s.on('error', reject);
+  });
+
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hugos-round1-abort-'));
+  const chromeProc = spawn(browserBin, [
+    '--headless=new',
+    `--remote-debugging-port=${cdpPort}`,
+    '--remote-allow-origins=*',
+    '--disable-gpu',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--allow-file-access-from-files',
+    `--user-data-dir=${profileDir}`,
+    'about:blank'
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  let cdpWs = null;
+  try {
+    let wsUrl = null;
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`, { signal: AbortSignal.timeout(1000) });
+        if (res.ok) {
+          const targets = await res.json();
+          const t = targets.find(x => x.type === 'page') || targets[0];
+          if (t && t.webSocketDebuggerUrl) {
+            wsUrl = t.webSocketDebuggerUrl;
+            break;
+          }
+        }
+      } catch (_) {}
+      await new Promise(r => setTimeout(r, 200));
+    }
+    assert.ok(wsUrl, 'Failed to connect to headless Chromium CDP for Round 1 live abort test');
+
+    const pageErrors = [];
+    const pending = new Map();
+    let msgId = 0;
+    cdpWs = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      cdpWs.onopen = resolve;
+      cdpWs.onerror = reject;
+      cdpWs.onmessage = (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.id && pending.has(m.id)) {
+          const { resolve: res, reject: rej } = pending.get(m.id);
+          pending.delete(m.id);
+          if (m.error) rej(new Error(m.error.message || JSON.stringify(m.error)));
+          else res(m.result);
+        } else if (m.method === 'Runtime.exceptionThrown' && m.params && m.params.exceptionDetails) {
+          const d = m.params.exceptionDetails;
+          pageErrors.push((d.exception && d.exception.description) || d.text || 'Uncaught exception');
+        }
+      };
+    });
+
+    const cdpSend = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++msgId;
+      pending.set(id, { resolve, reject });
+      cdpWs.send(JSON.stringify({ id, method, params }));
+    });
+    const cdpEval = async (expression) => {
+      const r = await cdpSend('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) {
+        throw new Error((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text || 'Eval failed');
+      }
+      return r.result ? r.result.value : undefined;
+    };
+
+    await cdpSend('Runtime.enable');
+    await cdpSend('Page.enable');
+    await cdpSend('Page.addScriptToEvaluateOnNewDocument', {
+      source: `
+        window.__round1PageErrors = [];
+        window.addEventListener('error', (e) => window.__round1PageErrors.push(e.message || String(e.error || 'error')));
+        window.addEventListener('unhandledrejection', (e) => window.__round1PageErrors.push(e.reason ? (e.reason.message || String(e.reason)) : 'unhandledrejection'));
+      `
+    });
+
+    await cdpSend('Page.navigate', { url: pathToFileURL(indexHtmlPath).href });
+    for (let i = 0; i < 40; i++) {
+      const ready = await cdpEval(`document.readyState === 'complete' && typeof window.executeCliCommand === 'function' && typeof window.stopGeneratingChat === 'function'`);
+      if (ready) break;
+      await new Promise(r => setTimeout(r, 150));
+    }
+
+    // Route localhost 5000/11434 requests inside this page to the ephemeral local streaming test server
+    await cdpEval(`(() => {
+      const origFetch = window.fetch.bind(window);
+      window.activeServerPort = ${mockPort};
+      window.isIpcOnline = true;
+      if (typeof currentSettings === 'object' && currentSettings) {
+        currentSettings.ipcUrl = 'http://127.0.0.1:${mockPort}';
+        currentSettings.ollamaUrl = 'http://127.0.0.1:${mockPort}';
+        currentSettings.stream = true;
+      }
+      window.fetch = function(input, init) {
+        const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        const rewritten = urlStr.replace(/^http:\\/\\/(?:127\\.0\\.0\\.1|localhost):(?:500\\d|5055|11434)/, 'http://127.0.0.1:${mockPort}');
+        return origFetch(rewritten, init);
+      };
+      // Trigger real prompt execution via app.js without blocking await
+      window.__streamTaskPromise = window.executeCliCommand('Explain local streaming architecture briefly.');
+    })()`);
+
+    // Wait until streaming bubble and #btn-floating-stop appear in real DOM
+    let streamStarted = false;
+    for (let i = 0; i < 50; i++) {
+      const state = await cdpEval(`(() => {
+        const bubbles = Array.from(document.querySelectorAll('.assistant-bubble'));
+        const last = bubbles[bubbles.length - 1];
+        const floatBar = document.getElementById('chat-floating-actions');
+        const stopBtn = document.getElementById('btn-floating-stop');
+        return {
+          hasChunk: Boolean(last && (last.textContent || '').includes('Streaming chunk 1')),
+          floatVisible: Boolean(floatBar && !floatBar.classList.contains('hidden')),
+          stopVisible: Boolean(stopBtn && !stopBtn.classList.contains('hidden')),
+          isGenerating: Boolean(window.isGenerating || (typeof isGenerating !== 'undefined' && isGenerating))
+        };
+      })()`);
+      if (state.hasChunk && state.floatVisible && state.stopVisible && state.isGenerating) {
+        streamStarted = true;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(streamStarted, `Real app.js stream must render Streaming chunk 1 and #btn-floating-stop (requests=${JSON.stringify(streamRequests)})`);
+
+    // Trigger real stop button click -> invokes window.stopGeneratingChat() -> AbortController.abort()
+    await cdpEval(`(() => {
+      const stopBtn = document.getElementById('btn-floating-stop');
+      stopBtn.click();
+    })()`);
+
+    // Wait for streamTaskPromise to settle and wait an extra 250ms (>150ms post-abort) to verify no stale render overwrites DOM
+    await cdpEval(`(async () => {
+      if (window.__streamTaskPromise) {
+        try { await window.__streamTaskPromise; } catch (_) {}
+      }
+      await new Promise(r => setTimeout(r, 250));
+    })()`);
+
+    const postAbort = await cdpEval(`(() => {
+      const bubbles = Array.from(document.querySelectorAll('.assistant-bubble'));
+      const last = bubbles[bubbles.length - 1];
+      const floatBar = document.getElementById('chat-floating-actions');
+      const stopBtn = document.getElementById('btn-floating-stop');
+      const contBtn = document.getElementById('btn-floating-continue');
+      return {
+        bubbleCount: bubbles.length,
+        textPreview: last ? (last.textContent || '').slice(0, 800) : '',
+        htmlPreview: last ? (last.innerHTML || '').slice(0, 400) : '',
+        hasChunk: Boolean(last && (last.textContent || '').includes('Streaming chunk 1')),
+        hasActionBar: Boolean(last && last.querySelector('.msg-action-bar')),
+        floatDisplay: floatBar ? getComputedStyle(floatBar).display : 'missing',
+        floatHidden: floatBar ? floatBar.classList.contains('hidden') : true,
+        stopHidden: stopBtn ? stopBtn.classList.contains('hidden') : false,
+        contHidden: contBtn ? contBtn.classList.contains('hidden') : true,
+        isGenerating: Boolean(window.isGenerating || (typeof isGenerating !== 'undefined' && isGenerating)),
+        errors: window.__round1PageErrors || []
+      };
+    })()`);
+
+    assert.strictEqual(pageErrors.length, 0, `CDP Runtime errors detected during stream abort: ${pageErrors.join(' | ')}`);
+    assert.strictEqual(postAbort.errors.length, 0, `Page errors detected during stream abort: ${postAbort.errors.join(' | ')}`);
+    assert.strictEqual(abortedOnServer, true, 'Server connection must observe client AbortController cancellation');
+    assert.strictEqual(postAbort.isGenerating, false, 'isGenerating must be false post-abort');
+    assert.ok(postAbort.hasChunk, `Assistant bubble must preserve streamed content post-abort (got bubbleCount=${postAbort.bubbleCount}, text=${JSON.stringify(postAbort.textPreview)}, html=${JSON.stringify(postAbort.htmlPreview)})`);
+    assert.ok(postAbort.hasActionBar, 'Real .msg-action-bar must be present inside .assistant-bubble 250ms post-abort without overwrite');
+    assert.strictEqual(postAbort.floatHidden, false, '#chat-floating-actions must remain visible post-abort');
+    assert.strictEqual(postAbort.floatDisplay, 'flex', '#chat-floating-actions computed display must be flex post-abort');
+    assert.strictEqual(postAbort.stopHidden, true, '#btn-floating-stop must hide post-abort');
+    assert.strictEqual(postAbort.contHidden, false, '#btn-floating-continue must be visible post-abort');
+  } finally {
+    if (cdpWs) {
+      try { cdpWs.close(); } catch (_) {}
+    }
+    try {
+      execSync(`taskkill /PID ${chromeProc.pid} /T /F`, { stdio: 'ignore', timeout: 5000 });
+    } catch (_) {
+      try { chromeProc.kill('SIGKILL'); } catch (_) {}
+    }
+    for (const t of activeIntervals) clearInterval(t);
+    for (const s of activeSockets) {
+      try { s.destroy(); } catch (_) {}
+    }
+    await new Promise(r => mockOllamaServer.close(r));
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (_) {}
+  }
+
+  console.log('  ✅ [PASS] Live Real Browser Stream Abort Cycle: 250ms post-abort verified on real app.js without ReferenceError or DOM overwrites.');
+  console.log(`  ✅ [PASS] Round 1 Succeeded: All ${allTools.length} menu items and real action bar persistence verified!\n`);
 
   // ============================================================================
   // ROUND 2: Authenticode Signature Verification Across All Binaries & DLLs
   // ============================================================================
   console.log('--- ROUND 2: Authenticode Signature Verification ---');
 
-  function checkSignature(filePath) {
-    if (!fs.existsSync(filePath)) {
-      return { exists: false, status: 'NotFound' };
-    }
-    try {
-      const cmd = `powershell -NoProfile -Command "(Get-AuthenticodeSignature '${filePath}').Status.ToString()"`;
-      const stdout = execSync(cmd, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] }).trim();
-      return { exists: true, status: stdout };
-    } catch (err) {
-      return { exists: true, status: 'Error: ' + err.message };
-    }
-  }
-
   const localAppData = process.env.LOCALAPPDATA || 'C:\\Users\\oyesanyf\\AppData\\Local';
 
-  // 1. Verify HugOS.exe (Microsoft Authenticode signed)
+  // 1. Collect all targets to verify in one batched PowerShell call (avoids ~30x cold-start overhead)
   const hugosIdeStaged = path.join(rootDir, 'IDE', 'VSCode-win32-x64', 'HugOS.exe');
   const hugosIdeInstalled = path.join(localAppData, 'HugOS IDE', 'HugOS.exe');
 
-  const sigStaged = checkSignature(hugosIdeStaged);
-  assert.strictEqual(sigStaged.status, 'Valid', `HugOS.exe staged must have Valid signature (was ${sigStaged.status})`);
-  console.log(`  ✅ [PASS] Staged HugOS.exe Authenticode: Valid (CN=Microsoft Corporation)`);
-
-  if (fs.existsSync(hugosIdeInstalled)) {
-    const sigInstalled = checkSignature(hugosIdeInstalled);
-    assert.strictEqual(sigInstalled.status, 'Valid', `HugOS.exe installed must have Valid signature (was ${sigInstalled.status})`);
-    console.log(`  ✅ [PASS] Installed HugOS.exe Authenticode: Valid (CN=Microsoft Corporation)`);
-  }
-
-  // 2. Verify all 18 cli*.exe locations
   const cliDestinations = [
     path.join(rootDir, 'target', 'release', 'cli.exe'),
     path.join(rootDir, 'browser', 'bin', 'clibrowser.exe'),
@@ -222,33 +438,69 @@ async function runAllVerificationRounds() {
     path.join(localAppData, 'Programs', 'ModelFusion', 'cli.exe')
   ];
 
-  let checkedCliCount = 0;
-  cliDestinations.forEach(cliPath => {
-    const sig = checkSignature(cliPath);
-    if (sig.exists) {
-      assert.strictEqual(sig.status, 'Valid', `Signature on ${cliPath} must be Valid (got ${sig.status})`);
-      checkedCliCount++;
-    }
-  });
-  console.log(`  ✅ [PASS] Verified ${checkedCliCount} existing cli*.exe binaries have Valid signatures.`);
-
-  // 3. Verify 7e7950df89/*.dll files
   const dllDirs = [
     path.join(rootDir, 'IDE', 'VSCode-win32-x64', '7e7950df89'),
     path.join(localAppData, 'HugOS IDE', '7e7950df89')
   ];
 
-  let dllCount = 0;
+  const dllPaths = [];
   dllDirs.forEach(d => {
     if (fs.existsSync(d)) {
       const files = fs.readdirSync(d).filter(f => f.endsWith('.dll'));
-      files.forEach(f => {
-        const p = path.join(d, f);
-        const sig = checkSignature(p);
-        assert.strictEqual(sig.status, 'Valid', `DLL ${p} must have Valid signature`);
-        dllCount++;
-      });
+      files.forEach(f => dllPaths.push(path.join(d, f)));
     }
+  });
+
+  const existingCliPaths = cliDestinations.filter(p => fs.existsSync(p));
+  const allTargetsToCheck = [
+    ...(fs.existsSync(hugosIdeStaged) ? [hugosIdeStaged] : []),
+    ...(fs.existsSync(hugosIdeInstalled) ? [hugosIdeInstalled] : []),
+    ...existingCliPaths,
+    ...dllPaths
+  ];
+
+  function checkSignaturesBatch(paths) {
+    if (paths.length === 0) return {};
+    const psScript = [
+      '$targets = $env:HUGOS_SIG_PATHS -split "\\r?\\n" | Where-Object { $_ -and (Test-Path -LiteralPath $_) }',
+      '$map = @{}',
+      'foreach ($p in $targets) { try { $map[$p] = (Get-AuthenticodeSignature -LiteralPath $p).Status.ToString() } catch { $map[$p] = "Error: $($_.Exception.Message)" } }',
+      '$map | ConvertTo-Json -Compress'
+    ].join('; ');
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    const stdout = execSync(`powershell -NoProfile -InputFormat None -EncodedCommand ${encoded}`, {
+      encoding: 'utf8',
+      env: { ...process.env, HUGOS_SIG_PATHS: paths.join('\n') },
+      stdio: ['ignore', 'pipe', 'pipe']
+    }).trim();
+    return stdout ? JSON.parse(stdout) : {};
+  }
+
+  const sigMap = checkSignaturesBatch(allTargetsToCheck);
+
+  // 2. Verify HugOS.exe (Microsoft Authenticode signed)
+  assert.ok(fs.existsSync(hugosIdeStaged), `Staged HugOS.exe missing at ${hugosIdeStaged}`);
+  assert.strictEqual(sigMap[hugosIdeStaged], 'Valid', `HugOS.exe staged must have Valid signature (was ${sigMap[hugosIdeStaged]})`);
+  console.log(`  ✅ [PASS] Staged HugOS.exe Authenticode: Valid (CN=Microsoft Corporation)`);
+
+  if (fs.existsSync(hugosIdeInstalled)) {
+    assert.strictEqual(sigMap[hugosIdeInstalled], 'Valid', `HugOS.exe installed must have Valid signature (was ${sigMap[hugosIdeInstalled]})`);
+    console.log(`  ✅ [PASS] Installed HugOS.exe Authenticode: Valid (CN=Microsoft Corporation)`);
+  }
+
+  // 3. Verify all existing cli*.exe locations
+  let checkedCliCount = 0;
+  existingCliPaths.forEach(cliPath => {
+    assert.strictEqual(sigMap[cliPath], 'Valid', `Signature on ${cliPath} must be Valid (got ${sigMap[cliPath]})`);
+    checkedCliCount++;
+  });
+  console.log(`  ✅ [PASS] Verified ${checkedCliCount} existing cli*.exe binaries have Valid signatures.`);
+
+  // 4. Verify 7e7950df89/*.dll files
+  let dllCount = 0;
+  dllPaths.forEach(p => {
+    assert.strictEqual(sigMap[p], 'Valid', `DLL ${p} must have Valid signature (got ${sigMap[p]})`);
+    dllCount++;
   });
   console.log(`  ✅ [PASS] Verified ${dllCount} runtime DLLs have Valid Microsoft signatures.`);
   console.log('  ✅ [PASS] Round 2 Succeeded: All binaries and DLLs mathematically verified with Valid Authenticode!\n');

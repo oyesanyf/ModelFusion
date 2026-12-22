@@ -73,8 +73,9 @@ while ((catBlockMatch = catBlockRegex.exec(indexHtml)) !== null) {
 }
 
 assert.strictEqual(categories.length, 19, `Expected exactly 19 categories, found ${categories.length}`);
-assert.strictEqual(allTools.length, 131, `Expected exactly 131 tools, found ${allTools.length}`);
-console.log(`✓ Inventory Verified: exactly 19 categories and 131 tools extracted from index.html.\n`);
+assert.strictEqual(new Set(allTools.map(t => t.toolId)).size, allTools.length, 'Zero duplicate data-tool-ids allowed');
+assert.strictEqual(allTools.length, 152, `Expected exactly 152 tools, found ${allTools.length}`);
+console.log(`✓ Inventory Verified: exactly 19 categories and ${allTools.length} unique tools extracted from index.html.\n`);
 
 // =========================================================================
 // 2. Realistic Domain-Tailored Inputs Registry for all 106+ Tools
