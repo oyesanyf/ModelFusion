@@ -39,6 +39,7 @@ from rlm_engine import (
     pure_search_codebase,
     pure_run_build_check,
     pure_stage_file_edit,
+    SafeReplAstEvaluator,
     NativeRLMRunner,
     UnifiedRLMEngine,
     ModelFusionRLMLogger,
@@ -474,3 +475,87 @@ def test_e2e_daemon_persistence_and_cancel_preemption(tmp_path: Path) -> None:
         except Exception:
             proc.kill()
         httpd.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Test 6: SafeReplAstEvaluator Path & str.format / Dunder Containment
+# ---------------------------------------------------------------------------
+def test_repl_sandbox_path_and_format_containment(tmp_path: Path) -> None:
+    """
+    Verifies SafeReplAstEvaluator & NativeRLMRunner block:
+    1. Host filesystem read/write via Path / WORKSPACE / STAGING_DIR / pathlib.Path.
+    2. Dunder/closure secret traversal via str.format / format_map / string.Formatter.
+    3. Direct runner.api_key attribute exposure.
+    While preserving f-strings, PurePath manipulation, string.Template, and normal REPL execution.
+    """
+    import io
+    from rlm_engine import FinalAnswerException
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    inside = ws / "sample.txt"
+    inside.write_text("inside_ok\n", encoding="utf-8")
+
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("OUTSIDE_SECRET_999", encoding="utf-8")
+    outside_write = tmp_path / "outside_write.txt"
+
+    runner = NativeRLMRunner(workspace_root=ws, api_key="sk-test-secret-do-not-leak")
+    assert getattr(runner, "api_key", None) is None
+
+    ev = SafeReplAstEvaluator(runner.repl_globals)
+
+    # 1. Path / pathlib escapes blocked (Path, WORKSPACE, STAGING_DIR are PurePath)
+    path_escape_payloads = [
+        f"Path({str(outside_secret)!r}).read_text()",
+        f"Path({str(outside_write)!r}).write_text('ESCAPED')",
+        "(WORKSPACE / 'sample.txt').read_text()",
+        "(WORKSPACE / '../outside_secret.txt').read_text()",
+        "(STAGING_DIR / 'x.txt').write_text('x')",
+        "from pathlib import Path",
+        f"import pathlib; pathlib.Path({str(outside_secret)!r}).read_text()",
+    ]
+    for code in path_escape_payloads:
+        buf = io.StringIO()
+        with pytest.raises((PermissionError, AttributeError)):
+            ev.execute_module(code, buf)
+    assert not outside_write.exists()
+
+    # 2. str.format / format_map / string.Formatter closure & dunder escapes blocked
+    format_escape_payloads = [
+        '"{0.__closure__[0].cell_contents}".format(llm_query)',
+        '"{0.__globals__}".format(llm_query)',
+        '"{0.__class__}".format(1)',
+        '"{x}".format_map({"x": 1})',
+        'str.format("{0}", 1)',
+        "import string; string.Formatter()",
+        "from string import Formatter",
+        '"{0.vformat}".format(1)',
+        '"{0.get_field}".format(1)',
+        '"{0.get_value}".format(1)',
+    ]
+    for code in format_escape_payloads:
+        buf = io.StringIO()
+        with pytest.raises((PermissionError, AttributeError)):
+            ev.execute_module(code, buf)
+
+    # 3. string.Template rejects attribute/closure traversal
+    with pytest.raises(ValueError):
+        ev.execute_module('import string; string.Template("${x.__closure__}").substitute(x=llm_query)', io.StringIO())
+
+    # 4. Safe f-strings, PurePath lexical ops, string.Template, and FINAL() still pass
+    buf_ok = io.StringIO()
+    with pytest.raises(FinalAnswerException) as fa:
+        ev.execute_module(
+            "import string\n"
+            "from pathlib import PurePath\n"
+            "p = PurePath('src') / 'main.rs'\n"
+            "t = string.Template('ok:$v').substitute(v=1 + 2)\n"
+            "txt = read_file_range('sample.txt', 1, 5)\n"
+            "FINAL(f'{p}|{t}|{txt}')\n",
+            buf_ok,
+        )
+    assert fa.value.answer.rstrip("\r\n") in (
+        "src/main.rs|ok:3|1: inside_ok",
+        r"src\main.rs|ok:3|1: inside_ok",
+    )

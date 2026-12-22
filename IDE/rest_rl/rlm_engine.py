@@ -35,9 +35,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
-from pathlib import Path
+from pathlib import Path, PurePath
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
@@ -730,7 +731,15 @@ _BLOCKED_REPL_ATTR_EXACT = frozenset({
     "func_code",
     "func_closure",
     "mro",
+    "format",
+    "format_map",
+    "vformat",
+    "get_field",
+    "get_value",
+    "Formatter",
 })
+
+_RUNNER_API_KEYS: "weakref.WeakKeyDictionary[Any, Optional[str]]" = weakref.WeakKeyDictionary()
 
 _ALLOWED_REPL_BUILTIN_CALLABLES = frozenset({
     "len", "range", "enumerate", "zip", "map", "filter", "sorted", "reversed",
@@ -775,11 +784,22 @@ def _get_safe_repl_modules() -> Dict[str, Any]:
             "collections": collections,
             "itertools": itertools,
             "functools": functools,
-            "string": string,
+            "string": SimpleNamespace(
+                ascii_letters=string.ascii_letters,
+                ascii_lowercase=string.ascii_lowercase,
+                ascii_uppercase=string.ascii_uppercase,
+                digits=string.digits,
+                hexdigits=string.hexdigits,
+                octdigits=string.octdigits,
+                printable=string.printable,
+                punctuation=string.punctuation,
+                whitespace=string.whitespace,
+                capwords=string.capwords,
+                Template=string.Template,
+            ),
             "typing": typing,
             "statistics": statistics,
             "pathlib": SimpleNamespace(
-                Path=_pathlib.Path,
                 PurePath=_pathlib.PurePath,
                 PurePosixPath=_pathlib.PurePosixPath,
                 PureWindowsPath=_pathlib.PureWindowsPath,
@@ -1243,6 +1263,11 @@ class SafeReplAstEvaluator:
             return _lam
         if isinstance(node, ast.Call):
             fn = self._eval_expr(node.func, env)
+            if fn in (str.format, str.format_map) or (
+                isinstance(getattr(fn, "__self__", None), str)
+                and getattr(fn, "__name__", "") in ("format", "format_map")
+            ):
+                raise PermissionError("str.format/format_map is blocked in RLM REPL.")
             pos_args: List[Any] = []
             for a in node.args:
                 if isinstance(a, ast.Starred):
@@ -1329,7 +1354,7 @@ class NativeRLMRunner:
         self.base_url = base_url
         self.root_model = root_model
         self.sub_model = sub_model or root_model
-        self.api_key = api_key or os.getenv("OPENAI_API_KEY")
+        _RUNNER_API_KEYS[self] = api_key or os.getenv("OPENAI_API_KEY")
         self.max_iterations = max_iterations
         self.persistent = persistent
         self.compaction = compaction
@@ -1362,11 +1387,11 @@ class NativeRLMRunner:
         self.repl_globals = {
             "__name__": "__repl__",
             "_SAFE_BUILTINS": safe_builtins,
-            "WORKSPACE": self.workspace_root,
-            "STAGING_DIR": self.staging_dir,
+            "WORKSPACE": PurePath(self.workspace_root),
+            "STAGING_DIR": PurePath(self.staging_dir),
             "_RUN_ID": self.run_id,
             "STAGED_PATCHES": [],
-            "Path": Path,
+            "Path": PurePath,
         }
 
         runner_ref = self
@@ -1393,7 +1418,7 @@ class NativeRLMRunner:
                 runner_ref.base_url,
                 raw_model.strip(),
                 [{"role": "user", "content": clean_prompt}],
-                api_key=runner_ref.api_key,
+                api_key=_RUNNER_API_KEYS.get(runner_ref),
                 cancel_event=runner_ref.cancel_event,
             )
             with subcall_lock:
@@ -1646,7 +1671,7 @@ class NativeRLMRunner:
                     self.base_url,
                     self.root_model,
                     messages,
-                    api_key=self.api_key,
+                    api_key=_RUNNER_API_KEYS.get(self),
                     cancel_event=self.cancel_event,
                 )
             except Exception as e:
@@ -1756,7 +1781,7 @@ class NativeRLMRunner:
                     self.base_url,
                     self.root_model,
                     messages,
-                    api_key=self.api_key,
+                    api_key=_RUNNER_API_KEYS.get(self),
                     cancel_event=self.cancel_event,
                 )
                 m = re.search(r"FINAL\s*\(([\s\S]*?)\)\s*$", synth_resp.strip())
