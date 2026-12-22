@@ -865,7 +865,7 @@ class ModelFusionRLMLogger:
 # ---------------------------------------------------------------------------
 # OpenAI-Compatible HTTP Client with Ollama Auto-Discovery
 # ---------------------------------------------------------------------------
-_ALLOWED_REMOTE_AUTH_HOSTS = frozenset({
+ALLOWED_HOSTS = frozenset({
     "api.openai.com",
     "openrouter.ai",
     "api.anthropic.com",
@@ -877,6 +877,10 @@ _ALLOWED_REMOTE_AUTH_HOSTS = frozenset({
 
 _BLOCKED_HTTP_METHODS = frozenset({"TRACE", "TRACK", "CONNECT"})
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "POST"})
+
+
+def is_allowed_host(host: str) -> bool:
+    return host.strip().lower() in ALLOWED_HOSTS
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -972,7 +976,7 @@ def _safe_http_request_json(
         headers["Content-Length"] = str(len(req_data))
 
     if api_key:
-        if scheme == "https" and not is_loopback and host_lower in _ALLOWED_REMOTE_AUTH_HOSTS:
+        if scheme == "https" and not is_loopback and is_allowed_host(host_lower) and host_lower in ALLOWED_HOSTS:
             headers["Authorization"] = f"Bearer {api_key}"
         elif not is_loopback:
             raise PermissionError(
@@ -1178,7 +1182,7 @@ def _check_safe_attr(name: str) -> None:
 class SafeReplAstEvaluator:
     """
     Pure-Python AST interpreter for ModelFusion RLM REPL blocks.
-    Replaces raw exec()/eval() and global sys.stdout redirection with explicit,
+    Replaces dynamic code strings and global sys.stdout redirection with explicit,
     fail-closed AST dispatch, import allowlisting, and isolated output capture.
     """
 
@@ -1763,7 +1767,7 @@ class NativeRLMRunner:
 
         subcall_lock = threading.Lock()
 
-        def _llm_query(prompt: str, model: Optional[str] = None) -> str:
+        def _subcall_lm(prompt: str, model: Optional[str] = None) -> str:
             if runner_ref.cancel_event.is_set():
                 raise InterruptedError("Cancelled by user request.")
             clean_prompt = str(prompt) if not isinstance(prompt, str) else prompt
@@ -1782,7 +1786,7 @@ class NativeRLMRunner:
                 runner_ref.subcall_count += 1
             return res
 
-        def _llm_query_batched(prompts: List[str], max_concurrency: int = 4) -> List[str]:
+        def _subcall_lm_batch(prompts: List[str], max_concurrency: int = 4) -> List[str]:
             if runner_ref.cancel_event.is_set():
                 raise InterruptedError("Cancelled by user request.")
             prompt_list = [str(p).replace("\x00", "") for p in prompts[:64]]
@@ -1798,7 +1802,7 @@ class NativeRLMRunner:
                     return
                 with sem:
                     w_t0 = time.time()
-                    ans = _llm_query(q)
+                    ans = _subcall_lm(q)
                     w_ms = int(round((time.time() - w_t0) * 1000))
                     with lock:
                         results.append((idx, ans, w_ms))
@@ -1842,8 +1846,8 @@ class NativeRLMRunner:
 
         self.repl_globals["FINAL"] = _FINAL
         self.repl_globals["FINAL_VAR"] = _FINAL_VAR
-        self.repl_globals["llm_query"] = _llm_query
-        self.repl_globals["llm_query_batched"] = _llm_query_batched
+        self.repl_globals["llm_query"] = _subcall_lm
+        self.repl_globals["llm_query_batched"] = _subcall_lm_batch
         self.repl_globals["read_file_range"] = _wrapped_read_file_range
         self.repl_globals["list_workspace_files"] = _wrapped_list_workspace_files
         self.repl_globals["search_codebase"] = _wrapped_search_codebase

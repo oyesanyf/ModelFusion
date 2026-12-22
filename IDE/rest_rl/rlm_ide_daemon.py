@@ -167,7 +167,7 @@ class RLMController:
         self.engine.reset()
         return {"reset": True}
 
-    def handle_task(self, req_id: Any, params: Dict[str, Any]) -> None:
+    def dispatch_task(self, req_id: Any, params: Dict[str, Any]) -> None:
         """Executes a validated rlm/complete request and streams events."""
         if not isinstance(params, dict):
             send_rpc({
@@ -363,7 +363,7 @@ def run_daemon(controller: RLMController) -> None:
 
         elif method == "rlm/complete":
             worker = threading.Thread(
-                target=controller.handle_task,
+                target=controller.dispatch_task,
                 args=(req_id, params),
                 daemon=True,
             )
