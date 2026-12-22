@@ -421,32 +421,77 @@ pub fn validate_safe_relative_path(rel_path: &str) -> Result<PathBuf> {
     Ok(p.to_path_buf())
 }
 
+/// Validates and canonicalizes a workspace root directory before any subpath joins.
+fn validate_safe_workspace_root(workspace_path: &str) -> Result<PathBuf> {
+    let trimmed = workspace_path.trim();
+    if trimmed.is_empty() {
+        bail!("Workspace path cannot be empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") || trimmed.contains('\0') {
+        bail!("Percent-encoded or null-byte sequence forbidden in workspace path");
+    }
+    let raw = Path::new(trimmed);
+    for component in raw.components() {
+        if matches!(component, Component::ParentDir) {
+            bail!("Parent directory traversal ('..') forbidden in workspace path: '{}'", trimmed);
+        }
+    }
+    if !raw.is_dir() {
+        bail!("Workspace directory does not exist or is not a directory: '{}'", trimmed);
+    }
+    let canon = raw.canonicalize()
+        .with_context(|| format!("Failed to canonicalize workspace directory '{}'", trimmed))?;
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(stripped));
+        }
+    }
+    Ok(canon)
+}
+
 /// Atomically applies a staged patch to the target file inside `workspace_path`.
 /// Verifies SHA-256 base hash parity if provided, ensuring zero lost updates or race conditions.
 pub fn apply_staged_patch(req: StagedPatchRequest) -> Result<StagedPatchResponse> {
     let clean_rel = validate_safe_relative_path(&req.rel_path)?;
-    let ws_path = PathBuf::from(&req.workspace_path);
-    if !ws_path.is_dir() {
-        bail!("Workspace directory does not exist or is not a directory: '{}'", req.workspace_path);
-    }
+    let canonical_ws = validate_safe_workspace_root(&req.workspace_path)?;
+    let target_path = canonical_ws.join(&clean_rel);
 
-    let target_path = ws_path.join(clean_rel);
-
-    // Verify canonical boundary confinement
+    // Canonicalize deepest existing ancestor and verify root-separator boundary confinement
     let normalized_target = if target_path.exists() {
         clean_canonicalize(&target_path)
     } else {
-        let parent = target_path.parent().context("Invalid target file parent")?;
-        if parent.exists() {
-            clean_canonicalize(parent).join(target_path.file_name().unwrap())
-        } else {
-            target_path.clone()
+        let mut probe = target_path.as_path();
+        let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+        while !probe.exists() {
+            if let Some(name) = probe.file_name() {
+                tail_parts.push(name.to_os_string());
+                probe = probe.parent().context("Invalid target file parent")?;
+            } else {
+                bail!("No existing workspace ancestor for '{}'", target_path.display());
+            }
         }
+        let mut base = clean_canonicalize(probe);
+        if !base.starts_with(&canonical_ws) {
+            bail!("Target ancestor '{}' resolves outside workspace '{}'", base.display(), canonical_ws.display());
+        }
+        for part in tail_parts.into_iter().rev() {
+            base.push(part);
+        }
+        base
     };
 
-    let canonical_ws = clean_canonicalize(&ws_path);
-    if !normalized_target.starts_with(&canonical_ws) && !target_path.starts_with(&ws_path) {
-        bail!("Target path '{}' resolves outside workspace '{}'", target_path.display(), ws_path.display());
+    let ws_norm_str = canonical_ws.to_string_lossy();
+    let ws_with_sep = if ws_norm_str.ends_with(std::path::MAIN_SEPARATOR) {
+        ws_norm_str.to_string()
+    } else {
+        format!("{}{}", ws_norm_str, std::path::MAIN_SEPARATOR)
+    };
+    let target_norm_str = normalized_target.to_string_lossy();
+    if !normalized_target.starts_with(&canonical_ws) || !target_norm_str.starts_with(&ws_with_sep) {
+        bail!("Target path '{}' resolves outside workspace '{}'", normalized_target.display(), canonical_ws.display());
     }
 
     // Base hash conflict verification
@@ -810,12 +855,19 @@ impl RlmOrchestrator {
 
     /// Executes RLM completion pipeline across persistent sidecar REPL.
     pub async fn execute_complete(&self, req: RlmCompleteRequest) -> Result<serde_json::Value> {
-        let ws_str = req.workspace_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
-        let ws_path = PathBuf::from(ws_str);
-        let resolved_ws = if ws_path.is_dir() {
-            clean_canonicalize(&ws_path)
-        } else {
-            std::env::current_dir().map(|p| clean_canonicalize(&p)).unwrap_or_else(|_| PathBuf::from("."))
+        let resolved_ws = match req.workspace_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ws_str) => match validate_safe_workspace_root(ws_str) {
+                Ok(canon) => canon,
+                Err(_) if !ws_str.contains('\0') && !ws_str.contains("..") => {
+                    let cwd = std::env::current_dir()?;
+                    clean_canonicalize(&cwd)
+                }
+                Err(e) => return Err(e),
+            },
+            None => {
+                let cwd = std::env::current_dir()?;
+                clean_canonicalize(&cwd)
+            }
         };
 
         let (root_model, sub_model) = select_rlm_models(

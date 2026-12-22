@@ -17,6 +17,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -61,10 +62,31 @@ def normalize_workspace_path(path_input: Any) -> Path:
     return p
 
 
+_ALLOWED_RPC_METHODS = frozenset({"rlm/status", "rlm/cancel", "rlm/reset", "rlm/complete"})
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def _sanitize_run_id(raw_id: Any) -> str:
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        return f"run_{int(time.time() * 1000)}"
+    cleaned = _SAFE_ID_RE.sub("_", raw_id.strip())[:128]
+    return cleaned or f"run_{int(time.time() * 1000)}"
+
+
+def _validate_model_name(raw_model: Any, label: str) -> str:
+    if not isinstance(raw_model, str):
+        raise ValueError(f"Invalid {label}: expected string.")
+    cleaned = raw_model.strip()
+    if not cleaned or len(cleaned) > 200 or any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Invalid {label}: illegal characters or empty value.")
+    return cleaned
+
+
 def send_rpc(msg: Dict[str, Any]) -> None:
-    """Thread-safe JSON-RPC message dispatcher to duplicated stdout."""
+    """Thread-safe JSON-RPC message dispatcher to duplicated stdout with strict NDJSON framing."""
     global _rpc_out
-    line = json.dumps(msg) + "\n"
+    serialized = json.dumps(msg, ensure_ascii=True, allow_nan=False)
+    line = serialized.replace("\r", "\\r").replace("\n", "\\n") + "\n"
     with _write_lock:
         if _rpc_out:
             _rpc_out.write(line)
@@ -144,9 +166,19 @@ class RLMController:
         return {"reset": True}
 
     def handle_task(self, req_id: Any, params: Dict[str, Any]) -> None:
-        """Executes a single rlm/complete request and streams events."""
-        run_id = params.get("run_id") or f"run_{int(time.time() * 1000)}"
-        prompt = params.get("prompt") or params.get("task") or ""
+        """Executes a validated rlm/complete request and streams events."""
+        if not isinstance(params, dict):
+            send_rpc({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "ok": False,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object."},
+            })
+            return
+
+        run_id = _sanitize_run_id(params.get("run_id"))
+        raw_prompt = params.get("prompt") if params.get("prompt") is not None else params.get("task")
+        prompt = raw_prompt if isinstance(raw_prompt, str) else (str(raw_prompt) if raw_prompt is not None else "")
 
         # Rich IDE / Browser context bundle support
         extra_keys = ("active_file", "selection", "open_buffers", "git_diff", "browser_tabs")
@@ -162,26 +194,41 @@ class RLMController:
         else:
             context = params.get("context") or params.get("context_payload") or ""
 
-        custom_system_prompt = params.get("custom_system_prompt")
+        raw_sys = params.get("custom_system_prompt")
+        custom_system_prompt = raw_sys if isinstance(raw_sys, str) else None
 
-        # Per-request overrides
-        if params.get("root_model"):
-            self.engine.root_model = params["root_model"]
-            self.engine.native_runner.root_model = params["root_model"]
-        if params.get("sub_model"):
-            self.engine.sub_model = params["sub_model"]
-            self.engine.native_runner.sub_model = params["sub_model"]
-        if params.get("max_iterations"):
-            self.engine.native_runner.max_iterations = int(params["max_iterations"])
-        if params.get("sandbox_mode"):
-            mode = str(params["sandbox_mode"]).lower()
-            if mode == "auto":
-                mode = "job"
-            self.engine.sandbox_mode = mode
-            self.engine.native_runner.sandbox_mode = mode
-        if "persistent" in params:
-            self.engine.persistent = bool(params["persistent"])
-            self.engine.native_runner.persistent = bool(params["persistent"])
+        # Per-request validated overrides
+        try:
+            if params.get("root_model"):
+                rm = _validate_model_name(params["root_model"], "root_model")
+                self.engine.root_model = rm
+                self.engine.native_runner.root_model = rm
+            if params.get("sub_model"):
+                sm = _validate_model_name(params["sub_model"], "sub_model")
+                self.engine.sub_model = sm
+                self.engine.native_runner.sub_model = sm
+            if params.get("max_iterations") is not None:
+                iters = max(1, min(50, int(params["max_iterations"])))
+                self.engine.native_runner.max_iterations = iters
+            if params.get("sandbox_mode"):
+                mode = str(params["sandbox_mode"]).strip().lower()
+                if mode == "auto":
+                    mode = "job"
+                if mode not in ("job", "docker"):
+                    raise ValueError(f"Unsupported sandbox_mode '{mode}'")
+                self.engine.sandbox_mode = mode
+                self.engine.native_runner.sandbox_mode = mode
+            if "persistent" in params:
+                self.engine.persistent = bool(params["persistent"])
+                self.engine.native_runner.persistent = bool(params["persistent"])
+        except (TypeError, ValueError) as ve:
+            send_rpc({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "ok": False,
+                "error": {"code": -32602, "message": f"Invalid params: {ve}"},
+            })
+            return
 
         with self._state_lock:
             self.is_running = True
@@ -249,6 +296,15 @@ def run_daemon(controller: RLMController) -> None:
             })
             continue
 
+        if not isinstance(req, dict):
+            send_rpc({
+                "jsonrpc": "2.0",
+                "id": None,
+                "ok": False,
+                "error": {"code": -32600, "message": "Invalid Request: expected JSON object."},
+            })
+            continue
+
         req_id = req.get("id")
         method = req.get("method")
         params = req.get("params", {})
@@ -257,6 +313,24 @@ def run_daemon(controller: RLMController) -> None:
         if not method and "prompt" in req:
             method = "rlm/complete"
             params = req
+
+        if not isinstance(method, str) or method not in _ALLOWED_RPC_METHODS:
+            send_rpc({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "ok": False,
+                "error": {"code": -32601, "message": f"Method '{method}' not found."},
+            })
+            continue
+
+        if not isinstance(params, dict):
+            send_rpc({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "ok": False,
+                "error": {"code": -32602, "message": "Invalid params: expected object."},
+            })
+            continue
 
         if method == "rlm/status":
             send_rpc({

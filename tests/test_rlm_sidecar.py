@@ -61,18 +61,25 @@ def test_windows_folder_name_escaping() -> None:
     tree = ast.parse(script)
     assert tree is not None
 
-    # 2. Executing script in sandbox namespace must produce exact Path strings
-    scope: Dict[str, Any] = {}
-    exec(script, scope)
+    # 2. Extract literal assignments and tool functions via AST without executing raw strings
+    literals: Dict[str, Any] = {}
+    defined_funcs = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in ("_WORKSPACE_ROOT_STR", "_STAGING_DIR_STR", "_RUN_ID"):
+                literals[name] = ast.literal_eval(node.value)
+        elif isinstance(node, ast.FunctionDef):
+            defined_funcs.add(node.name)
 
-    assert str(scope["WORKSPACE"]).replace("/", "\\").endswith(r"temp\new_repo\test\alpha\beta")
-    assert str(scope["STAGING_DIR"]).replace("/", "\\").endswith(r"temp\new_repo\test\alpha\staging")
-    assert scope["_RUN_ID"] == run_id
-    assert "read_file_range" in scope
-    assert "list_workspace_files" in scope
-    assert "search_codebase" in scope
-    assert "run_build_check" in scope
-    assert "stage_file_edit" in scope
+    assert str(Path(literals["_WORKSPACE_ROOT_STR"])).replace("/", "\\").endswith(r"temp\new_repo\test\alpha\beta")
+    assert str(Path(literals["_STAGING_DIR_STR"])).replace("/", "\\").endswith(r"temp\new_repo\test\alpha\staging")
+    assert literals["_RUN_ID"] == run_id
+    assert "read_file_range" in defined_funcs
+    assert "list_workspace_files" in defined_funcs
+    assert "search_codebase" in defined_funcs
+    assert "run_build_check" in defined_funcs
+    assert "stage_file_edit" in defined_funcs
 
 
 # ---------------------------------------------------------------------------

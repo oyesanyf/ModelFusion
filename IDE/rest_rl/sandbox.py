@@ -6899,12 +6899,12 @@ def _main():
         real_ws,
         safe_pytest_dirs_init,
     )
-    del _install_guards, raw_solution, real_solution, raw_test, real_test, real_ws, safe_pytest_dirs_init
+    del _install_guards, raw_solution, real_solution, raw_test, real_ws, safe_pytest_dirs_init
 
     if runner_type == "pytest":
         basetemp_dir = os.path.join(real_temp, "_pytest_tmp")
         root_dir = real_temp
-        del real_temp
+        del real_temp, real_test
         rc = pytest.main([
             test_file,
             "-v",
@@ -6918,8 +6918,16 @@ def _main():
         ])
         sys.exit(rc)
     else:
-        abs_test_path = os.path.join(real_temp, test_file) if not os.path.isabs(test_file) else test_file
-        del real_temp
+        root_dir = os.path.realpath(real_temp)
+        allowed_test_real = os.path.realpath(real_test)
+        del real_temp, real_test
+        if os.path.isabs(test_file):
+            abs_test_path = os.path.realpath(test_file)
+        else:
+            joined_test_path = os.path.join(root_dir, test_file)
+            abs_test_path = os.path.realpath(joined_test_path)
+        if os.path.commonpath([root_dir, abs_test_path]) != root_dir and abs_test_path != allowed_test_real:
+            raise PermissionError(f"Sandbox test path escapes verified root: {test_file}")
         if os.path.isfile(abs_test_path):
             _ut_spec = _sb_importlib_util.spec_from_file_location("_sandbox_test_module", abs_test_path)
             if _ut_spec is not None and _ut_spec.loader is not None:

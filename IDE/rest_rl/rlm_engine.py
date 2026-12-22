@@ -20,12 +20,16 @@ import difflib
 import fnmatch
 import hashlib
 import io
+import ipaddress
 import json
 import logging
+import math
+import operator
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -36,6 +40,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 logger = logging.getLogger("rest_rl.rlm_engine")
@@ -859,13 +864,152 @@ class ModelFusionRLMLogger:
 # ---------------------------------------------------------------------------
 # OpenAI-Compatible HTTP Client with Ollama Auto-Discovery
 # ---------------------------------------------------------------------------
+_ALLOWED_REMOTE_AUTH_HOSTS = frozenset({
+    "api.openai.com",
+    "openrouter.ai",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.mistral.ai",
+})
+
+_BLOCKED_HTTP_METHODS = frozenset({"TRACE", "TRACK", "CONNECT"})
+_ALLOWED_HTTP_METHODS = frozenset({"GET", "POST"})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses HTTP redirects to prevent SSRF redirect bypasses."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise PermissionError(f"HTTP redirect ({code}) blocked by SSRF policy.")
+
+
+_SAFE_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().lower().strip("[]")
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _get_allowed_remote_hosts() -> Set[str]:
+    hosts = set(_ALLOWED_REMOTE_AUTH_HOSTS)
+    extra = os.getenv("MODELFUSION_ALLOWED_LLM_HOSTS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().lower()
+        if cleaned:
+            hosts.add(cleaned)
+    return hosts
+
+
+def _validate_http_endpoint(url: str, method: str = "GET") -> Tuple[str, str, bool]:
+    """
+    Validates outbound HTTP URL and method against SSRF, private/metadata IPs,
+    redirect smuggling, and unsafe TRACE/TRACK methods.
+    Returns (validated_url, host_lower, is_loopback).
+    """
+    norm_method = method.strip().upper()
+    if norm_method in _BLOCKED_HTTP_METHODS or norm_method not in _ALLOWED_HTTP_METHODS:
+        raise PermissionError(f"HTTP method '{norm_method}' rejected by endpoint security policy.")
+
+    clean_url = url.strip()
+    if any(ch in clean_url for ch in ("\r", "\n", "\x00")):
+        raise PermissionError("Control characters forbidden in endpoint URL.")
+
+    parsed = urllib.parse.urlparse(clean_url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise PermissionError(f"Unsupported URL scheme '{scheme}'.")
+    if parsed.username is not None or parsed.password is not None:
+        raise PermissionError("Embedded URL credentials are forbidden.")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise PermissionError("Missing hostname in endpoint URL.")
+    host_lower = hostname.lower()
+    is_loopback = _is_loopback_host(host_lower)
+
+    if not is_loopback:
+        port = parsed.port or (443 if scheme == "https" else 80)
+        try:
+            addr_infos = socket.getaddrinfo(host_lower, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise PermissionError(f"DNS resolution failed for host '{host_lower}': {exc}") from exc
+        if not addr_infos:
+            raise PermissionError(f"No IP addresses resolved for host '{host_lower}'.")
+
+        for info in addr_infos:
+            raw_ip = info[4][0].split("%")[0]
+            ip_obj = ipaddress.ip_address(raw_ip)
+            mapped_v4 = getattr(ip_obj, "ipv4_mapped", None)
+            if mapped_v4 is not None:
+                ip_obj = mapped_v4
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_unspecified
+                or ip_obj.is_reserved
+                or not ip_obj.is_global
+            ):
+                raise PermissionError(f"SSRF blocked non-public address {ip_obj} for host '{host_lower}'.")
+
+    rebuilt = urllib.parse.urlunparse((scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
+    return rebuilt, host_lower, is_loopback
+
+
+def _build_validated_request(
+    url: str,
+    method: str,
+    data: Optional[bytes] = None,
+    api_key: Optional[str] = None,
+) -> urllib.request.Request:
+    validated_url, host_lower, is_loopback = _validate_http_endpoint(url, method=method)
+    parsed = urllib.parse.urlparse(validated_url)
+    headers: Dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": "ModelFusion-RLM/1.0",
+    }
+    if api_key:
+        if parsed.scheme == "https" and not is_loopback and host_lower in _get_allowed_remote_hosts():
+            headers["Authorization"] = f"Bearer {api_key}"
+        elif is_loopback:
+            # Never transmit cloud credentials over plaintext HTTP to loopback unless HTTPS
+            if parsed.scheme == "https":
+                headers["Authorization"] = f"Bearer {api_key}"
+        else:
+            raise PermissionError(
+                f"Refusing to attach Authorization credential for unallowlisted or non-HTTPS endpoint '{host_lower}'."
+            )
+    return urllib.request.Request(validated_url, data=data, headers=headers, method=method.strip().upper())
+
+
+def _safe_http_request_json(
+    url: str,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    api_key: Optional[str] = None,
+    timeout: float = 60.0,
+) -> Dict[str, Any]:
+    req_data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req_obj = _build_validated_request(url, method=method, data=req_data, api_key=api_key)
+    with _SAFE_HTTP_OPENER.open(req_obj, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+        return json.loads(body)
+
+
 def discover_best_ollama_model(base_url: str = "http://127.0.0.1:11434") -> Optional[str]:
     """Queries Ollama /api/tags and selects the best installed model."""
     try:
         url = f"{base_url.rstrip('/')}/api/tags"
-        req = urllib.request.Request(url, headers={"User-Agent": "ModelFusion-RLM/1.0"})
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        data = _safe_http_request_json(url, method="GET", timeout=1.5)
         models = [m.get("name", "") for m in data.get("models", [])]
         if not models:
             return None
@@ -899,7 +1043,7 @@ def call_chat_completions(
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
     """
-    Calls an OpenAI-compatible /v1/chat/completions endpoint using standard urllib.
+    Calls an OpenAI-compatible /v1/chat/completions endpoint using validated SSRF-safe HTTP client.
     Supports timeout, cancellation check, and Ollama auto-recovery.
     """
     if cancel_event and cancel_event.is_set():
@@ -918,24 +1062,12 @@ def call_chat_completions(
     if sampling_args:
         payload.update(sampling_args)
 
-    req_data = json.dumps(payload).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "ModelFusion-RLM/1.0",
-    }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
-
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(body)
-            choices = parsed.get("choices", [])
-            if choices:
-                return choices[0].get("message", {}).get("content", "")
-            return ""
+        parsed = _safe_http_request_json(url, method="POST", payload=payload, api_key=api_key, timeout=timeout)
+        choices = parsed.get("choices", [])
+        if choices:
+            return choices[0].get("message", {}).get("content", "")
+        return ""
     except urllib.error.HTTPError as e:
         # Check if model is missing or 404 in Ollama
         if e.code == 404 or "not found" in str(e).lower():
@@ -944,12 +1076,8 @@ def call_chat_completions(
             if alt_model and alt_model != model:
                 logger.info("Ollama model '%s' unavailable, auto-falling back to '%s'", model, alt_model)
                 payload["model"] = alt_model
-                req_data2 = json.dumps(payload).encode("utf-8")
-                req2 = urllib.request.Request(url, data=req_data2, headers=headers, method="POST")
-                with urllib.request.urlopen(req2, timeout=timeout) as resp:
-                    body = resp.read().decode("utf-8", errors="replace")
-                    parsed = json.loads(body)
-                    return parsed.get("choices", [{}])[0].get("message", {}).get("content", "")
+                parsed2 = _safe_http_request_json(url, method="POST", payload=payload, api_key=api_key, timeout=timeout)
+                return parsed2.get("choices", [{}])[0].get("message", {}).get("content", "")
         raise
 
 
@@ -961,6 +1089,603 @@ class FinalAnswerException(Exception):
     def __init__(self, answer: Any) -> None:
         super().__init__("FINAL answer emitted")
         self.answer = answer
+
+
+class _LoopBreak(Exception):
+    pass
+
+
+class _LoopContinue(Exception):
+    pass
+
+
+class _FuncReturn(Exception):
+    def __init__(self, value: Any) -> None:
+        super().__init__()
+        self.value = value
+
+
+_BLOCKED_REPL_ATTR_EXACT = frozenset({
+    "gi_frame",
+    "gi_code",
+    "cr_frame",
+    "cr_code",
+    "ag_frame",
+    "ag_code",
+    "f_back",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+    "func_globals",
+    "func_code",
+    "func_closure",
+    "mro",
+})
+
+_ALLOWED_REPL_BUILTIN_CALLABLES = frozenset({
+    "len", "range", "enumerate", "zip", "map", "filter", "sorted", "reversed",
+    "min", "max", "sum", "any", "all", "abs", "round", "pow", "divmod",
+    "int", "float", "str", "bool", "list", "dict", "set", "tuple", "frozenset",
+    "bytes", "bytearray", "chr", "ord", "repr", "isinstance", "issubclass",
+    "hasattr", "type", "print",
+    "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+    "AssertionError", "RuntimeError", "PermissionError", "FileNotFoundError",
+    "NameError", "ZeroDivisionError",
+})
+
+_SAFE_REPL_MODULES: Optional[Dict[str, Any]] = None
+
+
+def _get_safe_repl_modules() -> Dict[str, Any]:
+    global _SAFE_REPL_MODULES
+    if _SAFE_REPL_MODULES is None:
+        import collections
+        import datetime
+        import functools
+        import itertools
+        import pathlib as _pathlib
+        import statistics
+        import string
+        import typing
+
+        _SAFE_REPL_MODULES = {
+            "sys": SimpleNamespace(
+                executable=sys.executable,
+                platform=sys.platform,
+                version=sys.version,
+                version_info=sys.version_info,
+            ),
+            "math": math,
+            "json": json,
+            "re": re,
+            "difflib": difflib,
+            "fnmatch": fnmatch,
+            "hashlib": hashlib,
+            "datetime": datetime,
+            "collections": collections,
+            "itertools": itertools,
+            "functools": functools,
+            "string": string,
+            "typing": typing,
+            "statistics": statistics,
+            "pathlib": SimpleNamespace(
+                Path=_pathlib.Path,
+                PurePath=_pathlib.PurePath,
+                PurePosixPath=_pathlib.PurePosixPath,
+                PureWindowsPath=_pathlib.PureWindowsPath,
+            ),
+        }
+    return _SAFE_REPL_MODULES
+
+
+def _check_safe_attr(name: str) -> None:
+    if name.startswith("_") or name in _BLOCKED_REPL_ATTR_EXACT:
+        raise PermissionError(f"Access to protected attribute '{name}' is blocked in RLM REPL.")
+
+
+class SafeReplAstEvaluator:
+    """
+    Pure-Python AST interpreter for ModelFusion RLM REPL blocks.
+    Replaces raw exec()/eval() and global sys.stdout redirection with explicit,
+    fail-closed AST dispatch, import allowlisting, and isolated output capture.
+    """
+
+    _BIN_OPS = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+        ast.LShift: operator.lshift,
+        ast.RShift: operator.rshift,
+        ast.BitOr: operator.or_,
+        ast.BitXor: operator.xor,
+        ast.BitAnd: operator.and_,
+        ast.MatMult: operator.matmul,
+    }
+
+    _UNARY_OPS = {
+        ast.UAdd: operator.pos,
+        ast.USub: operator.neg,
+        ast.Not: operator.not_,
+        ast.Invert: operator.invert,
+    }
+
+    _CMP_OPS = {
+        ast.Eq: operator.eq,
+        ast.NotEq: operator.ne,
+        ast.Lt: operator.lt,
+        ast.LtE: operator.le,
+        ast.Gt: operator.gt,
+        ast.GtE: operator.ge,
+        ast.Is: operator.is_,
+        ast.IsNot: operator.is_not,
+        ast.In: lambda a, b: a in b,
+        ast.NotIn: lambda a, b: a not in b,
+    }
+
+    def __init__(self, globals_env: Dict[str, Any], max_ops: int = 200_000) -> None:
+        self.globals_env = globals_env
+        self.max_ops = max_ops
+        self._ops = 0
+
+    def _tick(self) -> None:
+        self._ops += 1
+        if self._ops > self.max_ops:
+            raise RuntimeError("REPL operation budget exceeded.")
+
+    def execute_module(self, code: str, stdout_buf: io.StringIO) -> Optional[Any]:
+        """Parses and evaluates a code block cleanly, returning trailing Expr value if any."""
+        tree = ast.parse(code)
+        self._ops = 0
+
+        def _repl_print(*args: Any, sep: str = " ", end: str = "\n", **_kw: Any) -> None:
+            stdout_buf.write(sep.join(str(a) for a in args) + end)
+
+        prev_print = self.globals_env.get("print")
+        self.globals_env["print"] = _repl_print
+        try:
+            body = tree.body
+            if not body:
+                return None
+            if isinstance(body[-1], ast.Expr):
+                for stmt in body[:-1]:
+                    self._exec_stmt(stmt, self.globals_env)
+                return self._eval_expr(body[-1].value, self.globals_env)
+            for stmt in body:
+                self._exec_stmt(stmt, self.globals_env)
+            return None
+        finally:
+            if prev_print is not None:
+                self.globals_env["print"] = prev_print
+
+    def _lookup(self, name: str, env: Dict[str, Any]) -> Any:
+        if name in env:
+            return env[name]
+        if name in self.globals_env:
+            return self.globals_env[name]
+        safe_b = self.globals_env.get("_SAFE_BUILTINS", {})
+        if name in safe_b:
+            return safe_b[name]
+        raise NameError(f"name '{name}' is not defined")
+
+    def _assign_target(self, target: ast.AST, value: Any, env: Dict[str, Any]) -> None:
+        if isinstance(target, ast.Name):
+            env[target.id] = value
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            seq = list(value)
+            starred_idx = None
+            for i, elt in enumerate(target.elts):
+                if isinstance(elt, ast.Starred):
+                    starred_idx = i
+                    break
+            if starred_idx is None:
+                if len(seq) != len(target.elts):
+                    raise ValueError(f"Expected {len(target.elts)} values to unpack, got {len(seq)}.")
+                for elt, val in zip(target.elts, seq):
+                    self._assign_target(elt, val, env)
+            else:
+                before = starred_idx
+                after = len(target.elts) - starred_idx - 1
+                if len(seq) < before + after:
+                    raise ValueError("Not enough values to unpack.")
+                for i in range(before):
+                    self._assign_target(target.elts[i], seq[i], env)
+                mid_end = len(seq) - after if after else len(seq)
+                self._assign_target(target.elts[starred_idx].value, seq[before:mid_end], env)
+                for j in range(after):
+                    self._assign_target(target.elts[starred_idx + 1 + j], seq[mid_end + j], env)
+        elif isinstance(target, ast.Subscript):
+            container = self._eval_expr(target.value, env)
+            idx = self._eval_expr(target.slice, env)
+            container[idx] = value
+        elif isinstance(target, ast.Attribute):
+            _check_safe_attr(target.attr)
+            obj = self._eval_expr(target.value, env)
+            setattr(obj, target.attr, value)
+        else:
+            raise PermissionError(f"Unsupported assignment target AST node: {type(target).__name__}")
+
+    def _exec_block(self, stmts: List[ast.stmt], env: Dict[str, Any]) -> None:
+        for stmt in stmts:
+            self._exec_stmt(stmt, env)
+
+    def _exec_stmt(self, stmt: ast.stmt, env: Dict[str, Any]) -> None:
+        self._tick()
+        if isinstance(stmt, ast.Expr):
+            self._eval_expr(stmt.value, env)
+        elif isinstance(stmt, ast.Assign):
+            val = self._eval_expr(stmt.value, env)
+            for tgt in stmt.targets:
+                self._assign_target(tgt, val, env)
+        elif isinstance(stmt, ast.AugAssign):
+            cur = self._eval_expr(stmt.target, env)
+            rhs = self._eval_expr(stmt.value, env)
+            op_fn = self._BIN_OPS.get(type(stmt.op))
+            if op_fn is None:
+                raise PermissionError(f"Unsupported AugAssign operator: {type(stmt.op).__name__}")
+            self._assign_target(stmt.target, op_fn(cur, rhs), env)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                val = self._eval_expr(stmt.value, env)
+                self._assign_target(stmt.target, val, env)
+        elif isinstance(stmt, ast.Delete):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    env.pop(tgt.id, None)
+                elif isinstance(tgt, ast.Subscript):
+                    container = self._eval_expr(tgt.value, env)
+                    idx = self._eval_expr(tgt.slice, env)
+                    del container[idx]
+                else:
+                    raise PermissionError(f"Unsupported del target: {type(tgt).__name__}")
+        elif isinstance(stmt, ast.Pass):
+            return
+        elif isinstance(stmt, ast.Break):
+            raise _LoopBreak()
+        elif isinstance(stmt, ast.Continue):
+            raise _LoopContinue()
+        elif isinstance(stmt, ast.Return):
+            val = self._eval_expr(stmt.value, env) if stmt.value is not None else None
+            raise _FuncReturn(val)
+        elif isinstance(stmt, ast.Raise):
+            if stmt.exc is None:
+                raise
+            exc_val = self._eval_expr(stmt.exc, env)
+            raise exc_val
+        elif isinstance(stmt, ast.Assert):
+            cond = self._eval_expr(stmt.test, env)
+            if not cond:
+                msg = self._eval_expr(stmt.msg, env) if stmt.msg is not None else "Assertion failed"
+                raise AssertionError(msg)
+        elif isinstance(stmt, ast.If):
+            if self._eval_expr(stmt.test, env):
+                self._exec_block(stmt.body, env)
+            else:
+                self._exec_block(stmt.orelse, env)
+        elif isinstance(stmt, ast.For):
+            iterable = self._eval_expr(stmt.iter, env)
+            completed_cleanly = True
+            for item in iterable:
+                self._tick()
+                self._assign_target(stmt.target, item, env)
+                try:
+                    self._exec_block(stmt.body, env)
+                except _LoopContinue:
+                    continue
+                except _LoopBreak:
+                    completed_cleanly = False
+                    break
+            if completed_cleanly:
+                self._exec_block(stmt.orelse, env)
+        elif isinstance(stmt, ast.While):
+            completed_cleanly = True
+            while self._eval_expr(stmt.test, env):
+                self._tick()
+                try:
+                    self._exec_block(stmt.body, env)
+                except _LoopContinue:
+                    continue
+                except _LoopBreak:
+                    completed_cleanly = False
+                    break
+            if completed_cleanly:
+                self._exec_block(stmt.orelse, env)
+        elif isinstance(stmt, ast.Try):
+            handled = False
+            try:
+                self._exec_block(stmt.body, env)
+            except (_LoopBreak, _LoopContinue, _FuncReturn, FinalAnswerException):
+                raise
+            except Exception as exc:
+                for h in stmt.handlers:
+                    matches = False
+                    if h.type is None:
+                        matches = True
+                    else:
+                        exc_t = self._eval_expr(h.type, env)
+                        matches = isinstance(exc, exc_t)
+                    if matches:
+                        handled = True
+                        if h.name:
+                            env[h.name] = exc
+                        try:
+                            self._exec_block(h.body, env)
+                        finally:
+                            if h.name:
+                                env.pop(h.name, None)
+                        break
+                if not handled:
+                    raise
+            else:
+                self._exec_block(stmt.orelse, env)
+            finally:
+                self._exec_block(stmt.finalbody, env)
+        elif isinstance(stmt, ast.With):
+            managers: List[Any] = []
+            try:
+                for item in stmt.items:
+                    ctx = self._eval_expr(item.context_expr, env)
+                    entered = ctx.__enter__()
+                    managers.append(ctx)
+                    if item.optional_vars is not None:
+                        self._assign_target(item.optional_vars, entered, env)
+                self._exec_block(stmt.body, env)
+            except BaseException as exc:
+                suppressed = False
+                for ctx in reversed(managers):
+                    if ctx.__exit__(type(exc), exc, exc.__traceback__):
+                        suppressed = True
+                if not suppressed:
+                    raise
+            else:
+                for ctx in reversed(managers):
+                    ctx.__exit__(None, None, None)
+        elif isinstance(stmt, ast.FunctionDef):
+            evaluator = self
+            closure_env = env
+
+            def _user_fn(*args: Any, **kwargs: Any) -> Any:
+                local_env = dict(closure_env)
+                pos_args = [a.arg for a in stmt.args.posonlyargs] + [a.arg for a in stmt.args.args]
+                defaults = list(stmt.args.defaults)
+                default_offset = len(pos_args) - len(defaults)
+                for idx, arg_name in enumerate(pos_args):
+                    if idx < len(args):
+                        local_env[arg_name] = args[idx]
+                    elif arg_name in kwargs:
+                        local_env[arg_name] = kwargs.pop(arg_name)
+                    elif idx >= default_offset:
+                        local_env[arg_name] = evaluator._eval_expr(defaults[idx - default_offset], closure_env)
+                    else:
+                        raise TypeError(f"{stmt.name}() missing required argument: '{arg_name}'")
+                if stmt.args.vararg:
+                    local_env[stmt.args.vararg.arg] = args[len(pos_args):]
+                for kw_arg, kw_def in zip(stmt.args.kwonlyargs, stmt.args.kw_defaults):
+                    if kw_arg.arg in kwargs:
+                        local_env[kw_arg.arg] = kwargs.pop(kw_arg.arg)
+                    elif kw_def is not None:
+                        local_env[kw_arg.arg] = evaluator._eval_expr(kw_def, closure_env)
+                    else:
+                        raise TypeError(f"{stmt.name}() missing required keyword argument: '{kw_arg.arg}'")
+                if stmt.args.kwarg:
+                    local_env[stmt.args.kwarg.arg] = kwargs
+                try:
+                    evaluator._exec_block(stmt.body, local_env)
+                except _FuncReturn as ret:
+                    return ret.value
+                return None
+
+            env[stmt.name] = _user_fn
+        elif isinstance(stmt, ast.Import):
+            safe_mods = _get_safe_repl_modules()
+            for alias in stmt.names:
+                top_name = alias.name.split(".", 1)[0]
+                if top_name not in safe_mods:
+                    raise PermissionError(f"Module '{alias.name}' is blocked in RLM REPL sandbox.")
+                bound_name = alias.asname or top_name
+                env[bound_name] = safe_mods[top_name]
+        elif isinstance(stmt, ast.ImportFrom):
+            safe_mods = _get_safe_repl_modules()
+            mod_name = (stmt.module or "").split(".", 1)[0]
+            if mod_name not in safe_mods:
+                raise PermissionError(f"Module '{stmt.module}' is blocked in RLM REPL sandbox.")
+            mod_obj = safe_mods[mod_name]
+            for alias in stmt.names:
+                if alias.name == "*":
+                    raise PermissionError("Wildcard imports are forbidden in RLM REPL sandbox.")
+                _check_safe_attr(alias.name)
+                env[alias.asname or alias.name] = getattr(mod_obj, alias.name)
+        else:
+            raise PermissionError(f"Unsupported statement AST node '{type(stmt).__name__}' in RLM REPL.")
+
+    def _eval_expr(self, node: ast.AST, env: Dict[str, Any]) -> Any:
+        self._tick()
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            return self._lookup(node.id, env)
+        if isinstance(node, ast.JoinedStr):
+            parts = [str(self._eval_expr(v, env)) for v in node.values]
+            return "".join(parts)
+        if isinstance(node, ast.FormattedValue):
+            val = self._eval_expr(node.value, env)
+            if node.conversion == 114:
+                val = repr(val)
+            elif node.conversion == 115:
+                val = str(val)
+            elif node.conversion == 97:
+                val = ascii(val)
+            if node.format_spec is not None:
+                spec = str(self._eval_expr(node.format_spec, env))
+                return format(val, spec)
+            return str(val)
+        if isinstance(node, ast.BinOp):
+            fn = self._BIN_OPS.get(type(node.op))
+            if fn is None:
+                raise PermissionError(f"Unsupported binary operator: {type(node.op).__name__}")
+            return fn(self._eval_expr(node.left, env), self._eval_expr(node.right, env))
+        if isinstance(node, ast.UnaryOp):
+            fn = self._UNARY_OPS.get(type(node.op))
+            if fn is None:
+                raise PermissionError(f"Unsupported unary operator: {type(node.op).__name__}")
+            return fn(self._eval_expr(node.operand, env))
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                res: Any = True
+                for val_node in node.values:
+                    res = self._eval_expr(val_node, env)
+                    if not res:
+                        return res
+                return res
+            res = False
+            for val_node in node.values:
+                res = self._eval_expr(val_node, env)
+                if res:
+                    return res
+            return res
+        if isinstance(node, ast.Compare):
+            left = self._eval_expr(node.left, env)
+            for op, comp in zip(node.ops, node.comparators):
+                fn = self._CMP_OPS.get(type(op))
+                if fn is None:
+                    raise PermissionError(f"Unsupported comparison operator: {type(op).__name__}")
+                right = self._eval_expr(comp, env)
+                if not fn(left, right):
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.IfExp):
+            return self._eval_expr(node.body, env) if self._eval_expr(node.test, env) else self._eval_expr(node.orelse, env)
+        if isinstance(node, ast.NamedExpr):
+            val = self._eval_expr(node.value, env)
+            self._assign_target(node.target, val, env)
+            return val
+        if isinstance(node, ast.Attribute):
+            _check_safe_attr(node.attr)
+            obj = self._eval_expr(node.value, env)
+            return getattr(obj, node.attr)
+        if isinstance(node, ast.Subscript):
+            container = self._eval_expr(node.value, env)
+            idx = self._eval_expr(node.slice, env)
+            return container[idx]
+        if isinstance(node, ast.Slice):
+            lo = self._eval_expr(node.lower, env) if node.lower is not None else None
+            hi = self._eval_expr(node.upper, env) if node.upper is not None else None
+            st = self._eval_expr(node.step, env) if node.step is not None else None
+            return slice(lo, hi, st)
+        if isinstance(node, ast.List):
+            out: List[Any] = []
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    out.extend(self._eval_expr(elt.value, env))
+                else:
+                    out.append(self._eval_expr(elt, env))
+            return out
+        if isinstance(node, ast.Tuple):
+            out_t: List[Any] = []
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    out_t.extend(self._eval_expr(elt.value, env))
+                else:
+                    out_t.append(self._eval_expr(elt, env))
+            return tuple(out_t)
+        if isinstance(node, ast.Set):
+            return {self._eval_expr(elt, env) for elt in node.elts}
+        if isinstance(node, ast.Dict):
+            d_out: Dict[Any, Any] = {}
+            for k_node, v_node in zip(node.keys, node.values):
+                if k_node is None:
+                    d_out.update(self._eval_expr(v_node, env))
+                else:
+                    d_out[self._eval_expr(k_node, env)] = self._eval_expr(v_node, env)
+            return d_out
+        if isinstance(node, ast.ListComp):
+            return list(self._eval_comp(node.elt, node.generators, 0, env))
+        if isinstance(node, ast.SetComp):
+            return set(self._eval_comp(node.elt, node.generators, 0, env))
+        if isinstance(node, ast.GeneratorExp):
+            return list(self._eval_comp(node.elt, node.generators, 0, env))
+        if isinstance(node, ast.DictComp):
+            return dict(self._eval_dictcomp(node.key, node.value, node.generators, 0, env))
+        if isinstance(node, ast.Lambda):
+            evaluator = self
+            closure_env = env
+            pos_names = [a.arg for a in node.args.posonlyargs] + [a.arg for a in node.args.args]
+            defaults = list(node.args.defaults)
+            def_off = len(pos_names) - len(defaults)
+
+            def _lam(*args: Any, **kwargs: Any) -> Any:
+                local_env = dict(closure_env)
+                for idx, arg_name in enumerate(pos_names):
+                    if idx < len(args):
+                        local_env[arg_name] = args[idx]
+                    elif arg_name in kwargs:
+                        local_env[arg_name] = kwargs.pop(arg_name)
+                    elif idx >= def_off:
+                        local_env[arg_name] = evaluator._eval_expr(defaults[idx - def_off], closure_env)
+                    else:
+                        raise TypeError(f"lambda missing required argument '{arg_name}'")
+                return evaluator._eval_expr(node.body, local_env)
+
+            return _lam
+        if isinstance(node, ast.Call):
+            fn = self._eval_expr(node.func, env)
+            pos_args: List[Any] = []
+            for a in node.args:
+                if isinstance(a, ast.Starred):
+                    pos_args.extend(self._eval_expr(a.value, env))
+                else:
+                    pos_args.append(self._eval_expr(a, env))
+            kw_args: Dict[str, Any] = {}
+            for kw in node.keywords:
+                if kw.arg is None:
+                    kw_args.update(self._eval_expr(kw.value, env))
+                else:
+                    kw_args[kw.arg] = self._eval_expr(kw.value, env)
+            return fn(*pos_args, **kw_args)
+        raise PermissionError(f"Unsupported expression AST node '{type(node).__name__}' in RLM REPL.")
+
+    def _eval_comp(
+        self,
+        elt: ast.AST,
+        generators: List[ast.comprehension],
+        idx: int,
+        env: Dict[str, Any],
+    ) -> List[Any]:
+        if idx >= len(generators):
+            return [self._eval_expr(elt, env)]
+        gen = generators[idx]
+        iterable = self._eval_expr(gen.iter, env)
+        results: List[Any] = []
+        for item in iterable:
+            comp_env = dict(env)
+            self._assign_target(gen.target, item, comp_env)
+            if all(self._eval_expr(cond, comp_env) for cond in gen.ifs):
+                results.extend(self._eval_comp(elt, generators, idx + 1, comp_env))
+        return results
+
+    def _eval_dictcomp(
+        self,
+        key_node: ast.AST,
+        val_node: ast.AST,
+        generators: List[ast.comprehension],
+        idx: int,
+        env: Dict[str, Any],
+    ) -> List[Tuple[Any, Any]]:
+        if idx >= len(generators):
+            return [(self._eval_expr(key_node, env), self._eval_expr(val_node, env))]
+        gen = generators[idx]
+        iterable = self._eval_expr(gen.iter, env)
+        results: List[Tuple[Any, Any]] = []
+        for item in iterable:
+            comp_env = dict(env)
+            self._assign_target(gen.target, item, comp_env)
+            if all(self._eval_expr(cond, comp_env) for cond in gen.ifs):
+                results.extend(self._eval_dictcomp(key_node, val_node, generators, idx + 1, comp_env))
+        return results
 
 
 class NativeRLMRunner:
@@ -1011,24 +1736,29 @@ class NativeRLMRunner:
         self._init_repl_environment()
 
     def _init_repl_environment(self) -> None:
-        """Initializes or resets REPL globals dictionary with tools and helper primitives."""
+        """Initializes or resets REPL globals dictionary with safe builtins and workspace-confined tools."""
         self.staging_dir.mkdir(parents=True, exist_ok=True)
-        setup_script = make_ide_tools_script(
-            str(self.workspace_root),
-            str(self.staging_dir),
-            self.run_id,
-        )
+        import builtins as _py_builtins
+
+        safe_builtins: Dict[str, Any] = {
+            name: getattr(_py_builtins, name)
+            for name in _ALLOWED_REPL_BUILTIN_CALLABLES
+            if hasattr(_py_builtins, name)
+        }
+        safe_builtins["True"] = True
+        safe_builtins["False"] = False
+        safe_builtins["None"] = None
+
         self.repl_globals = {
-            "__builtins__": __builtins__,
             "__name__": "__repl__",
-            "os": os,
-            "sys": sys,
+            "_SAFE_BUILTINS": safe_builtins,
+            "WORKSPACE": self.workspace_root,
+            "STAGING_DIR": self.staging_dir,
+            "_RUN_ID": self.run_id,
+            "STAGED_PATCHES": [],
             "Path": Path,
         }
-        # Execute setup script to inject tools
-        exec(setup_script, self.repl_globals)
 
-        # Inject recursive LLM helpers and FINAL handlers
         runner_ref = self
 
         def _FINAL(answer: Any) -> None:
@@ -1042,12 +1772,12 @@ class NativeRLMRunner:
         def _llm_query(prompt: str, model: Optional[str] = None) -> str:
             if runner_ref.cancel_event.is_set():
                 raise InterruptedError("Cancelled by user request.")
+            clean_prompt = str(prompt) if not isinstance(prompt, str) else prompt
             target_model = model or runner_ref.sub_model
-            t0 = time.time()
             res = call_chat_completions(
                 runner_ref.base_url,
                 target_model,
-                [{"role": "user", "content": prompt}],
+                [{"role": "user", "content": clean_prompt}],
                 api_key=runner_ref.api_key,
                 cancel_event=runner_ref.cancel_event,
             )
@@ -1057,7 +1787,8 @@ class NativeRLMRunner:
         def _llm_query_batched(prompts: List[str], max_concurrency: int = 4) -> List[str]:
             if runner_ref.cancel_event.is_set():
                 raise InterruptedError("Cancelled by user request.")
-            concurrency = min(max_concurrency, 8)
+            prompt_list = [str(p) for p in prompts]
+            concurrency = max(1, min(int(max_concurrency), 8))
             sem = threading.Semaphore(concurrency)
             t0 = time.time()
             results: List[Tuple[int, str, int]] = []
@@ -1075,7 +1806,7 @@ class NativeRLMRunner:
                         results.append((idx, ans, w_ms))
 
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                futures = [pool.submit(_worker, i, p) for i, p in enumerate(prompts)]
+                futures = [pool.submit(_worker, i, p) for i, p in enumerate(prompt_list)]
                 for f in as_completed(futures):
                     f.result()
 
@@ -1085,7 +1816,7 @@ class NativeRLMRunner:
             subcalls_info = [
                 {
                     "index": idx,
-                    "prompt_preview": prompts[idx][:200],
+                    "prompt_preview": prompt_list[idx][:200],
                     "response_preview": ans[:200],
                     "duration_ms": ms,
                     "model": target_model,
@@ -1094,7 +1825,7 @@ class NativeRLMRunner:
             ]
             runner_ref.rlm_logger.log(
                 "subcall_batch",
-                data={"total_queries": len(prompts), "duration_sec": batch_ms / 1000.0},
+                data={"total_queries": len(prompt_list), "duration_sec": batch_ms / 1000.0},
                 step=runner_ref.current_step,
                 depth=1,
                 subcalls=subcalls_info,
@@ -1102,10 +1833,22 @@ class NativeRLMRunner:
             )
             return [r[1] for r in results]
 
+        def _wrapped_read_file_range(rel_path: str, start_line: int = 1, end_line: int = 200) -> str:
+            return pure_read_file_range(runner_ref.workspace_root, rel_path, start_line=start_line, end_line=end_line)
+
+        def _wrapped_list_workspace_files(subdir: str = ".", pattern: str = "*", max_results: int = 200) -> List[str]:
+            return pure_list_workspace_files(runner_ref.workspace_root, subdir=subdir, pattern=pattern, max_results=max_results)
+
+        def _wrapped_search_codebase(pattern: str, glob_filter: str = "*", max_count: int = 50) -> str:
+            return pure_search_codebase(runner_ref.workspace_root, pattern=pattern, glob_filter=glob_filter, max_count=max_count)
+
         self.repl_globals["FINAL"] = _FINAL
         self.repl_globals["FINAL_VAR"] = _FINAL_VAR
         self.repl_globals["llm_query"] = _llm_query
         self.repl_globals["llm_query_batched"] = _llm_query_batched
+        self.repl_globals["read_file_range"] = _wrapped_read_file_range
+        self.repl_globals["list_workspace_files"] = _wrapped_list_workspace_files
+        self.repl_globals["search_codebase"] = _wrapped_search_codebase
 
         def _wrapped_run_build_check(command: Union[str, List[str]], timeout_sec: int = 60) -> Dict[str, Any]:
             return pure_run_build_check(
@@ -1330,40 +2073,21 @@ class NativeRLMRunner:
             combined_code = "\n".join(code_blocks)
             messages.append({"role": "assistant", "content": response})
 
-            # Capture stdout & stderr
+            # Evaluate code blocks via isolated AST interpreter without touching global sys.stdout
             captured_out = io.StringIO()
-            old_stdout = sys.stdout
-            old_stderr = sys.stderr
-            sys.stdout = captured_out
-            sys.stderr = captured_out
-
             caught_final = False
             exec_error = None
             step_t0 = time.time()
             try:
-                # Interactive REPL Last-Expression Auto-Eval
-                try:
-                    tree = ast.parse(combined_code)
-                    if tree.body and isinstance(tree.body[-1], ast.Expr):
-                        if len(tree.body) > 1:
-                            mod = ast.Module(body=tree.body[:-1], type_ignores=[])
-                            exec(compile(mod, filename="<rlm_repl>", mode="exec"), self.repl_globals)
-                        expr = ast.Expression(body=tree.body[-1].value)
-                        val = eval(compile(expr, filename="<rlm_repl>", mode="eval"), self.repl_globals)
-                        if val is not None:
-                            print(val if isinstance(val, str) else repr(val))
-                    else:
-                        exec(combined_code, self.repl_globals)
-                except SyntaxError:
-                    exec(combined_code, self.repl_globals)
+                evaluator = SafeReplAstEvaluator(self.repl_globals)
+                val = evaluator.execute_module(combined_code, captured_out)
+                if val is not None:
+                    captured_out.write((val if isinstance(val, str) else repr(val)) + "\n")
             except FinalAnswerException as fa:
                 final_answer = fa.answer
                 caught_final = True
             except Exception as ex:
                 exec_error = str(ex)
-            finally:
-                sys.stdout = old_stdout
-                sys.stderr = old_stderr
 
             step_ms = int(round((time.time() - step_t0) * 1000))
             stdout_str = captured_out.getvalue()
