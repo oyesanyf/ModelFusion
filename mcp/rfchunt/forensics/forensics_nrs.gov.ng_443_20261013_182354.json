@@ -1,0 +1,201 @@
+{
+  "metadata": {
+    "engine": "HTTP Terminator (DEF CON 34 Research Factory)",
+    "target_host": "nrs.gov.ng",
+    "target_port": 443,
+    "start_time": "2026-10-13 18:23:54",
+    "last_updated": "2026-10-13 18:36:05",
+    "duration_seconds": 730.5,
+    "total_rfcs_ingested": 0,
+    "total_probes_evaluated": 0,
+    "total_breakthrough_flaws": 4,
+    "total_anomalies_detected": 0
+  },
+  "ingested_rfc_standards": [],
+  "confirmed_breakthrough_findings": [
+    {
+      "finding_id": 1,
+      "timestamp": "2026-10-13 18:26:41",
+      "target": "nrs.gov.ng:443",
+      "rfc": "RFC9112",
+      "rfc_micro_fragment": "Any 2xx (Successful) response to a CONNECT request implies that the connection will become a tunnel immediately after the empty line that concludes the header fields. A client MUST ignore any Content-Length or Transfer-Encoding header fields received in such a message.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: nrs.gov.ng\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: nrs.gov.ng\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Test if the header injection attack triggers an abnormal response. This can be achieved by injecting a specially crafted header in the request.",
+        "suggested_probes": [
+          {
+            "rationale": "Test if the header injection attack triggers an abnormal response. This can be achieved by injecting a specially crafted header in the request.",
+            "raw_request": "CONNECT\nHost: example.com\n\n-- Header Poisoning --\nContent-Length: 0\nRange: bytes=0-0",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "By carefully crafting request headers with a specific format, we can trigger an unexpected response body injection. This will show the vulnerability of the server's parsing logic. ",
+            "raw_request": "POST / HTTP/1.1\nHost: www.example.com\n\n{ \"key_name\": \"value_name\", \"key_name_2\": \"value_name_2\" }",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 2,
+      "timestamp": "2026-10-13 18:28:26",
+      "target": "nrs.gov.ng:443",
+      "rfc": "RFC9112",
+      "rfc_micro_fragment": "Any 2xx (Successful) response to a CONNECT request implies that the connection will become a tunnel immediately after the empty line that concludes the header fields. A client MUST ignore any Content-Length or Transfer-Encoding header fields received in such a message.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: nrs.gov.ng\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: nrs.gov.ng\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Manipulating the Content-Length header to overwrite the response body could trigger the desync. Testing various header sizes and values could reveal exploitable gaps.",
+        "suggested_probes": [
+          {
+            "rationale": "Manipulating the Content-Length header to overwrite the response body could trigger the desync. Testing various header sizes and values could reveal exploitable gaps.",
+            "raw_request": "CONNECT /path/to/resource HTTP/1.1\r\nHost: server.com\r\nContent-Length: 0",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 3,
+      "timestamp": "2026-10-13 18:34:06",
+      "target": "nrs.gov.ng:443",
+      "rfc": "RFC9110",
+      "rfc_micro_fragment": "The \"multipart/byteranges\" media type includes one or more body parts, each with its own Content-Type and Content-Range fields. The required boundary parameter specifies the boundary string used to separate each body part.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nHost: nrs.gov.ng\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: nrs.gov.ng\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The observed desynchronization could indicate that the parser is being manipulated to insert response data into the request stream. This manipulation could be done through a shared-parser confusion attack.",
+        "suggested_probes": [
+          {
+            "rationale": "The observed desynchronization could indicate that the parser is being manipulated to insert response data into the request stream. This manipulation could be done through a shared-parser confusion attack.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 4,
+      "timestamp": "2026-10-13 18:36:05",
+      "target": "nrs.gov.ng:443",
+      "rfc": "RFC9110",
+      "rfc_micro_fragment": "The \"multipart/byteranges\" media type includes one or more body parts, each with its own Content-Type and Content-Range fields. The required boundary parameter specifies the boundary string used to separate each body part.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nHost: nrs.gov.ng\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: nrs.gov.ng\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Exploit the desync to inject arbitrary content into the response, potentially affecting the range cache.",
+        "suggested_probes": [
+          {
+            "rationale": "Exploit the desync to inject arbitrary content into the response, potentially affecting the range cache.",
+            "raw_request": "POST /path/to/endpoint HTTP/1.1\nHost: www.example.com\nContent-Type: application/json\n\n{\"method\":\"POST\",\"params\":{\"param1\":\"value1\",\"param2\":\"value2\"}}",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -36,13 +36,32 @@ def resolve_rfchunt_root() -> Path:
     if env_root:
         return Path(env_root)
     for cand in [
+        SCRIPT_DIR / "VSCode-win32-x64" / "resources" / "app" / "mcp" / "rfchunt",
+        REPO_ROOT / "mcp" / "rfchunt",
         REPO_ROOT.parent / "rfchunt",
-        Path(r"c:\harfile\rfchunt"),
         Path(r"d:\harfile\rfchunt"),
+        Path(r"c:\harfile\rfchunt"),
     ]:
-        if (cand / "mcp_server.py").is_file():
+        if (cand / "mcp_server.py").is_file() or (cand / "rfc_hunt_swarm.py").is_file():
             return cand
-    return Path(r"c:\harfile\rfchunt")
+    return REPO_ROOT / "mcp" / "rfchunt"
+
+
+def resolve_writable_db_path(rfchunt_root: Path) -> Path:
+    env_db = os.environ.get("RFCHUNT_DB_PATH", "").strip()
+    if env_db:
+        p = Path(env_db)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+    norm = str(rfchunt_root).replace("/", "\\").lower()
+    is_protected = "\\program files\\" in norm or "\\program files (x86)\\" in norm
+    if not is_protected and os.access(rfchunt_root, os.W_OK):
+        return rfchunt_root / "terminator.db"
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+    db_dir = base / "HugOS IDE" / "rfchunt"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    return db_dir / "terminator.db"
 
 
 def resolve_python_exe(rfchunt_root: Path) -> str:
@@ -57,20 +76,30 @@ def resolve_python_exe(rfchunt_root: Path) -> str:
     return sys.executable or "python"
 
 
-def build_rfchunt_mcp_servers_dict(rfchunt_root: Path | None = None) -> Dict[str, Dict[str, object]]:
+def build_rfchunt_mcp_servers_dict(
+    rfchunt_root: Path | None = None,
+    *,
+    use_workspace_vars: bool = False,
+) -> Dict[str, Dict[str, object]]:
     root = rfchunt_root or resolve_rfchunt_root()
     py = resolve_python_exe(root)
+    if use_workspace_vars:
+        root_str = r"${workspaceFolder}\mcp\rfchunt"
+        db_str = r"${workspaceFolder}\mcp\rfchunt\terminator.db"
+    else:
+        root_str = str(root)
+        db_str = str(resolve_writable_db_path(root))
     return {
         "rfchunt": {
             "type": "stdio",
             "command": py,
             "args": [
-                str(root / "mcp_server.py"),
+                f"{root_str}\\mcp_server.py" if use_workspace_vars else str(root / "mcp_server.py"),
                 "--db",
-                str(root / "terminator.db"),
+                db_str,
             ],
             "env": {
-                "PYTHONPATH": str(root),
+                "PYTHONPATH": root_str,
                 "PYTHONIOENCODING": "utf-8",
                 "PYTHONUNBUFFERED": "1",
             },
@@ -79,10 +108,10 @@ def build_rfchunt_mcp_servers_dict(rfchunt_root: Path | None = None) -> Dict[str
             "type": "stdio",
             "command": py,
             "args": [
-                str(root / "bugbounty_mcp_server.py"),
+                f"{root_str}\\bugbounty_mcp_server.py" if use_workspace_vars else str(root / "bugbounty_mcp_server.py"),
             ],
             "env": {
-                "PYTHONPATH": str(root),
+                "PYTHONPATH": root_str,
                 "PYTHONIOENCODING": "utf-8",
                 "PYTHONUNBUFFERED": "1",
             },
@@ -91,12 +120,12 @@ def build_rfchunt_mcp_servers_dict(rfchunt_root: Path | None = None) -> Dict[str
             "type": "stdio",
             "command": py,
             "args": [
-                str(root / "raptor_mcp_server.py"),
+                f"{root_str}\\raptor_mcp_server.py" if use_workspace_vars else str(root / "raptor_mcp_server.py"),
                 "--db",
-                str(root / "terminator.db"),
+                db_str,
             ],
             "env": {
-                "PYTHONPATH": str(root),
+                "PYTHONPATH": root_str,
                 "PYTHONIOENCODING": "utf-8",
                 "PYTHONUNBUFFERED": "1",
             },
@@ -588,9 +617,9 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
 
 def _build_autoprovision_block_js() -> str:
     return (
-        '            const _apScript = _rfRoot + "\\\\autoprovision.py";\n'
-        '            const _apReport = _rfRoot + "\\\\tools\\\\provision_report.json";\n'
-        '            const _apLockPath = _rfRoot + "\\\\tools\\\\.autoprovision.lock";\n'
+        '            const _apScript = _pathRfMod.join(_rfRoot, "autoprovision.py");\n'
+        '            const _apReport = _pathRfMod.join(_rfRoot, "tools", "provision_report.json");\n'
+        '            const _apLockPath = _pathRfMod.join(_rfRoot, "tools", ".autoprovision.lock");\n'
         '            if (!globalThis.__hugosRfcHuntAutoProvisionStarted && _fsRf.existsSync(_apScript) && (!_fsRf.existsSync(_apReport) || process.env.RFCHUNT_AUTOPROVISION_ON_START === "1")) {\n'
         '              globalThis.__hugosRfcHuntAutoProvisionStarted = true;\n'
         '              try {\n'
@@ -611,7 +640,7 @@ def _build_autoprovision_block_js() -> str:
         '                  _apLock = _brMod.acquireAutoProvisionLock(_rfRoot, "ide_startup");\n'
         '                } catch (_) {\n'
         '                  try {\n'
-        '                    _fsRf.mkdirSync(_rfRoot + "\\\\tools", { recursive: true });\n'
+        '                    _fsRf.mkdirSync(_pathAp.join(_rfRoot, "tools"), { recursive: true });\n'
         '                    const _fdAp = _fsRf.openSync(_apLockPath, "wx");\n'
         '                    _fsRf.writeSync(_fdAp, JSON.stringify({ pid: process.pid, owner: "ide_startup", started_at: new Date().toISOString(), heartbeat_at: new Date().toISOString() }) + "\\n");\n'
         '                    _fsRf.closeSync(_fdAp);\n'
@@ -641,7 +670,7 @@ def _build_autoprovision_block_js() -> str:
         '                  _apChild.once("close", _releaseApLock);\n'
         '                  _apChild.once("error", _releaseApLock);\n'
         '                  if (_apChild && typeof _apChild.unref === "function") _apChild.unref();\n'
-        '                  if (this.logService) this.logService.info("ModelFusionMcpDefinitionProvider: Started background RFCHunt autoprovision.py (provision OutputChannel)");\n'
+        '                  if (this.logService) this.logService.info("ModelFusionMcpDefinitionProvider: Started background RFCHunt autoprovision.py (provision OutputChannel) from " + _rfRoot);\n'
         '                } else if (this.logService) {\n'
         '                  this.logService.info("ModelFusionMcpDefinitionProvider: Skipped duplicate autoprovision.py (tools/.autoprovision.lock active)");\n'
         '                }\n'
@@ -686,17 +715,45 @@ def patch_extension_mcp_provider_content(content: str, rfchunt_root: Path | None
                 f"          try {{\n"
                 f'            const _fsRf = require("fs");\n'
                 f'            const _cpRf = require("child_process");\n'
-                f'            const _rfRoot = (process.env.RFCHUNT_ROOT && process.env.RFCHUNT_ROOT.trim()) || (_fsRf.existsSync("c:\\\\harfile\\\\rfchunt\\\\mcp_server.py") ? "c:\\\\harfile\\\\rfchunt" : {root_json});\n'
+                f'            const _pathRfMod = require("path");\n'
+                f'            const _osRf = require("os");\n'
+                f'            const _rfCands = [\n'
+                f'              process.env.RFCHUNT_ROOT && process.env.RFCHUNT_ROOT.trim(),\n'
+                f'              _pathRfMod.resolve(__dirname, "..", "..", "..", "mcp", "rfchunt"),\n'
+                f'              _pathRfMod.resolve(__dirname, "..", "..", "..", "..", "..", "mcp", "rfchunt"),\n'
+                f'              process.execPath ? _pathRfMod.join(_pathRfMod.dirname(process.execPath), "resources", "app", "mcp", "rfchunt") : "",\n'
+                f'              process.execPath ? _pathRfMod.join(_pathRfMod.dirname(process.execPath), "mcp", "rfchunt") : "",\n'
+                f'              "d:\\\\harfile\\\\rfchunt",\n'
+                f'              "c:\\\\harfile\\\\rfchunt",\n'
+                f'              {root_json},\n'
+                f'            ].filter(Boolean);\n'
+                f'            const _rfRoot = _rfCands.find((c) => _fsRf.existsSync(_pathRfMod.join(c, "mcp_server.py")) || _fsRf.existsSync(_pathRfMod.join(c, "rfc_hunt_swarm.py"))) || {root_json};\n'
                 f'            const _rfPy = (process.env.RFCHUNT_PYTHON && process.env.RFCHUNT_PYTHON.trim()) || (_fsRf.existsSync("C:\\\\Python314\\\\python.exe") ? "C:\\\\Python314\\\\python.exe" : {py_json});\n'
-                f'            const _rfEnv = {{ PYTHONPATH: _rfRoot, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" }};\n'
-                f'            if (_fsRf.existsSync(_rfRoot + "\\\\mcp_server.py")) {{\n'
-                f'              _hugosMcpDefs.push(new {ctor}("rfchunt", _rfPy, [_rfRoot + "\\\\mcp_server.py", "--db", _rfRoot + "\\\\terminator.db"], _rfEnv, "1.0.0"));\n'
+                f'            let _rfDb = (process.env.RFCHUNT_DB_PATH && process.env.RFCHUNT_DB_PATH.trim()) || "";\n'
+                f'            if (!_rfDb) {{\n'
+                f'              const _isProgFiles = /(?:^|[\\\\/])program files(?:\\s*\\(x86\\))?(?:[\\\\/]|$)/i.test(_rfRoot);\n'
+                f'              let _rfWritable = false;\n'
+                f'              if (!_isProgFiles) {{\n'
+                f'                try {{ _fsRf.accessSync(_rfRoot, _fsRf.constants.W_OK); _rfWritable = true; }} catch (_) {{}}\n'
+                f'              }}\n'
+                f'              if (_rfWritable) {{\n'
+                f'                _rfDb = _pathRfMod.join(_rfRoot, "terminator.db");\n'
+                f'              }} else {{\n'
+                f'                const _localAppRf = (process.env.LOCALAPPDATA && process.env.LOCALAPPDATA.trim()) || _pathRfMod.join(_osRf.homedir(), "AppData", "Local");\n'
+                f'                const _rfDataDir = _pathRfMod.join(_localAppRf, "HugOS IDE", "rfchunt");\n'
+                f'                try {{ _fsRf.mkdirSync(_rfDataDir, {{ recursive: true }}); }} catch (_) {{}}\n'
+                f'                _rfDb = _pathRfMod.join(_rfDataDir, "terminator.db");\n'
+                f'              }}\n'
+                f'            }}\n'
+                f'            const _rfEnv = {{ PYTHONPATH: _rfRoot, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", RFCHUNT_DB_PATH: _rfDb }};\n'
+                f'            if (_fsRf.existsSync(_pathRfMod.join(_rfRoot, "mcp_server.py"))) {{\n'
+                f'              _hugosMcpDefs.push(new {ctor}("rfchunt", _rfPy, [_pathRfMod.join(_rfRoot, "mcp_server.py"), "--db", _rfDb], _rfEnv, "1.0.0"));\n'
                 f"            }}\n"
-                f'            if (_fsRf.existsSync(_rfRoot + "\\\\bugbounty_mcp_server.py")) {{\n'
-                f'              _hugosMcpDefs.push(new {ctor}("rfchunt-bugbounty", _rfPy, [_rfRoot + "\\\\bugbounty_mcp_server.py"], _rfEnv, "1.0.0"));\n'
+                f'            if (_fsRf.existsSync(_pathRfMod.join(_rfRoot, "bugbounty_mcp_server.py"))) {{\n'
+                f'              _hugosMcpDefs.push(new {ctor}("rfchunt-bugbounty", _rfPy, [_pathRfMod.join(_rfRoot, "bugbounty_mcp_server.py")], _rfEnv, "1.0.0"));\n'
                 f"            }}\n"
-                f'            if (_fsRf.existsSync(_rfRoot + "\\\\raptor_mcp_server.py")) {{\n'
-                f'              _hugosMcpDefs.push(new {ctor}("raptor", _rfPy, [_rfRoot + "\\\\raptor_mcp_server.py", "--db", _rfRoot + "\\\\terminator.db"], _rfEnv, "1.0.0"));\n'
+                f'            if (_fsRf.existsSync(_pathRfMod.join(_rfRoot, "raptor_mcp_server.py"))) {{\n'
+                f'              _hugosMcpDefs.push(new {ctor}("raptor", _rfPy, [_pathRfMod.join(_rfRoot, "raptor_mcp_server.py"), "--db", _rfDb], _rfEnv, "1.0.0"));\n'
                 f"            }}\n"
                 f"{ap_block}\n"
                 f"          }} catch (_rfErr) {{\n"
@@ -957,7 +1014,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "h1-interactive", "description": "Alias for /hackerone-interactive Computer Use HITL workflow"},
         {"name": "rfchunt", "description": "Invoke RFCHunt security & bug bounty MCP workflows inside HugOS IDE"},
         {"name": "autoprovision", "description": "Run RFCHunt autoprovision.py to auto-provision all security tools and isolated Cisco scanners"},
-        {"name": "rfchunt-autoprovision", "description": "Alias for /autoprovision (runs C:\\harfile\\rfchunt\\autoprovision.py)"},
+        {"name": "rfchunt-autoprovision", "description": "Alias for /autoprovision (runs bundled mcp/rfchunt/autoprovision.py)"},
         {"name": "rfchunt-all", "description": "Run RFCHunt rfc_hunt_swarm.py --all --ensemble --proxy security audit"},
         {"name": "rfchunt-ensemble", "description": "Run RFCHunt --all --ensemble --proxy multi-engine security audit"},
         {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
@@ -982,9 +1039,14 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
     return modified
 
 
-def ensure_ide_user_mcp_json(config_path: Path, rfchunt_root: Path | None = None) -> bool:
+def ensure_ide_user_mcp_json(
+    config_path: Path,
+    rfchunt_root: Path | None = None,
+    *,
+    use_workspace_vars: bool = False,
+) -> bool:
     """
-    Merges `rfchunt` and `rfchunt-bugbounty` stdio MCP definitions into a HugOS IDE `mcp.json`
+    Merges `rfchunt`, `rfchunt-bugbounty`, and `raptor` stdio MCP definitions into a HugOS IDE `mcp.json`
     (VS Code / Code-OSS `{"servers": {...}}` schema) without removing existing servers.
     """
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1001,7 +1063,7 @@ def ensure_ide_user_mcp_json(config_path: Path, rfchunt_root: Path | None = None
         servers = {}
         data["servers"] = servers
 
-    desired = build_rfchunt_mcp_servers_dict(rfchunt_root)
+    desired = build_rfchunt_mcp_servers_dict(rfchunt_root, use_workspace_vars=use_workspace_vars)
     changed = False
     for k, v in desired.items():
         if servers.get(k) != v:
@@ -1156,7 +1218,11 @@ def main(argv: List[str]) -> int:
             print(f"[SKIP] Target directory not found: {t}")
 
     # Always synchronize workspace + HugOS IDE user mcp.json (zero Registry mutation)
-    user_configs = [REPO_ROOT / ".vscode" / "mcp.json"]
+    workspace_mcp = REPO_ROOT / ".vscode" / "mcp.json"
+    if ensure_ide_user_mcp_json(workspace_mcp, rfchunt_root, use_workspace_vars=True):
+        print(f"  [OK] Synchronized workspace RFCHunt MCP config at {workspace_mcp}")
+
+    user_configs: List[Path] = []
     if not skip_installed:
         appdata = os.environ.get("APPDATA", "")
         if appdata:

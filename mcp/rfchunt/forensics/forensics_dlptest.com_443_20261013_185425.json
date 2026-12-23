@@ -1,0 +1,1304 @@
+{
+  "metadata": {
+    "engine": "HTTP Terminator (DEF CON 34 Research Factory)",
+    "target_host": "dlptest.com",
+    "target_port": 443,
+    "start_time": "2026-10-13 18:54:25",
+    "last_updated": "2026-10-13 21:12:54",
+    "duration_seconds": 8309.28,
+    "total_rfcs_ingested": 0,
+    "total_probes_evaluated": 0,
+    "total_breakthrough_flaws": 31,
+    "total_anomalies_detected": 0
+  },
+  "ingested_rfc_standards": [],
+  "confirmed_breakthrough_findings": [
+    {
+      "finding_id": 1,
+      "timestamp": "2026-10-13 18:59:09",
+      "target": "dlptest.com:443",
+      "rfc": "RFC10042",
+      "rfc_micro_fragment": "Key Derivation The derivation of encryption keys MUST be done from the shared secret K according to Section 7.2 of [RFC4253] with a modification on the exchange hash H. The PQ/T Hybrid key exchange hash H is the result of computing the HASH, where HASH is the hash algorithm specified in the named PQ/T Hybrid key exchange method name, over the concatenation of the following: string V_C, client identification string (CR and LF excluded) string V_S, server identification string (CR and LF excluded) string I_C, payload of the client's SSH_MSG_KEXINIT string I_S, payload of the server's SSH_MSG_KEXINIT string K_S, server's public host key string C_INIT, client message octet string string S_REPLY, server message octet string string K, SSH shared secret K, the shared secret used in H, was traditionally encoded as an integer (mpint) as per [RFC4253], [RFC5656], and [RFC8731].",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\n--abc\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: binary\r\nContent-Disposition: attachment; filename=\"key.der\"\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n\r\n--abc--\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "raw_request": "GET / HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 2,
+      "timestamp": "2026-10-13 19:00:40",
+      "target": "dlptest.com:443",
+      "rfc": "RFC10042",
+      "rfc_micro_fragment": "Key Derivation The derivation of encryption keys MUST be done from the shared secret K according to Section 7.2 of [RFC4253] with a modification on the exchange hash H. The PQ/T Hybrid key exchange hash H is the result of computing the HASH, where HASH is the hash algorithm specified in the named PQ/T Hybrid key exchange method name, over the concatenation of the following: string V_C, client identification string (CR and LF excluded) string V_S, server identification string (CR and LF excluded) string I_C, payload of the client's SSH_MSG_KEXINIT string I_S, payload of the server's SSH_MSG_KEXINIT string K_S, server's public host key string C_INIT, client message octet string string S_REPLY, server message octet string string K, SSH shared secret K, the shared secret used in H, was traditionally encoded as an integer (mpint) as per [RFC4253], [RFC5656], and [RFC8731].",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\nContent-Type: multipart/mixed; boundary=abc\r\n\r\n--abc\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: binary\r\nContent-Disposition: attachment; filename=\"key.der\"\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n\r\n--abc--\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Corrupted responses can be exploited to cause unintended side-effects, especially if the response logic doesn't match the request.",
+        "suggested_probes": [
+          {
+            "rationale": "Corrupted responses can be exploited to cause unintended side-effects, especially if the response logic doesn't match the request.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "By exploiting the server's response-processing logic based on specific request parameters, an attacker could inject malicious code into the server's response. This could potentially lead to the server executing unexpected commands or manipulating data.",
+            "raw_request": "GET /response_parameter=0x00&request_parameter=0x01 HTTP/1.1",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 3,
+      "timestamp": "2026-10-13 19:06:04",
+      "target": "dlptest.com:443",
+      "rfc": "RFC10024",
+      "rfc_micro_fragment": "This means that for SecP256r1MLKEM768 and SecP384r1MLKEM1024, the ECDHE implementation must be certified, whereas the ML-KEM implementation does not require certification. In contrast, for X25519MLKEM768, the ML-KEM implementation must be certified. * *SP800-227 compliance*.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": null
+    },
+    {
+      "finding_id": 4,
+      "timestamp": "2026-10-13 19:07:52",
+      "target": "dlptest.com:443",
+      "rfc": "RFC10024",
+      "rfc_micro_fragment": "This means that for SecP256r1MLKEM768 and SecP384r1MLKEM1024, the ECDHE implementation must be certified, whereas the ML-KEM implementation does not require certification. In contrast, for X25519MLKEM768, the ML-KEM implementation must be certified. * *SP800-227 compliance*.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "The desynchronization suggests an attack may be manipulating the response structure to mimic a request. This could be an attempt to inject additional data into the response that the client expects to see in the body.",
+        "suggested_probes": [
+          {
+            "rationale": "The desynchronization suggests an attack may be manipulating the response structure to mimic a request. This could be an attempt to inject additional data into the response that the client expects to see in the body.",
+            "raw_request": "GET /path HTTP/1.1",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "This probe attempts to exploit the response parsing mechanism by injecting a crafted response structure that mimics a request. The injected data may be used to manipulate the response processing and inject additional data into the response. If successful, the client may interpret the injected data as part of the response body, leading to potential security vulnerabilities.",
+            "raw_request": "GET /index.html HTTP/1.1\r\nHost: vulnerable-website.com",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 5,
+      "timestamp": "2026-10-13 19:10:36",
+      "target": "dlptest.com:443",
+      "rfc": "RFC10024",
+      "rfc_micro_fragment": "Implementers are encouraged to use implementations resistant to side-channel attacks, especially those that can be applied by remote attackers. All groups defined in this document use and generate fixed-length public keys, ciphertexts, and shared secrets, which complies with the requirements described in Section 6 of [RFC9954].",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 6,
+      "timestamp": "2026-10-13 19:15:13",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9980",
+      "rfc_micro_fragment": "This amounts to a downgrade attack that potentially reduces the value of the signature. It should be noted that the composite signature schemes specified in this document are not subject to a signature- stripping boundary condition.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\n\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Investigate if the server's parser logic is directly applying the 'canary' probe to the subsequent request.",
+        "suggested_probes": [
+          {
+            "rationale": "Investigate if the server's parser logic is directly applying the 'canary' probe to the subsequent request.",
+            "raw_request": "GET /api/v1/malformed-request HTTP/1.1\r\nHost: www.example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 7,
+      "timestamp": "2026-10-13 19:18:45",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9958",
+      "rfc_micro_fragment": "This leads to a set of security definitions called \"non-separability properties\", which refers to how well the signature scheme resists various complexities of downgrade/stripping attacks [HYBRID-SIG-SPECT]. Therefore, it is recommended that implementers either reuse the entire hybrid key as a whole or perform fresh key generation of all component keys per usage, and must not take an existing key and reuse it as a component of a hybrid key.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Investigate if the server incorrectly interprets the 'Canary' request based on the 'Response' headers. If the server is interpreting the 'Canary' request differently than intended, it could lead to corrupting the subsequent responses.",
+        "suggested_probes": [
+          {
+            "rationale": "Investigate if the server incorrectly interprets the 'Canary' request based on the 'Response' headers. If the server is interpreting the 'Canary' request differently than intended, it could lead to corrupting the subsequent responses.",
+            "raw_request": "GET /api/v1/canary HTTP/1.1\r\nHost: www.example.com",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 8,
+      "timestamp": "2026-10-13 19:23:29",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9954",
+      "rfc_micro_fragment": "This is the case for ML-KEM. Note that variable-length secrets are, generally speaking, dangerous.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Analyzing the response parser for potential inconsistencies with request parsing could reveal unintended data manipulation.",
+        "suggested_probes": [
+          {
+            "rationale": "Analyzing the response parser for potential inconsistencies with request parsing could reveal unintended data manipulation.",
+            "raw_request": "GET / HTTP/1.1\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 9,
+      "timestamp": "2026-10-13 19:24:48",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9954",
+      "rfc_micro_fragment": "This is the case for ML-KEM. Note that variable-length secrets are, generally speaking, dangerous.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 10,
+      "timestamp": "2026-10-13 19:28:04",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9954",
+      "rfc_micro_fragment": "Implementations MUST NOT reuse randomness in the generation of KEM ciphertexts. Construction for Hybrid Key Exchange 3.1.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "The server's response parsing logic might be relying on the same rules and data structures used for request parsing, potentially causing unintended desync and confusion.",
+        "suggested_probes": [
+          {
+            "rationale": "The server's response parsing logic might be relying on the same rules and data structures used for request parsing, potentially causing unintended desync and confusion.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n",
+            "is_clean": false
+          },
+          {
+            "rationale": "Attacker can craft a request to manipulate the response parsing logic. This could involve injecting specific header values, modifying the request body, or utilizing specific characters. This logic can be vulnerable to injection-based attacks.",
+            "raw_request": "POST / HTTP/1.1\nHost: www.example.com\n\n<script>alert('XSS')</script>\n\n",
+            "is_clean": false
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 11,
+      "timestamp": "2026-10-13 19:34:14",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9936",
+      "rfc_micro_fragment": "Processing ML-KEM with KEMRecipientInfo follows the same steps as Section 2 of [RFC9629]. To support the ML-KEM algorithm, a CMS originator MUST implement the Encapsulate() function and a CMS recipient MUST implement the Decapsulate() function.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The desynchronization could be a result of the server misinterpreting a request header or body format, leading to the incorrect generation of a response. This could be due to the use of a shared parser for both requests and responses, which could lead to confusion regarding the expected format.",
+        "suggested_probes": [
+          {
+            "rationale": "The desynchronization could be a result of the server misinterpreting a request header or body format, leading to the incorrect generation of a response. This could be due to the use of a shared parser for both requests and responses, which could lead to confusion regarding the expected format.",
+            "raw_request": "GET /some-path HTTP/1.1\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
+            "is_clean": false
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 12,
+      "timestamp": "2026-10-13 19:42:32",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9881",
+      "rfc_micro_fragment": "Recipients that do not perform this seed consistency check avoid keygen and compare operations, but are unable to ensure that the seed and expandedKey match. If the check is done and the seed and the expandedKey are not consistent, the recipient MUST reject the private key as malformed.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 13,
+      "timestamp": "2026-10-13 19:44:10",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9881",
+      "rfc_micro_fragment": "Recipients that do not perform this seed consistency check avoid keygen and compare operations, but are unable to ensure that the seed and expandedKey match. If the check is done and the seed and the expandedKey are not consistent, the recipient MUST reject the private key as malformed.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nBDAT 0 LAST\r\n.\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 14,
+      "timestamp": "2026-10-13 19:51:25",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9867",
+      "rfc_micro_fragment": "The receiver can determine the length of PPK_ID by subtracting 8 (the length of PPK Confirmation) from the Notification Data length. PPK Confirmation (8 octets): A value that allows the responder to check whether it has the same PPK as the initiator for a given PPK_ID.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The desync could indicate a shared parser logic flaw that allows the server to manipulate the response body based on the request. This is especially concerning if the server is directly injecting the response body into the response stream without a proper mechanism to prevent this.",
+        "suggested_probes": [
+          {
+            "rationale": "The desync could indicate a shared parser logic flaw that allows the server to manipulate the response body based on the request. This is especially concerning if the server is directly injecting the response body into the response stream without a proper mechanism to prevent this.",
+            "raw_request": "GET / HTTP/1.1\nHost: www.example.com\n\n{ \"data\" : \"Some data to be injected\" }",
+            "is_clean": false
+          },
+          {
+            "rationale": "Probe the response body for unexpected content based on the request parameters.",
+            "raw_request": "GET /api/some-endpoint HTTP/1.1\nHost: target.com\n\n{\n  \"param1\": \"some value\", \"param2\": \"another value\"\n}",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 15,
+      "timestamp": "2026-10-13 19:55:19",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9867",
+      "rfc_micro_fragment": "This field contains the first 8 octets of a string computed as prf( PPK, Ni | Nr | SPIi | SPIr ), where: * \"prf\" is the negotiated PRF; * PPK is the key value for a specified PPK_ID; * Ni, Nr, SPIi, SPIr are nonces and IKE SPIs for the SA being established. If a series of the IKE_INTERMEDIATE exchanges takes place, the PPK_IDENTITY_KEY notification(s) MUST be sent in the last one, i.e., in the IKE_INTERMEDIATE exchange immediately preceding the IKE_AUTH exchange.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The desynchronization could indicate a mis-interpretation of the request's path as a response header. This would cause the parser to incorrectly process request-response logic.",
+        "suggested_probes": [
+          {
+            "rationale": "The desynchronization could indicate a mis-interpretation of the request's path as a response header. This would cause the parser to incorrectly process request-response logic.",
+            "raw_request": "GET /api/some/path?key=value HTTP/1.1",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 16,
+      "timestamp": "2026-10-13 19:59:17",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9858",
+      "rfc_micro_fragment": "The table below gives the space used by both the 256-bit and 192-bit parameter sets for a range of commonly used Winternitz parameters and tree heights: + + + + + | ParmSet | Winternitz | 256-bit hash | 192-bit hash | + + + + + | 15 | 4 | 2672 | 1624 | + + + + + | 15 | 8 | 1616 | 1024 | + + + + + | 20 | 4 | 2832 | 1744 | + + + + + | 20 | 8 | 1776 | 1144 | + + + + + | 15/10 | 4 | 5236 | 3172 | + + + + + | 15/10 | 8 | 3124 | 1972 | + + + + + | 15/15 | 4 | 5396 | 3292 | + + + + + | 15/15 | 8 | 3284 | 2092 | + + + + + | 20/10 | 4 | 5396 | 3292 | + + + + + | 20/10 | 8 | 3284 | 2092 | + + + + + | 20/15 | 4 | 5556 | 3412 | + + + + + | 20/15 | 8 | 3444 | 2212 | + + + + + Table 3 ParmSet: The height of the Merkle tree(s), which is the parameter \"h\" from Table 2. Parameter sets listed as a single integer have L=1 and consist of a single Merkle tree of that height; parameter sets with L=2 are listed as x/y, with x being the height of the top-level Merkle tree and y being the bottom level.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 17,
+      "timestamp": "2026-10-13 20:03:48",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9802",
+      "rfc_micro_fragment": "The signature generation MUST be performed according to Section 7.2 of [SP800208]. Key Generation The key generation for XMSS and XMSS^MT MUST be performed according to Section 7.2 of [SP800208].",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "If the desync is caused by a shared parser, it's possible that the server's response parsing logic is inadvertently being influenced by the request parsing logic. This could lead to incorrect response generation and desync.",
+        "suggested_probes": [
+          {
+            "rationale": "If the desync is caused by a shared parser, it's possible that the server's response parsing logic is inadvertently being influenced by the request parsing logic. This could lead to incorrect response generation and desync.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 18,
+      "timestamp": "2026-10-13 20:05:40",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9802",
+      "rfc_micro_fragment": "The signature generation MUST be performed according to Section 7.2 of [SP800208]. Key Generation The key generation for XMSS and XMSS^MT MUST be performed according to Section 7.2 of [SP800208].",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Given the observed desync, it's plausible that the server's response parsing logic is directly influenced by the request parsing logic. This could lead to incorrect data interpretation and desynchronization, especially if both request and response logic share the same parser implementation.",
+        "suggested_probes": [
+          {
+            "rationale": "Given the observed desync, it's plausible that the server's response parsing logic is directly influenced by the request parsing logic. This could lead to incorrect data interpretation and desynchronization, especially if both request and response logic share the same parser implementation.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "The desynchronization may indicate the server is directly manipulating response processing based on incoming request data. This opens up possibilities for manipulating the response's structure and content, possibly through the request body or headers.",
+            "raw_request": "POST /api/response HTTP/1.1\nHost: <target-host>\nContent-Type: application/x-www-form-urlencoded\n\nkey=value1&key=value2&key=value3",
+            "is_clean": false
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 19,
+      "timestamp": "2026-10-13 20:08:28",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9802",
+      "rfc_micro_fragment": "Signature Algorithms The same OIDs used to identify HSS, XMSS, and XMSS^MT public keys are also used to identify their respective signatures. When these algorithm identifiers appear in the algorithm field of an AlgorithmIdentifier, the encoding MUST omit the parameters field.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "The observed anomaly suggests a potential vulnerability where the server's response parsing logic might be manipulated to affect the subsequent request. This is similar to a shared parser confusion attack.",
+            "raw_request": "GET / HTTP/1.1\nHost: target.com\n\nContent-Length: 0\nConnection: close\n\n\r\n",
+            "is_clean": false
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 20,
+      "timestamp": "2026-10-13 20:17:25",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9708",
+      "rfc_micro_fragment": "When this AlgorithmIdentifier appears in the SubjectPublicKeyInfo field of an end-entity X.509 certificate [RFC5280], the certificate key usage extension MUST contain at least one of the following: digitalSignature, nonRepudiation, or cRLSign. However, it MUST NOT contain other values. pk-HSS-LMS-HashSig PUBLIC-KEY ::= { IDENTIFIER id-alg-hss-lms-hashsig -- KEY no ASN.1 wrapping -- PARAMS ARE absent CERT-KEY-USAGE { digitalSignature, nonRepudiation, keyCertSign, cRLSign } } HSS-LMS-HashSig-PublicKey ::= OCTET STRING The id-alg-hss-lms-hashsig algorithm identifier is also referred to as id-alg-mts-hashsig.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The desynchronization could be a result of the HTTP parser being compromised by a swarm. The attacker might be manipulating the response parser, injecting malicious data into the response, or overriding the response parsing logic to redirect data flow.",
+        "suggested_probes": [
+          {
+            "rationale": "The desynchronization could be a result of the HTTP parser being compromised by a swarm. The attacker might be manipulating the response parser, injecting malicious data into the response, or overriding the response parsing logic to redirect data flow.",
+            "raw_request": "GET / HTTP/1.1\n\nContent-Length: 100\n\nHost: www.example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "If the desynchronization is caused by a shared parser vulnerability, an attacker could potentially manipulate the response body to inject data into the request response stream, thereby desynchronizing the responses.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 21,
+      "timestamp": "2026-10-13 20:23:58",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9690",
+      "rfc_micro_fragment": "Mandatory To Implement 2.2. RecipientInfo Conventions 2.3.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST /nul HTTP/1.1\r\nHost: dlptest.com\r\nContent-Length: 5\r\n\r\n123456\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Investigate if the corrupted canary request data is consistently present in the response header after the server's response parsing. If so, the server's parser logic is likely responsible for this.",
+        "suggested_probes": [
+          {
+            "rationale": "Investigate if the corrupted canary request data is consistently present in the response header after the server's response parsing. If so, the server's parser logic is likely responsible for this.",
+            "raw_request": "GET /path HTTP/1.1\r\nHost: target.com\r\nUser-Agent: Mozilla/5.0",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 22,
+      "timestamp": "2026-10-13 20:28:56",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9690",
+      "rfc_micro_fragment": "Bob derives the shared secret (SS) using KDF3 with SHA-256: 3cf82ec41b54ed4d37402bbd8f805a52 D.4. Recipient CMS Processing Bob encodes the CMSORIforKEMOtherInfo structure with the algorithm identifier for AES-128-KEYWRAP and a key length of 16 octets.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 23,
+      "timestamp": "2026-10-13 20:32:02",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9690",
+      "rfc_micro_fragment": "Bob derives the shared secret (SS) using KDF3 with SHA-256: 3cf82ec41b54ed4d37402bbd8f805a52 D.4. Recipient CMS Processing Bob encodes the CMSORIforKEMOtherInfo structure with the algorithm identifier for AES-128-KEYWRAP and a key length of 16 octets.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\n--BOUND\r\nContent-Type: text/plain\r\n\r\npart\r\n--BOUND--\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Probe the request headers for unexpected header values. Verify if any header values are being added or altered in a way that contradicts the expected request structure.",
+        "suggested_probes": [
+          {
+            "rationale": "Probe the request headers for unexpected header values. Verify if any header values are being added or altered in a way that contradicts the expected request structure.",
+            "raw_request": "GET /path/to/resource HTTP/1.1\r\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 24,
+      "timestamp": "2026-10-13 20:41:54",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9629",
+      "rfc_micro_fragment": "The RecipientIdentifier provides two alternatives for specifying the recipient's certificate [RFC5280], and thereby the recipient's public key. The recipient's certificate MUST contain a KEM public key.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "A crafted request with specific data manipulation could exploit the shared parser logic to introduce an unintended response structure or corrupt the request.",
+        "suggested_probes": [
+          {
+            "rationale": "A crafted request with specific data manipulation could exploit the shared parser logic to introduce an unintended response structure or corrupt the request.",
+            "raw_request": "GET /path?key=1&value=3 HTTP/1.1\n\n<malformed> HTTP/1.1\n\n<malformed> Status=200<br>Content-Type:text/html",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 25,
+      "timestamp": "2026-10-13 20:43:33",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9629",
+      "rfc_micro_fragment": "The RecipientIdentifier provides two alternatives for specifying the recipient's certificate [RFC5280], and thereby the recipient's public key. The recipient's certificate MUST contain a KEM public key.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "Inject a specially crafted response to alter the client's request headers. For example, manipulate the `Content-Length` header to force a specific response size.",
+            "raw_request": "GET / HTTP/1.1\nHost: www.example.com\n\n{\"Content-Length\": 100}",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 26,
+      "timestamp": "2026-10-13 20:48:51",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9583",
+      "rfc_micro_fragment": "Any of several Degrees of Freedom (DOF) of a photon (e.g., polarization, time bib, and/or frequency) or an electron (e.g., spin) can be used to encode a qubit. Teleport a Qubit: An operation on two or more carriers in succession to move a qubit from a sender to a receiver using quantum teleportation.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "A request to the server with a specific sequence of status codes (e.g., 200 OK, 204 No Content) followed by a specially crafted response header in the body of the response may be used to trigger the server to misinterpret the request and the response.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "The server is attempting to process an incoming request as a response and vice versa.",
+            "raw_request": "GET /resource HTTP/1.1\r\nHost: example.com",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 27,
+      "timestamp": "2026-10-13 20:52:45",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9583",
+      "rfc_micro_fragment": "Transfer a Qubit: An operation to move a qubit from a sender to a receiver without specifying the means of moving the qubit, which could be \"transmit\" or \"teleport\". Transmit a Qubit: An operation to encode a qubit into a mobile carrier (i.e., typically photon) and pass it through a quantum channel from a sender (a transmitter) to a receiver.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 28,
+      "timestamp": "2026-10-13 20:55:22",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9583",
+      "rfc_micro_fragment": "Transfer a Qubit: An operation to move a qubit from a sender to a receiver without specifying the means of moving the qubit, which could be \"transmit\" or \"teleport\". Transmit a Qubit: An operation to encode a qubit into a mobile carrier (i.e., typically photon) and pass it through a quantum channel from a sender (a transmitter) to a receiver.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Misapplied parser rules can lead to unexpected data flow. The probe will send a specially crafted request with a known header and body pattern, which if the server misapplied a parser rule, could inject the body directly into the response stream.",
+        "suggested_probes": [
+          {
+            "rationale": "Misapplied parser rules can lead to unexpected data flow. The probe will send a specially crafted request with a known header and body pattern, which if the server misapplied a parser rule, could inject the body directly into the response stream.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n{\"content\": \"payload\"}",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 29,
+      "timestamp": "2026-10-13 21:00:26",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9340",
+      "rfc_micro_fragment": "The forwarding rules are specified using abstract building blocks such as \"creating local Bell pairs\", \"swapping Bell pairs\", or \"distillation of Bell pairs\". As an analogy, classical networks use abstractions that are based on match conditions (e.g., looking up header fields in tables) and actions (e.g., modifying fields or forwarding a packet to a specific interface).",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Request a response to the affected probe's request. If the response contains the same corrupted probe bytes, it suggests the parser shares request and response logic.",
+        "suggested_probes": [
+          {
+            "rationale": "Request a response to the affected probe's request. If the response contains the same corrupted probe bytes, it suggests the parser shares request and response logic.",
+            "raw_request": "GET / HTTP/1.1\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "raw_request": "GET / HTTP/1.1\r\nHost: 88.88.88.88",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 30,
+      "timestamp": "2026-10-13 21:07:03",
+      "target": "dlptest.com:443",
+      "rfc": "RFC9340",
+      "rfc_micro_fragment": "If a correction is not performed, the recipient must be informed which Bell pair was received. This process of teleporting Bell pairs using other entangled pairs is called entanglement swapping.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nHost: dlptest.com\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Queue Desynchronization: Candidate probe response or body bled directly into canary stream.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The observed desync could be a result of the server misinterpreting a shared-parser logic in response parsing. This logic might not be properly isolated between request and response.",
+        "suggested_probes": [
+          {
+            "rationale": "The observed desync could be a result of the server misinterpreting a shared-parser logic in response parsing. This logic might not be properly isolated between request and response.",
+            "raw_request": "GET /path HTTP/1.1",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 31,
+      "timestamp": "2026-10-13 21:12:54",
+      "target": "dlptest.com:443",
+      "rfc": "RFC8784",
+      "rfc_micro_fragment": "Using PPKs MUST be mandatory for the peers if they advertise support for PPKs in IKE_SA_INIT and use NULL Authentication. Additionally, since the peers are authenticated via PPKs, the ID Type in the IDi/IDr payloads SHOULD NOT be ID_NULL, despite using the NULL Authentication method.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nHost: dlptest.com\r\n\r\n0\r\nX-Trailer-Term: 1\r\n\r\n<iframe src=\"javascript:alert(1)\"></iframe>\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: dlptest.com\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "The server might be manipulating `Content-Length` header of responses to artificially enforce specific request responses, leading to desyncs.",
+        "suggested_probes": [
+          {
+            "rationale": "The server might be manipulating `Content-Length` header of responses to artificially enforce specific request responses, leading to desyncs.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "This is a probe request that will trigger a desync in the server if the Content-Length header of the response is manipulated.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: {target}\r\nContent-Length: 100\r\nContent-Type: application/json",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -86,18 +86,66 @@ function resolveRfcHuntRoot(explicitRoot) {
   }
   const envRoot = process.env.RFCHUNT_ROOT;
   if (envRoot && envRoot.trim()) return envRoot.trim();
+  const exeDir = process.execPath ? path.dirname(process.execPath) : '';
   const candidates = [
+    // Bundled IDE / extension-relative paths (`resources/app/mcp/rfchunt`)
+    path.resolve(__dirname, '..', '..', '..', 'mcp', 'rfchunt'),
+    // Repo-relative paths (`IDE/rfchunt_ide_bridge.js` -> `mcp/rfchunt`, or `IDE/vscode/extensions/copilot/dist` -> `mcp/rfchunt`)
+    path.resolve(__dirname, '..', 'mcp', 'rfchunt'),
+    path.resolve(__dirname, '..', '..', 'mcp', 'rfchunt'),
+    path.resolve(__dirname, '..', '..', '..', '..', '..', 'mcp', 'rfchunt'),
+    ...(exeDir ? [
+      path.join(exeDir, 'resources', 'app', 'mcp', 'rfchunt'),
+      path.join(exeDir, 'mcp', 'rfchunt'),
+    ] : []),
+    path.join(process.cwd(), 'mcp', 'rfchunt'),
+    // Legacy external fallbacks
     path.resolve(__dirname, '..', '..', 'rfchunt'),
     path.resolve(__dirname, '..', 'rfchunt'),
-    'c:\\harfile\\rfchunt',
     'd:\\harfile\\rfchunt',
+    'c:\\harfile\\rfchunt',
   ];
   for (const cand of candidates) {
-    if (fs.existsSync(path.join(cand, 'bugbounty_mcp_server.py'))) {
+    if (
+      fs.existsSync(path.join(cand, 'mcp_server.py')) ||
+      fs.existsSync(path.join(cand, 'bugbounty_mcp_server.py'))
+    ) {
       return cand;
     }
   }
-  return 'c:\\harfile\\rfchunt';
+  return path.resolve(__dirname, '..', 'mcp', 'rfchunt');
+}
+
+function isWritableDir(dirPath) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    fs.accessSync(dirPath, fs.constants.W_OK);
+    const probe = path.join(dirPath, `.rfchunt_probe_${process.pid}_${Date.now()}`);
+    const fd = fs.openSync(probe, 'w');
+    fs.closeSync(fd);
+    fs.unlinkSync(probe);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveWritableDbPath(rfchuntRoot) {
+  const envDb = process.env.RFCHUNT_DB_PATH;
+  if (envDb && envDb.trim()) {
+    const resolved = envDb.trim();
+    try { fs.mkdirSync(path.dirname(resolved), { recursive: true }); } catch (_) {}
+    return resolved;
+  }
+  const rootStr = String(rfchuntRoot || '').trim();
+  const isProtected = /(?:^|[\\/])program files(?:\s*\(x86\))?(?:[\\/]|$)/i.test(rootStr);
+  if (rootStr && !isProtected && isWritableDir(rootStr)) {
+    return path.join(rootStr, 'terminator.db');
+  }
+  const localApp = (process.env.LOCALAPPDATA && process.env.LOCALAPPDATA.trim()) || path.join(os.homedir(), 'AppData', 'Local');
+  const fallbackDir = path.join(localApp, 'HugOS IDE', 'rfchunt');
+  try { fs.mkdirSync(fallbackDir, { recursive: true }); } catch (_) {}
+  return path.join(fallbackDir, 'terminator.db');
 }
 
 function resolvePythonExecutable(rfchuntRoot) {
@@ -623,14 +671,14 @@ function getMcpServerScriptArgs(serverKey, rfchuntRoot) {
     return [
       path.join(rfchuntRoot, 'mcp_server.py'),
       '--db',
-      path.join(rfchuntRoot, 'terminator.db'),
+      resolveWritableDbPath(rfchuntRoot),
     ];
   }
   if (serverKey === 'raptor') {
     return [
       path.join(rfchuntRoot, 'raptor_mcp_server.py'),
       '--db',
-      path.join(rfchuntRoot, 'terminator.db'),
+      resolveWritableDbPath(rfchuntRoot),
     ];
   }
   throw new Error(`Unsupported RFCHunt MCP server key: ${serverKey}`);
@@ -5528,6 +5576,7 @@ module.exports = {
   releaseAutoProvisionLock,
   escapeHtml,
   resolveRfcHuntRoot,
+  resolveWritableDbPath,
   resolvePythonExecutable,
   detectCaptchaOrTwoFactor,
   parseHackerOneInteractiveGoal,

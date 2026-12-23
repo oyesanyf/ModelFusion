@@ -1,0 +1,918 @@
+{
+  "metadata": {
+    "engine": "HTTP Terminator (DEF CON 34 Research Factory)",
+    "target_host": "127.0.0.1",
+    "target_port": 5006,
+    "start_time": "2026-10-12 17:02:32",
+    "last_updated": "2026-10-12 21:54:37",
+    "duration_seconds": 17524.97,
+    "total_rfcs_ingested": 0,
+    "total_probes_evaluated": 0,
+    "total_breakthrough_flaws": 11,
+    "total_anomalies_detected": 0
+  },
+  "ingested_rfc_standards": [],
+  "confirmed_breakthrough_findings": [
+    {
+      "finding_id": 1,
+      "timestamp": "2026-10-12 17:52:37",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC10036",
+      "rfc_micro_fragment": "The request to use incremental forwarding also applies to HTTP implementations. Though most HTTP APIs provide the ability to incrementally transfer message content, those that do not for any reason SHOULD use the presence of the Incremental header field to reduce or disable buffering.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "OPTIONS *?xyz HTTP/1.1\r\nhOST: target.local\r\n\r\n$PAYLOAD",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Analyze the 'Incremental' header's usage in the server's parser. Does the server attempt to forward incremental content even when it shouldn't? The 'Content-Length' header is crucial to the server's decision to forward content in chunks. Does the server use the 'Content-Length' header to decide if the request is for incremental forwarding? ",
+        "suggested_probes": [
+          {
+            "rationale": "Analyze the 'Incremental' header's usage in the server's parser. Does the server attempt to forward incremental content even when it shouldn't? The 'Content-Length' header is crucial to the server's decision to forward content in chunks. Does the server use the 'Content-Length' header to decide if the request is for incremental forwarding? ",
+            "raw_request": "GET /example?Incremental=1&Content-Length=10&... HTTP/1.1\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Simulate a large request with a Content-Length header. Does the server attempt to forward the entire request in chunks? Can this be triggered by a specific method (e.g. POST) or specific requests? ",
+            "raw_request": "POST /example?Content-Length=1024000&... HTTP/1.1\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if the server treats the request as a response by misinterpreting the status line.",
+            "raw_request": "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nRequest Body",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the server is confused by incremental transfer encoding, treating a request as a response.",
+            "raw_request": "Incremental: 1\r\nContent-Length: 50\r\n\r\nRequest Body",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify if the server misinterprets the request as a response due to the presence of a Range header.",
+            "raw_request": "GET /file HTTP/1.1\r\nRange: bytes=0-999\r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify if the server applies the 'Content-Length' header to determine response forwarding. Analyze the request and response structures to identify potential misinterpretations.",
+            "raw_request": "GET /path HTTP/1.1\r\nHost: server.com\r\nContent-Length: 100\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Simulate a 'Range' attack targeting the server's response structure. Inject a malicious request that manipulates the response length to trigger unintended response forwarding.",
+            "raw_request": "GET /path HTTP/1.1\r\nHost: server.com\r\nRange: bytes=0-100\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Analyze the server's response processing logic to identify potential vulnerabilities. Focus on the parser's interpretation of headers and data structures.",
+            "raw_request": "POST /path HTTP/1.1\r\nHost: server.com\r\nContent-Length: 100\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Exploiting the shared parser by crafting a request that confuses the parser's state, potentially leading to the parsing of a response in an unexpected manner.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nIncremental: 1\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Testing if a response can be manipulated by injecting malicious payload into a seemingly benign request, exploiting the shared parser to alter the response handling.",
+            "raw_request": "POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100\r\n\r\nmalicious_payload",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Evaluating the parser's handling of malformed requests to see if it can be used to inject or poison cached responses, specifically targeting range-based caching mechanisms.",
+            "raw_request": "GET /file HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1000000\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 2,
+      "timestamp": "2026-10-12 18:18:52",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC10036",
+      "rfc_micro_fragment": "Enabling incremental delivery might instead set limits on the number of bytes that are buffered or the length of time that buffers are held before forwarding. Any buffering could adversely affect application latency, even if it improves efficiency.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "OPTIONS *?xyz HTTP/1.1\r\nHost:\ttarget.local\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "The server's response body was manipulated to include unexpected or erroneous range header values. This could be achieved through a combination of request manipulation, response injection, or a server-side side-channel attack.",
+        "suggested_probes": [
+          {
+            "rationale": "The server's response body was manipulated to include unexpected or erroneous range header values. This could be achieved through a combination of request manipulation, response injection, or a server-side side-channel attack.",
+            "raw_request": "GET /path/to/resource HTTP/1.1\r\nRange: bytes=0-1000\r\nHost: <target-server>\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "To test if the server is misapplying request-parsing rules to the response, we can craft a request that mimics the response format but contains malicious content.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 12345\r\n\r\nMalicious Payload",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Another hypothesis is that the server could be vulnerable to a Range Cache Poisoning attack, where a crafted Range request could poison the cache with malicious content.",
+            "raw_request": "GET /largefile.bin HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1024\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Status-Line Injection could also be a potential vulnerability, where a crafted request could inject a malicious status line into the server's response.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/1.1 400 Malicious-Status-Line\r\nContent-Length: 0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Manipulate the server-side response processing to trigger a desync condition. Explore the response header manipulation logic. The goal is to leverage the parser's vulnerability to inject and modify arbitrary data.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\nGET / HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\nX-Forwarded-For: 192.168.1.1\r\n\r\nX-Custom-Header: 1000\r\n\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Target the parser's response processing logic with malformed header requests. The goal is to exploit the desync to inject malicious data into the response headers. This can lead to potential attacks like the Range-Cache Poisoning vulnerability.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\nRange: bytes=0-9999999999999999\r\n\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Exploiting the server's response parsing for arbitrary logic execution through crafted request headers.",
+            "raw_request": "GET /file HTTP/1.1\r\nHost: example.com\r\nRange: bytes=-1\r\nX-Custom-Header: (#{ruby:system('echo Exploit Successful')})\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Triggering a conditional response injection by exploiting a shared parser logic flaw.",
+            "raw_request": "GET /file HTTP/1.1\r\nHost: example.com\r\nRange: bytes=-1\r\nX-Custom-Header: (#{java:Runtime.getRuntime().exec('echo Exploit Successful')})\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Exploiting range cache poisoning to inject arbitrary content or behavior into cached responses.",
+            "raw_request": "GET /file HTTP/1.1\r\nHost: example.com\r\nRange: bytes=-1\r\nX-Custom-Header: (#{python:print('Cache Poisoning Exploit Successful')})\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 3,
+      "timestamp": "2026-10-12 21:09:37",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9936",
+      "rfc_micro_fragment": "Algorithm 21 (ML-KEM.Decaps(dk,c)) from [FIPS203] is the decapsulation function for ML-KEM. If the private key is stored in seed form, ML-KEM.KeyGen_internal(d,z) may be needed as a first step to compute dk.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET /test HTTP/1.1\r\nhOST: target.local\r\ncONTENT-tYPE: multipart/byteranges; boundary=BOUND\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The server is misinterpreting the response data and returning 0 instead of 400. This can be checked by examining the request and response structures using a protocol analyzer.",
+        "suggested_probes": [
+          {
+            "rationale": "The server is misinterpreting the response data and returning 0 instead of 400. This can be checked by examining the request and response structures using a protocol analyzer.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Simulate a transformed request that should be interpreted as a valid request but is currently misinterpreted as invalid due to the shared parser logic.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nX-Custom-Header: 1234567890\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Test the parser's robustness to request structures that are on the edge of being valid or invalid, which may reveal more about the parser's behavior and potential vulnerabilities.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Requesting a 200 response with a specific parameter, such as a parameter for a specific resource, could trigger the server to return 0 if the parameter is not present in the response, thus exploiting the shared parser logic.",
+            "raw_request": "GET /resource_name?param1=value1&param2=value2 HTTP/1.1\r\nHost: <target_server_address>\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Requesting a 400 response with a specific parameter, such as a parameter for a specific resource, could trigger the server to return 0 if the parameter is not present in the response, thus exploiting the shared parser logic.",
+            "raw_request": "POST /resource_name?param1=value1&param2=value2 HTTP/1.1\r\nHost: <target_server_address>\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Testing for parser misinterpretation by altering the request structure in a way that should not affect the response code but might confuse the parser.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Exploiting potential shared parsing vulnerabilities by introducing a malformed header that could be interpreted differently in request and response contexts.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nX-Custom-Header: :value\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Exploring the possibility of a response processing bug by crafting a request that contains a payload which could be misinterpreted as part of the response.",
+            "raw_request": "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Type: text/plain\r\nContent-Length: 1000000\r\n\r\npayload",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 4,
+      "timestamp": "2026-10-12 21:14:27",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9936",
+      "rfc_micro_fragment": "Use of the ML-KEM Algorithm in the CMS The ML-KEM algorithm MAY be employed for one or more recipients in the CMS enveloped-data content type [RFC5652], the CMS authenticated- data content type [RFC5652], or the CMS authenticated-enveloped-data content type [RFC5083]. In each case, the KEMRecipientInfo [RFC9629] is used with the ML-KEM algorithm to securely transfer the content- encryption key from the originator to the recipient.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET /KEMRecipientInfo HTTP/1.1\r\nhOST: target.local\r\n\r\nKEMRecipientInfo=payload\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Investigate the request/response structure to see if the server's parsing logic is consistently applying the expected response body structure, and if there are any mismatches or discrepancies.",
+        "suggested_probes": [
+          {
+            "rationale": "Investigate the request/response structure to see if the server's parsing logic is consistently applying the expected response body structure, and if there are any mismatches or discrepancies.",
+            "raw_request": "GET /example HTTP/1.1\nHost: www.example.com\nUser-Agent: Mozilla/5.0\n\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "The observed metamorphic violation suggests a shared parser confusion where the server misinterprets the request and response under certain conditions, leading to different outcomes. This could indicate a broader issue with the parser handling request and response logic inconsistently.",
+            "raw_request": "GET /api/v1/resource HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/7.80.0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Exploiting the shared parser confusion, an attacker could send a crafted request that mimics a response to confuse the server, leading to unexpected behavior or a security breach.",
+            "raw_request": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nGET /api/v1/resource HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/7.80.0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "The observed anomaly suggests a misaligned response parsing logic. The server's logic might be intentionally injecting data into specific response headers, potentially leading to a misinterpretation of the response structure. This could allow attackers to inject specific response data at a specific position within the header, leading to unexpected responses.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "The server's response parsing logic might be vulnerable to a range-based cache poisoning attack, leading to unexpected responses. By injecting specific header values or data at specific positions in the request header, attackers can manipulate the response headers before the response is sent to the client.",
+            "raw_request": "GET /header-value=123 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if the server misinterprets a response as a request, potentially leading to arbitrary code execution.",
+            "raw_request": "GET /admin/secret HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 123\r\n\r\n<html><body>Secret Content</body></html>",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Explore if the server improperly handles responses that contain request-like headers, potentially leading to privilege escalation.",
+            "raw_request": "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Type: multipart/form-data; boundary=---------------------------237583019162267333867840625966\r\nContent-Length: 625\r\n\r\n-----------------------------237583019162267333867840625966\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\nContent-Type: text/plain\r\n\r\nHello, World!\r\n-----------------------------237583019162267333867840625966--\r\nHTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 123\r\n\r\n<html><body>File uploaded successfully</body></html>",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the server can be tricked into processing a response as a malformed request, possibly leading to a Denial of Service (DoS) condition.",
+            "raw_request": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 123\r\n\r\n<html><body>Invalid Request</body></html>\r\nGET /index.html HTTP/1.1\r\nHost: example.com",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 5,
+      "timestamp": "2026-10-12 21:17:40",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9931",
+      "rfc_micro_fragment": "Updates: 9112, 9298 March 2026 Category: Standards Track ISSN: 2070-1721 Security Considerations for Optimistic Protocol Transitions in HTTP/1.1 Abstract In HTTP/1.1, the client can request a change to a new protocol on the existing connection. This document discusses the security considerations that apply to data sent by the client before this request is confirmed and adds new requirements to RFCs 9112 and 9298 to avoid related security issues.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nHost:\ttarget.local\r\nContent-Type:\tmultipart/byteranges; boundary=BOUND\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Test the response parsing logic for different response codes, particularly for 0. Analyze if the parsing logic handles the request body differently based on the response code.",
+        "suggested_probes": [
+          {
+            "rationale": "Test the response parsing logic for different response codes, particularly for 0. Analyze if the parsing logic handles the request body differently based on the response code.",
+            "raw_request": "GET / HTTP/1.1\nHost: www.example.com\n\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test the parser's response to a request that contains a malformed header, which may cause the parser to misinterpret the request structure.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nX-Custom-Header: \r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify if the parser handles a request with an unexpected field order, such as placing the Host header after the User-Agent header.",
+            "raw_request": "GET / HTTP/1.1\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.82 Safari/537.36\r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the parser behaves differently when the request method is altered, such as changing GET to POST, to see if it affects the response handling.",
+            "raw_request": "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Investigate whether the server's response parsing logic is shared between the client's request and the server's response. This can be achieved by modifying the request headers and examining the server's response headers.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if the server processes a 0 status code as a valid response, potentially leading to arbitrary code execution or data leakage.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n0",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Evaluate if the server misinterprets the request body as a response body, leading to potential injection attacks or data corruption.",
+            "raw_request": "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10000\r\n\r\nThisIsABigRequestBody",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the server's parser handles unexpected or malformed responses, which could lead to desyncs or other security issues.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\nThisIsNotAValidResponse",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 6,
+      "timestamp": "2026-10-12 21:28:31",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9931",
+      "rfc_micro_fragment": "Possible Security Issues 4.1. Impact on HTTP Upgrade with Existing Upgrade Tokens 6.1.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET /upgrade_tokens HTTP/1.1\r\nhOST :\t target.local\r\nuPGRADE: websocket\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "A request should be able to trigger an 'Upgrade' response, regardless of whether the response was modified to include any 'Upgrade' token. This test will help determine if the server is consistently applying the same parsing logic for requests and responses.",
+        "suggested_probes": [
+          {
+            "rationale": "A request should be able to trigger an 'Upgrade' response, regardless of whether the response was modified to include any 'Upgrade' token. This test will help determine if the server is consistently applying the same parsing logic for requests and responses.",
+            "raw_request": "GET / HTTP/1.1\r\nUpgrade: websocket\r\nHost: test.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Requesting a 'Upgrade' token response in a different format. This test will help determine if the server is consistently applying the same parsing logic for requests and responses and if the logic may be specific to the 'Upgrade' token type.",
+            "raw_request": "POST / HTTP/1.1\r\nUpgrade: websocket\r\nHost: test.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "To test if the parser is indeed shared and confused by a malformed request, we can send a request that should be interpreted as a valid response.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: HTTP/2\r\n\r\nHTTP/2 200 OK\r\nContent-Length: 13\r\n\r\nHello, World!",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "This probe tests if the parser misinterprets a response as a request, leading to unexpected 0 response.",
+            "raw_request": "HTTP/2 200 OK\r\nContent-Length: 13\r\n\r\nHello, World!\r\nGET / HTTP/1.1\r\nHost: example.com\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "This probe checks if the parser is confused by a response that mimics a request structure, leading to a 400 response instead of a 200.",
+            "raw_request": "HTTP/2 200 OK\r\nContent-Length: 13\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify that the server's 'Upgrade' response parsing logic is consistent with RFC 7230, and identify any potential deviations.",
+            "raw_request": "GET / HTTP/1.1\r\nUpgrade: websocket\r\nHost: example.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if a crafted request can confuse the parser into interpreting a response body as a request, leading to unexpected server behavior.",
+            "raw_request": "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 32\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: text/plain\r\n\r\nHello, World!",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Probe if a request can exploit the shared parser to inject arbitrary headers into the response, potentially leading to a range cache poisoning or other vulnerabilities.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/1.1 200 OK\r\nServer: Custom-Server/1.0\r\nContent-Length: 10\r\nContent-Type: text/plain\r\n\r\nHello, World!",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Test if a request can be crafted to cause the parser to misinterpret the status line, leading to a status-line injection attack.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/1.1 200 Hello-World\r\nContent-Length: 10\r\nContent-Type: text/plain\r\n\r\nHello, World!",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 7,
+      "timestamp": "2026-10-12 21:44:43",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9875",
+      "rfc_micro_fragment": "Identifying Grouped Responses 2.2. The Cache-Group-Invalidation Response Header Field 4.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "OPTIONS *?xyz HTTP/1.1\r\nHost:\ttarget.local\r\n\r\n$PAYLOAD\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The desync could indicate that the server's cache is misconfiguring the response range for specific requests. Request headers can contain information about the expected response range.",
+        "suggested_probes": [
+          {
+            "rationale": "The desync could indicate that the server's cache is misconfiguring the response range for specific requests. Request headers can contain information about the expected response range.",
+            "raw_request": "GET /some_page HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1000\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Investigate if a custom header (e.g., X-Request-Range) is used to manipulate the range of the response.",
+            "raw_request": "GET /some_page HTTP/1.1\r\nHost: example.com\r\nX-Request-Range: 1000-1000\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if a crafted request can be misinterpreted as a response by the server due to shared parser logic.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nCache-Group-Invalidation: 12345\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify if a response can be misinterpreted as a request by the server, leading to a desync issue.",
+            "raw_request": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\nCache-Group-Invalidation: 12345\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Probe the parser's response range calculation logic for potential misconfiguration or logic flaws.",
+            "raw_request": "GET /path HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1024\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Inject custom headers to test the parser's response range calculation logic for potential misconfiguration or logic flaws.",
+            "raw_request": "GET /path HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1024\r\n\r\n\r\n\r\nUser-Agent: Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:107.0) Gecko/20100101 Firefox/107.0\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Exploiting shared parser logic to inject a malformed status line to trigger unexpected server behavior.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Using a crafted request to trigger a cache group invalidation vulnerability by leveraging shared parser logic.",
+            "raw_request": "GET /foo/bar HTTP/1.1\r\nCache-Group-Invalidation: *; reason=malicious\r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Manipulating the request headers to exploit potential shared parser bugs that could lead to arbitrary execution or data leakage.",
+            "raw_request": "GET /admin/secret HTTP/1.1\r\nX-Custom-Header: \r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 8,
+      "timestamp": "2026-10-12 21:45:49",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9875",
+      "rfc_micro_fragment": "Identifying Grouped Responses 2.2. The Cache-Group-Invalidation Response Header Field 4.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET /nul HTTP/1.1\r\n\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1000\r\nCache-Group-Invalidation: groupB\r\n\r\n$PAYLOAD\r\n\r\nGET / HTTP/1.1\r\nHost: target.local\r\nCache-Group-Invalidation: groupC\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Connection Dropped: Candidate probe caused premature connection termination before canary.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "The server's behavior suggests a misapplication of response group logic. A probe could analyze the server's response headers to verify the presence of the `Cache-Group-Invalidation` header. An unexpected absence of this header could indicate a misapplied logic for response group identification.",
+        "suggested_probes": [
+          {
+            "rationale": "The server's behavior suggests a misapplication of response group logic. A probe could analyze the server's response headers to verify the presence of the `Cache-Group-Invalidation` header. An unexpected absence of this header could indicate a misapplied logic for response group identification.",
+            "raw_request": "GET / HTTP/1.1\n\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36\n\n\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if the parser misinterprets the Cache-Group-Invalidation header, causing a misalignment between request and response.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nCache-Group-Invalidation: invalid_cache_group\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Validate if the parser handles range requests improperly, leading to a desync.",
+            "raw_request": "GET /file.bin HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1023\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the parser fails to correctly parse the status line, causing a desync and connection drop.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Manipulate the server's response headers with a specially formatted request, such as injecting an arbitrary `Cache-Control: private` header. If the server fails to parse it correctly, then the response parsing logic is vulnerable.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nCache-Control: private\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Inject a request header like `Connection: upgrade` to manipulate the server's response header parsing logic. If the server interprets this header incorrectly, then the response parsing logic is vulnerable.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: upgrade\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Exploit the vulnerability by injecting a specially crafted `X-Forwarded-For` header, causing the server to parse the request headers in a non-standard manner. This can lead to a denial-of-service attack or a change in response behavior. ",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 192.168.1.100\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Exploiting shared parser logic for request injection to confuse the server's response handling.",
+            "raw_request": "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\n\r\nfield1=value1&field2=value2&field3=value3",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Injecting a malicious HTTP method to trigger unexpected behavior in the shared parser.",
+            "raw_request": "PUT /index.html HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Manipulating the Cache-Group-Invalidation header to exploit potential shared parser logic vulnerabilities.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nCache-Group-Invalidation: invalidation-token\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 9,
+      "timestamp": "2026-10-12 21:47:43",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9875",
+      "rfc_micro_fragment": "Informative References Acknowledgements Author's Address 1. Introduction HTTP caching [HTTP-CACHING] operates at the granularity of a single resource; the freshness of one stored response does not affect that of others.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "OPTIONS *?xyz HTTP/1.1\r\nHost:\ttarget.local\r\n\r\n$PAYLOAD\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Check for consistency in header responses across requests. If the server consistently misinterprets headers, this could be a sign of a shared-parser confusion attack. ",
+        "suggested_probes": [
+          {
+            "rationale": "Check for consistency in header responses across requests. If the server consistently misinterprets headers, this could be a sign of a shared-parser confusion attack. ",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Attempt to inject custom headers into the request and observe the server's response. This can help identify if the server is misinterpreting the headers and is being tricked into misinterpreting the request headers. ",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n\r\nX-Custom-Header: value1\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Evaluate if a valid request can cause the server to misinterpret a response, potentially leading to a range cache poisoning attack.",
+            "raw_request": "GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify if a response containing a valid status line but invalid headers can cause the server to misinterpret the request, potentially leading to a status-line injection attack.",
+            "raw_request": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Hello, World!</h1></body></html>",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Explore requests with non-standard request structures.  Examine responses for unexpected results. Focus on cases where the request structure deviates from the standard HTTP request format (e.g., unexpected content types, malformed headers, etc.).",
+            "raw_request": "GET /example HTTP/1.1\r\nHost: www.example.com\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Generate requests with intentionally malformed headers to trigger parser errors.  Analyze the server's response for inconsistencies, unexpected header values, and potential misinterpretations of header data.",
+            "raw_request": "GET /example HTTP/1.1\r\nHost: www.example.com\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n[malformed header data]\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test for a parser that incorrectly identifies the content-type of a request. Observe if the server misinterprets the presence or absence of a specific content-type parameter.  Analyze the server's response for unexpected values in the content-type header.",
+            "raw_request": "GET /example HTTP/1.1\r\nHost: www.example.com\r\nContent-Type: application/json\r\n\r\n[malformed header data]\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if a simple transformation of a request can lead to a desync or misinterpretation of the response.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: TestAgent\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Explore the edge cases where the parser might misinterpret the status line, leading to unexpected responses or security risks.",
+            "raw_request": "GET / HTTP/2.0\r\nHost: example.com\r\nUser-Agent: TestAgent\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the parser's state is affected by the presence of specific headers or content, potentially leading to shared-parser confusion.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: TestAgent\r\nContent-Length: 1000000\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 10,
+      "timestamp": "2026-10-12 21:53:49",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9811",
+      "rfc_micro_fragment": "Code Components extracted from this document must include Revised BSD License text as described in Section 4.e of the Trust Legal Provisions and are provided without warranty as described in the Revised BSD License. Changes Made by RFC 9480 1.2.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET /trust-legal-provisions HTTP/1.1\r\nHost:\ttarget.local\r\nContent-Type:\tmultipart/byteranges; boundary=BOUND\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Examine the response header manipulation capabilities. Inject a malicious header value into the request to see if it is reflected back in the response header.",
+        "suggested_probes": [
+          {
+            "rationale": "Examine the response header manipulation capabilities. Inject a malicious header value into the request to see if it is reflected back in the response header.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\nContent-Type: application/json\r\n\r\n{\n  \"key\": \"value\",\n  \"key2\": \"value2\"\n}\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Inject a malicious value into the status line to see if it alters the response headers and if the server responds with the malicious value in the response header.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\nContent-Type: application/json\r\n\r\nStatus: 200\r\n\r\n{\n  \"key\": \"value\",\n  \"key2\": \"value2\"\n}\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test the boundary conditions of the parser to see if it can be tricked into misinterpreting the request and response.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the parser misinterprets certain HTTP headers or payload structures, leading to unexpected server behavior.",
+            "raw_request": "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1000000\r\nContent-Type: application/octet-stream\r\n\r\nA",
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify if the parser can be confused by malformed or unexpected HTTP messages, causing it to handle requests incorrectly.",
+            "raw_request": "PUT /delete HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\nX-Attack: 1\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Test if the server processes a request containing a crafted status line, which could potentially confuse the parser and cause a desync or other unexpected behavior.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nHTTP/9999 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Evaluate if the server's response header parsing is vulnerable to injection, which could lead to arbitrary header injection and potential cache poisoning.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\nSet-Cookie: admin=true; Path=/; Secure\r\nCache-Control: max-age=3600\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Assess if the server's response payload parsing logic can be tricked into misinterpreting the response, leading to desync or other unexpected behaviors.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n<html><script>alert('XSS')</script></html>\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 11,
+      "timestamp": "2026-10-12 21:54:37",
+      "target": "127.0.0.1:5006",
+      "rfc": "RFC9811",
+      "rfc_micro_fragment": "Code Components extracted from this document must include Revised BSD License text as described in Section 4.e of the Trust Legal Provisions and are provided without warranty as described in the Revised BSD License. Changes Made by RFC 9480 1.2.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "OPTIONS *?xyz HTTP/1.1\r\nhOST: target.local\r\n\r\n",
+      "attack_classification": "PARSER_CONFUSION",
+      "vulnerability_concept_name": "PARSER_CONFUSION",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Metamorphic Violation: Base request returned 400, but transformed request returned 0",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "shared_parser_confusion",
+        "hypothesis": "Investigate if the server's response parser is misinterpreting the request's status code. This could lead to incorrect response structure, potentially causing a desync.",
+        "suggested_probes": [
+          {
+            "rationale": "Investigate if the server's response parser is misinterpreting the request's status code. This could lead to incorrect response structure, potentially causing a desync.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\nAccept: application/json\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if the parser misinterprets the transformation applied to the request, leading to a different response code.",
+            "raw_request": "GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/7.64.1\r\nAccept: */*\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Verify if the parser handles requests with non-standard headers or field values differently than the response, causing a desync.",
+            "raw_request": "GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/7.64.1\r\nX-Custom-Header: value\r\nAccept: */*\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Check if the parser is interpreting the request headers incorrectly, including header values, header lengths, and header ordering.  This could lead to injecting malicious headers. ",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Inject a crafted header with a specific value, observe the impact. This can reveal if the parser uses specific rules for header parsing, leading to vulnerability exploitation.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: www.example.com\r\nX-Custom-Header: value\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Test if the server's logic for manipulating response headers is susceptible to manipulation.  This could lead to the server processing unwanted headers, potentially allowing for further manipulation. ",
+            "raw_request": "GET / HTTP/1.1\r\nUser-Agent: *.*\r\n\r\n",
+            "is_clean": true,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "Exploit a shared logic vulnerability in the parser that processes both requests and responses. This can lead to unexpected behavior in how responses are generated, potentially leading to desyncs or arbitrary code execution.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n<SCRIPT>alert(\"XSS\");</SCRIPT>",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Test if a crafted request can cause the server to misinterpret the response, leading to a range cache poisoning scenario where the cache contains a poisoned response.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1000\r\n\r\n<SCRIPT>document.cookie='flag=1';</SCRIPT>",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          },
+          {
+            "rationale": "Inject a malicious status line into the request to see if the server's response parser handles it incorrectly, leading to a status-line injection vulnerability.",
+            "raw_request": "GET / HTTP/1.1\r\nHost: example.com\r\nStatus-Line: HTTP/1.1 200 OK\r\n\r\n",
+            "is_clean": false,
+            "fused_model": "qwen2.5:7b"
+          }
+        ]
+      }
+    }
+  ]
+}

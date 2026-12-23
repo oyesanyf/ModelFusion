@@ -1,0 +1,166 @@
+{
+  "metadata": {
+    "engine": "HTTP Terminator (DEF CON 34 Research Factory)",
+    "target_host": "127.0.0.1",
+    "target_port": 3030,
+    "start_time": "2026-10-18 03:41:54",
+    "last_updated": "2026-10-18 05:32:41",
+    "duration_seconds": 6646.87,
+    "total_rfcs_ingested": 0,
+    "total_probes_evaluated": 0,
+    "total_breakthrough_flaws": 4,
+    "total_anomalies_detected": 0
+  },
+  "ingested_rfc_standards": [],
+  "confirmed_breakthrough_findings": [
+    {
+      "finding_id": 1,
+      "timestamp": "2026-10-18 04:09:45",
+      "target": "127.0.0.1:3030",
+      "rfc": "RFC2616",
+      "rfc_micro_fragment": "The multipart/byteranges media type includes two or more parts, each with its own Content-Type and Content-Range fields. The required boundary parameter specifies the boundary string used to separate each body-part.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nRange: bytes=0-0, 1-1\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "[head_range_overread] HEAD + Range Response Over-Read detected: HEAD request returned Content-Range with 37 leaked body bytes",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "...",
+        "suggested_probes": [
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "Exploiting shared parsing logic for response manipulation",
+            "raw_request": "GET / HTTP/1.1\r\nHost: <target_server>\r\nRange: bytes=0-0x00",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": false,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 2,
+      "timestamp": "2026-10-18 05:16:44",
+      "target": "127.0.0.1:3030",
+      "rfc": "RFC9298",
+      "rfc_micro_fragment": "Similarly, successful UDP proxying responses also do not carry any message content. UDP Proxy Handling Upon receiving a UDP proxying request: * if the recipient is configured to use another HTTP proxy, it will act as an intermediary by forwarding the request to another HTTP server.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "NonReproducibleTransient",
+      "vulnerability_concept_name": "NonReproducibleTransient",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Probe bytes might be corrupted during transmission or storage, potentially leading to an incorrect request payload. This can lead to unintended execution of code if the server misinterprets the request structure.",
+        "suggested_probes": [
+          {
+            "rationale": "Probe bytes might be corrupted during transmission or storage, potentially leading to an incorrect request payload. This can lead to unintended execution of code if the server misinterprets the request structure.",
+            "raw_request": "GET / HTTP/1.1\r\n\r\n\n{corrupted_probe_bytes}",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          }
+        ]
+      }
+    },
+    {
+      "finding_id": 3,
+      "timestamp": "2026-10-18 05:27:25",
+      "target": "127.0.0.1:3030",
+      "rfc": "RFC9421",
+      "rfc_micro_fragment": "X-Obs-Fold-Header: Obsolete line folding. Cache-Control: max-age=60 Cache-Control: must-revalidate Example-Dict: a=1, b=2;x=1;y=2, c=(a b c) The following example shows the component values for these example header fields, presented using the signature base format defined in Section 2.5: \"host\": www.example.com \"date\": Tue, 20 Apr 2021 02:07:56 GMT \"x-ows-header\": Leading and trailing whitespace.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nRange: bytes=0-0, 1-1\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "[head_range_overread] HEAD + Range Response Over-Read detected: HEAD request returned Content-Range with 37 leaked body bytes",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": null
+    },
+    {
+      "finding_id": 4,
+      "timestamp": "2026-10-18 05:32:41",
+      "target": "127.0.0.1:3030",
+      "rfc": "RFC9421",
+      "rfc_micro_fragment": "\"x-obs-fold-header\": Obsolete line folding. \"cache-control\": max-age=60, must-revalidate \"example-dict\": a=1, b=2;x=1;y=2, c=(a b c) Empty HTTP fields can also be signed when present in a message.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "GET / HTTP/1.1\r\nRange: bytes=0-0, 1-1\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "[head_range_overread] HEAD + Range Response Over-Read detected: HEAD request returned Content-Range with 37 leaked body bytes",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": {
+        "category": "general",
+        "hypothesis": "Investigate if the server's cache-control header logic is consistently applied to different requests and response formats. It is possible the server is misinterpreting the response range header and using the cache control to override the actual range specified by the client.",
+        "suggested_probes": [
+          {
+            "rationale": "Investigate if the server's cache-control header logic is consistently applied to different requests and response formats. It is possible the server is misinterpreting the response range header and using the cache control to override the actual range specified by the client.",
+            "raw_request": "GET /example HTTP/1.1\nHost: example.com\nRange: bytes=0-10000",
+            "is_clean": false,
+            "fused_model": "gemma2:2b"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          },
+          {
+            "rationale": "...",
+            "raw_request": "...",
+            "is_clean": true,
+            "fused_model": "fenkohq/foundation-sec-8b:latest"
+          }
+        ]
+      }
+    }
+  ]
+}

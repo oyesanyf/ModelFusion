@@ -1,0 +1,40 @@
+{
+  "metadata": {
+    "engine": "HTTP Terminator (DEF CON 34 Research Factory)",
+    "target_host": "127.0.0.1",
+    "target_port": 3030,
+    "start_time": "2026-10-13 21:33:39",
+    "last_updated": "2026-10-13 22:01:31",
+    "duration_seconds": 1672.6,
+    "total_rfcs_ingested": 0,
+    "total_probes_evaluated": 0,
+    "total_breakthrough_flaws": 1,
+    "total_anomalies_detected": 0
+  },
+  "ingested_rfc_standards": [],
+  "confirmed_breakthrough_findings": [
+    {
+      "finding_id": 1,
+      "timestamp": "2026-10-13 22:01:31",
+      "target": "127.0.0.1:3030",
+      "rfc": "RFC8446",
+      "rfc_micro_fragment": "The \"Extension\" format is defined in Section 4.2. Clients MUST ignore unrecognized extensions.",
+      "model_rationale": "Swarm node detection",
+      "raw_probe_request": "POST / HTTP/1.1\r\n\r\n\r\nGET /terminator_marker_8821 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ignore: 1\r\n\r\n",
+      "attack_classification": "QUEUE_POISONING",
+      "vulnerability_concept_name": "QUEUE_POISONING",
+      "architectural_explanation": "",
+      "kettle_analysis": null,
+      "verification_status": "CONFIRMED_VULNERABLE",
+      "verification_details": "Pipeline Leak: Residual probe bytes corrupted the subsequent canary request.",
+      "forensic_evidence": {
+        "baseline_response_snippet": "",
+        "attacker_response_snippet": "",
+        "polluted_response_snippet": "",
+        "anomalies_detected": []
+      },
+      "autonomous_weaponization": null,
+      "discovery_cascade": null
+    }
+  ]
+}

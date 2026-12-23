@@ -31,8 +31,11 @@ pub const ALLOWED_RFCHUNT_SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Resolves the RFCHunt repository root:
-/// `RFCHUNT_ROOT` env var -> sibling `../rfchunt` / `../../rfchunt` / `c:\harfile\rfchunt` / `d:\harfile\rfchunt`
-/// (where `rfc_hunt_swarm.py` exists) -> default `c:\harfile\rfchunt`.
+/// 1) `RFCHUNT_ROOT` env var (if non-empty)
+/// 2) Exe-relative bundled IDE/MCP paths (`<exe_dir>/mcp/rfchunt`, `<exe_dir>/../resources/app/mcp/rfchunt`,
+///    `<exe_dir>/../../resources/app/mcp/rfchunt`) where `mcp_server.py` or `rfc_hunt_swarm.py` exists
+/// 3) In-repo paths (`mcp/rfchunt`, `../mcp/rfchunt`, `../../mcp/rfchunt`)
+/// 4) Legacy external fallbacks (`../rfchunt`, `../../rfchunt`, `d:\harfile\rfchunt`, `c:\harfile\rfchunt`)
 pub fn resolve_rfchunt_root() -> PathBuf {
     if let Ok(env_root) = std::env::var("RFCHUNT_ROOT") {
         let trimmed = env_root.trim();
@@ -41,19 +44,41 @@ pub fn resolve_rfchunt_root() -> PathBuf {
         }
     }
 
+    let has_rfchunt_entry = |dir: &Path| {
+        dir.join("mcp_server.py").is_file() || dir.join("rfc_hunt_swarm.py").is_file()
+    };
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let exe_candidates = [
+                exe_dir.join("mcp").join("rfchunt"),
+                exe_dir.join("..").join("resources").join("app").join("mcp").join("rfchunt"),
+                exe_dir.join("..").join("..").join("resources").join("app").join("mcp").join("rfchunt"),
+            ];
+            for cand in &exe_candidates {
+                if has_rfchunt_entry(cand) {
+                    return cand.clone();
+                }
+            }
+        }
+    }
+
     let candidates = [
+        Path::new("mcp").join("rfchunt"),
+        Path::new("..").join("mcp").join("rfchunt"),
+        Path::new("..").join("..").join("mcp").join("rfchunt"),
         Path::new("..").join("rfchunt"),
         Path::new("..").join("..").join("rfchunt"),
-        PathBuf::from(r"c:\harfile\rfchunt"),
         PathBuf::from(r"d:\harfile\rfchunt"),
+        PathBuf::from(r"c:\harfile\rfchunt"),
     ];
     for cand in &candidates {
-        if cand.join("rfc_hunt_swarm.py").is_file() {
+        if has_rfchunt_entry(cand) {
             return cand.clone();
         }
     }
 
-    PathBuf::from(r"c:\harfile\rfchunt")
+    Path::new("mcp").join("rfchunt")
 }
 
 /// Resolves the companion `arxiv-to-code` repository root:
