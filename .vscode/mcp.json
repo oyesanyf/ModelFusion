@@ -4,12 +4,12 @@
       "type": "stdio",
       "command": "C:\\Python314\\python.exe",
       "args": [
-        "C:\\harfile\\rfchunt\\mcp_server.py",
+        "${workspaceFolder}\\mcp\\rfchunt\\mcp_server.py",
         "--db",
-        "C:\\harfile\\rfchunt\\terminator.db"
+        "${workspaceFolder}\\mcp\\rfchunt\\terminator.db"
       ],
       "env": {
-        "PYTHONPATH": "C:\\harfile\\rfchunt",
+        "PYTHONPATH": "${workspaceFolder}\\mcp\\rfchunt",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1"
       }
@@ -18,10 +18,10 @@
       "type": "stdio",
       "command": "C:\\Python314\\python.exe",
       "args": [
-        "C:\\harfile\\rfchunt\\bugbounty_mcp_server.py"
+        "${workspaceFolder}\\mcp\\rfchunt\\bugbounty_mcp_server.py"
       ],
       "env": {
-        "PYTHONPATH": "C:\\harfile\\rfchunt",
+        "PYTHONPATH": "${workspaceFolder}\\mcp\\rfchunt",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1"
       }
@@ -30,12 +30,12 @@
       "type": "stdio",
       "command": "C:\\Python314\\python.exe",
       "args": [
-        "C:\\harfile\\rfchunt\\raptor_mcp_server.py",
+        "${workspaceFolder}\\mcp\\rfchunt\\raptor_mcp_server.py",
         "--db",
-        "C:\\harfile\\rfchunt\\terminator.db"
+        "${workspaceFolder}\\mcp\\rfchunt\\terminator.db"
       ],
       "env": {
-        "PYTHONPATH": "C:\\harfile\\rfchunt",
+        "PYTHONPATH": "${workspaceFolder}\\mcp\\rfchunt",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1"
       }

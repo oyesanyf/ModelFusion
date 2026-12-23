@@ -783,6 +783,29 @@ if (Test-Path $patchErrShieldScript) {
     Write-Host "[OK] Applied Error Shielding across extension bundles" -ForegroundColor Green
 }
 
+# 4.9825 Stage bundled mcp\rfchunt runtime into $vsCodePackDir\resources\app\mcp\rfchunt
+$repoRootDir = Split-Path $PSScriptRoot -Parent
+$srcRfcHuntDir = Join-Path $repoRootDir "mcp\rfchunt"
+$dstRfcHuntDir = Join-Path $vsCodePackDir "resources\app\mcp\rfchunt"
+if (Test-Path $srcRfcHuntDir) {
+    Write-Host "[INFO] Staging bundled mcp\rfchunt into $dstRfcHuntDir..." -ForegroundColor Yellow
+    if (Test-Path $dstRfcHuntDir) {
+        Remove-Item -Path $dstRfcHuntDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Force -Path $dstRfcHuntDir | Out-Null
+    $rcLog = & robocopy $srcRfcHuntDir $dstRfcHuntDir /E /NFL /NDL /NJH /NJS /NC /NS /NP `
+        /XD __pycache__ .venv venv *-venv .pytest* logs runs keys .git .lake .mypy_cache .ruff_cache `
+        /XF *.pyc *.pyo *.db *.db-* *.sqlite* .env .env.local *token*.json *.zip *.tar.gz *.tgz .autoprovision.lock 2>&1
+    $rcExit = $LASTEXITCODE
+    if ($rcExit -ge 8) {
+        Write-Host "[ERROR] Failed to stage mcp\rfchunt (robocopy exit=$rcExit): $rcLog" -ForegroundColor Red
+        Exit 1
+    }
+    Write-Host "[OK] Staged mcp\rfchunt into $dstRfcHuntDir (robocopy exit=$rcExit)" -ForegroundColor Green
+} else {
+    Write-Host "[WARN] Bundled mcp\rfchunt not found at $srcRfcHuntDir" -ForegroundColor Yellow
+}
+
 # 4.983 Apply RFCHunt MCP & HackerOne Interactive Computer Use IDE migration patches
 Write-Host "[INFO] Applying RFCHunt MCP & HackerOne Interactive Computer Use IDE patches..." -ForegroundColor Yellow
 $patchRfcHuntIdeScript = Join-Path $PSScriptRoot "patch_rfchunt_ide.py"
@@ -909,6 +932,19 @@ foreach ($vDir in $versionedDirs) {
     $srcRestRl = Join-Path $vsCodePackDir "resources\app\rest_rl"
     if (Test-Path $srcRestRl) {
         Copy-Item -Path "$srcRestRl\*" -Destination $vRestRlDir -Recurse -Force
+    }
+    # 7. Bundled mcp\rfchunt runtime
+    $srcBundledRfcHunt = Join-Path $vsCodePackDir "resources\app\mcp\rfchunt"
+    if (Test-Path $srcBundledRfcHunt) {
+        $vRfcHuntDir = Join-Path $vAppDir "mcp\rfchunt"
+        New-Item -ItemType Directory -Force -Path $vRfcHuntDir | Out-Null
+        $rcVLog = & robocopy $srcBundledRfcHunt $vRfcHuntDir /E /MIR /NFL /NDL /NJH /NJS /NC /NS /NP `
+            /XD __pycache__ .venv venv *-venv .pytest* logs runs keys .git .lake .mypy_cache .ruff_cache `
+            /XF *.pyc *.pyo *.db *.db-* *.sqlite* .env .env.local *token*.json *.zip *.tar.gz *.tgz .autoprovision.lock 2>&1
+        if ($LASTEXITCODE -ge 8) {
+            Write-Host "[ERROR] Failed to sync mcp\rfchunt to $vRfcHuntDir (robocopy exit=$LASTEXITCODE): $rcVLog" -ForegroundColor Red
+            Exit 1
+        }
     }
     Write-Host "[OK] Fully synchronized versioned runtime directory: $($vDir.Name)" -ForegroundColor Green
 }

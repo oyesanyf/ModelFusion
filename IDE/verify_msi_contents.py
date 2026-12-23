@@ -314,7 +314,8 @@ def verify_via_msi_database(msi_path):
                 raw_name = buf.value
                 name = raw_name.split('|')[-1]
                 size = msi.MsiRecordGetInteger(hRec, 2)
-                files_in_msi[name.lower()] = size
+                key = name.lower()
+                files_in_msi[key] = max(files_in_msi.get(key, 0), size)
                 msi.MsiCloseHandle(hRec)
 
             print(f"[OK] Total file entries in MSI database: {len(files_in_msi)}")

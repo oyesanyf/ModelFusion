@@ -1,0 +1,4 @@
+# Keep ported rfchunt runtime local / bundled in HugOS.msi without duplicating oyesanyf/rfchunt into oyesanyf/ModelFusion git history
+*
+!.gitignore
+!README.md
