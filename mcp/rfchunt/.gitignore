@@ -1,37 +1,4 @@
-# Runtime databases & local state
-*.db
-*.db-journal
-*.db-wal
-*.db-shm
-*.sqlite*
-
-# Secrets, local env & auth tokens
-.env
-.env.local
-.env.*.local
-*token*.json
-keys/
-config/approved_live_hosts.json
-
-# Logs, runs, caches & virtualenvs
-logs/
-runs/
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-venv/
-*-venv/
-formal/lean4/.lake/
-tools/npm/node_modules/
-tools/caido-cli.exe
-tools/bin/*.exe
-tools/go/
-tools/cargo/
-tools/zap/
-.pytest_cache/
-.pytest_tmp*/
-.mypy_cache/
-.ruff_cache/
-tools/.autoprovision.lock
-*.zip
+# Keep ported rfchunt runtime local / bundled in HugOS.msi without duplicating oyesanyf/rfchunt into oyesanyf/ModelFusion git history
+*
+!.gitignore
+!README.md
