@@ -9,6 +9,7 @@
 //! - Filters strictly by `@hackerone.com` and `@github.com` senders.
 //! - Scrubs secrets and PII from snippets/subjects before returning `DirectorInboxDelta` records.
 
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,84 @@ pub struct DirectorInboxDelta {
     pub hackerone_url: Option<String>,
     pub snippet: String,
     pub priority_score: f64,
+    #[serde(default)]
+    pub discovered_rules: Vec<String>,
+    #[serde(default)]
+    pub testing_freeze_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RfchuntTestingFreezeEntry {
+    #[serde(default)]
+    pub program_handle: String,
+    #[serde(default)]
+    pub freeze_start_utc: String,
+    #[serde(default)]
+    pub freeze_end_utc: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RfchuntEmailRulesSnapshot {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub updated_at_utc: String,
+    #[serde(default)]
+    pub active_rule_flags: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    pub failure_tag_counts: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub testing_freezes: Vec<RfchuntTestingFreezeEntry>,
+    #[serde(default)]
+    pub deprecated_components: Vec<String>,
+}
+
+impl RfchuntEmailRulesSnapshot {
+    /// Returns true if `program_handle` is inside an active email-announced testing freeze at `now`.
+    pub fn is_program_frozen_at(&self, program_handle: &str, now: DateTime<Utc>) -> bool {
+        let needle = program_handle.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        for frz in &self.testing_freezes {
+            if frz.program_handle.trim().to_ascii_lowercase() != needle {
+                continue;
+            }
+            let start = DateTime::parse_from_rfc3339(frz.freeze_start_utc.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+            let end = DateTime::parse_from_rfc3339(frz.freeze_end_utc.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+            if let (Some(s), Some(e)) = (start, end) {
+                if now >= s && now <= e {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Loads RFCHunt's exported HackerOne email rules snapshot (`reports/rl_calibration/hackerone_email_rules.json`).
+/// Returns `Ok(None)` when the snapshot does not exist yet so callers degrade cleanly.
+pub fn load_rfchunt_email_rules_snapshot(
+    rfchunt_root: &Path,
+) -> Result<Option<RfchuntEmailRulesSnapshot>, String> {
+    let rules_path = rfchunt_root
+        .join("reports")
+        .join("rl_calibration")
+        .join("hackerone_email_rules.json");
+    if !rules_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&rules_path)
+        .map_err(|e| format!("Failed reading '{}': {}", rules_path.display(), e))?;
+    let parsed: RfchuntEmailRulesSnapshot = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in '{}': {}", rules_path.display(), e))?;
+    Ok(Some(parsed))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +118,10 @@ pub struct GmailSyncResult {
     pub matched_count: usize,
     pub deltas: Vec<DirectorInboxDelta>,
     pub queued_targets: Vec<String>,
+    #[serde(default)]
+    pub frozen_programs: Vec<String>,
+    #[serde(default)]
+    pub discovered_rules: Vec<String>,
     pub note: Option<String>,
 }
 
@@ -191,6 +274,67 @@ pub fn extract_allowed_sender_email(from_header: &str) -> Option<String> {
     }
 }
 
+/// Extracts deterministic RFCHunt triage/policy rule tags discovered from HackerOne email text.
+pub fn extract_discovered_email_rules(combined_lower: &str) -> Vec<String> {
+    let mut rules: Vec<String> = Vec::new();
+    let mut push_unique = |tag: &str| {
+        if !rules.iter().any(|r| r == tag) {
+            rules.push(tag.to_string());
+        }
+    };
+
+    if combined_lower.contains("helper only constructs a url")
+        || combined_lower.contains("only constructs a url string")
+        || combined_lower.contains("does not issue a redirect")
+        || combined_lower.contains("not show a deployed")
+        || combined_lower.contains("reaching an http response header")
+        || combined_lower.contains("getembeddedappurl")
+    {
+        push_unique("helper_returns_string_no_sink");
+    }
+    if combined_lower.contains("unchained open redirect")
+        || combined_lower.contains("redirected to an arbitrary url")
+        || (combined_lower.contains("open redirect") && combined_lower.contains("ineligible"))
+        || (combined_lower.contains("open redirect") && combined_lower.contains("unless it is chained"))
+    {
+        push_unique("unchained_open_redirect_ineligible");
+    }
+    if combined_lower.contains("deprecated")
+        || combined_lower.contains("archived")
+        || combined_lower.contains("abandoned")
+        || combined_lower.contains("out of scope")
+        || combined_lower.contains("shopify php sdk")
+    {
+        push_unique("deprecated_or_out_of_scope");
+    }
+    if combined_lower.contains("already fixed in")
+        || combined_lower.contains("already patched in")
+        || combined_lower.contains("testing against the latest")
+        || combined_lower.contains("latest version of the repository")
+    {
+        push_unique("stale_checkout_already_fixed_upstream");
+    }
+    if combined_lower.contains("hardcoded constant")
+        || combined_lower.contains("fixed constant")
+        || combined_lower.contains("rather than untrusted input")
+        || combined_lower.contains("no untrusted input")
+        || combined_lower.contains("not derived from caller")
+    {
+        push_unique("hardcoded_constant_no_untrusted_taint");
+    }
+    if combined_lower.contains("testing freeze")
+        || combined_lower.contains("all testing must be paused")
+        || combined_lower.contains("all testing against in-scope assets must be paused")
+    {
+        push_unique("program_testing_freeze_active");
+    }
+    if combined_lower.contains("x-hackerone-handle") || combined_lower.contains("@wearehackerone.com") {
+        push_unique("roe_header_attribution_required");
+    }
+
+    rules
+}
+
 /// Parses a single filtered `@hackerone.com` / `@github.com` Gmail message into a scrubbed `DirectorInboxDelta`.
 pub fn parse_message_into_delta(
     message_id: &str,
@@ -202,8 +346,19 @@ pub fn parse_message_into_delta(
     let sender = extract_allowed_sender_email(from_header)?;
     let combined_text = format!("{} {}", subject, snippet);
     let combined_lower = combined_text.to_ascii_lowercase();
+    let discovered_rules = if sender.ends_with("@hackerone.com") {
+        extract_discovered_email_rules(&combined_lower)
+    } else {
+        Vec::new()
+    };
+    let testing_freeze_active = sender.ends_with("@hackerone.com")
+        && discovered_rules
+            .iter()
+            .any(|r| r == "program_testing_freeze_active");
 
-    let (kind, priority_score) = if sender.ends_with("@hackerone.com")
+    let (kind, priority_score) = if testing_freeze_active {
+        ("testing_freeze".to_string(), 0.95)
+    } else if sender.ends_with("@hackerone.com")
         && (combined_lower.contains("invited")
             || combined_lower.contains("invitation")
             || combined_lower.contains("private program")
@@ -211,25 +366,28 @@ pub fn parse_message_into_delta(
     {
         ("private_invitation".to_string(), 0.98)
     } else if sender.ends_with("@hackerone.com")
-        && (combined_lower.contains("bounty")
-            || combined_lower.contains("awarded")
-            || combined_lower.contains("reward"))
+        && (combined_lower.contains("awarded")
+            || combined_lower.contains("reward")
+            || (combined_lower.contains("bounty") && !combined_lower.contains("bug bounty")))
     {
         ("bounty_award".to_string(), 0.90)
     } else if sender.ends_with("@hackerone.com")
-        && (combined_lower.contains("scope") || combined_lower.contains("policy"))
-    {
-        ("scope_change".to_string(), 0.85)
-    } else if sender.ends_with("@hackerone.com")
-        && (combined_lower.contains("triaged")
+        && (combined_lower.contains("closed as")
+            || combined_lower.contains("closed your report")
+            || combined_lower.contains("triaged")
             || combined_lower.contains("needs more information")
             || combined_lower.contains("resolved")
             || combined_lower.contains("duplicate")
             || combined_lower.contains("informative")
+            || combined_lower.contains("not applicable")
             || combined_lower.contains("report #")
             || combined_lower.contains("state changed"))
     {
         ("triage_update".to_string(), 0.80)
+    } else if sender.ends_with("@hackerone.com")
+        && (combined_lower.contains("scope") || combined_lower.contains("policy"))
+    {
+        ("scope_change".to_string(), 0.85)
     } else if sender.ends_with("@github.com")
         && (combined_lower.contains("advisory")
             || combined_lower.contains("security")
@@ -248,7 +406,7 @@ pub fn parse_message_into_delta(
         .ok()
         .and_then(|re| re.find(&combined_text).map(|m| m.as_str().trim_end_matches(['.', ',', ')', ']']).to_string()));
 
-    // Extract program handle from HackerOne URL or common invitation patterns
+    // Extract program handle from HackerOne URL or common invitation / subject patterns
     let mut program_handle = hackerone_url.as_deref().and_then(|u| {
         let after = u.split("hackerone.com/").nth(1)?;
         let seg = after.split(['/', '?', '#']).next().unwrap_or("");
@@ -263,11 +421,30 @@ pub fn parse_message_into_delta(
     });
 
     if program_handle.is_none() {
-        if let Ok(re_prog) = Regex::new(r"(?i)(?:invited you to|program[:\s]+|bug bounty program\s+)([a-z0-9][a-z0-9_\-]{1,62})") {
+        if let Ok(re_subj_prog) = Regex::new(r"(?i)^\s*(?:\[([a-z0-9][a-z0-9_\-]{1,62})\]|([a-z0-9][a-z0-9_\-]{1,62})\s+(?:year[- ]end\s+)?(?:testing\s+freeze|holiday\s+reminder))") {
+            if let Some(caps) = re_subj_prog.captures(subject) {
+                let raw_h = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str().trim().to_ascii_lowercase());
+                if let Some(h) = raw_h {
+                    if !matches!(h.as_str(), "hackerone" | "notice" | "reminder" | "update") {
+                        program_handle = Some(h);
+                    }
+                }
+            }
+        }
+    }
+
+    if program_handle.is_none() {
+        if let Ok(re_prog) = Regex::new(r"(?i)(?:invited you to|program:\s+|bug bounty program\s+)([a-z0-9][a-z0-9_\-]{1,62})") {
             if let Some(caps) = re_prog.captures(&format!("{} {}", subject, snippet)) {
                 if let Some(m) = caps.get(1) {
                     let cand = m.as_str().trim();
-                    if !matches!(cand.to_ascii_lowercase().as_str(), "the" | "their" | "a" | "new" | "private") {
+                    if !matches!(
+                        cand.to_ascii_lowercase().as_str(),
+                        "the" | "their" | "a" | "an" | "new" | "private" | "public"
+                            | "is" | "are" | "was" | "were" | "will" | "has" | "have" | "had"
+                            | "to" | "for" | "of" | "in" | "on" | "at" | "by" | "with" | "from"
+                            | "that" | "this" | "our" | "your" | "policy" | "scope" | "team"
+                    ) {
                         program_handle = Some(cand.to_string());
                     }
                 }
@@ -285,6 +462,8 @@ pub fn parse_message_into_delta(
         hackerone_url,
         snippet: scrub_secrets_and_pii(snippet),
         priority_score,
+        discovered_rules,
+        testing_freeze_active,
     })
 }
 
@@ -407,6 +586,8 @@ pub async fn run_gmail_readonly_sync(
                 matched_count: 0,
                 deltas: Vec::new(),
                 queued_targets: Vec::new(),
+                frozen_programs: Vec::new(),
+                discovered_rules: Vec::new(),
                 note: Some(
                     "dry_run: RFCHUNT_GMAIL_ACCESS_TOKEN and gmail_token.json are not configured; zero mutations performed".to_string(),
                 ),
@@ -453,6 +634,8 @@ pub async fn run_gmail_readonly_sync(
             matched_count: 0,
             deltas: Vec::new(),
             queued_targets: Vec::new(),
+            frozen_programs: Vec::new(),
+            discovered_rules: Vec::new(),
             note: Some(
                 "dry_run: verified strict https://www.googleapis.com/auth/gmail.readonly scope; skipped live Gmail inbox fetch and state persistence".to_string(),
             ),
@@ -502,7 +685,12 @@ pub async fn run_gmail_readonly_sync(
         .unwrap_or_default();
 
     let mut deltas = Vec::new();
-    let mut queued_targets = Vec::new();
+    let mut queued_targets: Vec<String> = Vec::new();
+    let mut frozen_programs: Vec<String> = Vec::new();
+    let mut discovered_rules: Vec<String> = Vec::new();
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let rules_snapshot = load_rfchunt_email_rules_snapshot(&rfchunt_root).ok().flatten();
+    let now_utc = Utc::now();
     let messages_scanned = msg_ids.len();
 
     for msg_id in msg_ids {
@@ -567,8 +755,25 @@ pub async fn run_gmail_readonly_sync(
             &date_hdr,
             snippet,
         ) {
+            for rule_tag in &delta.discovered_rules {
+                if !discovered_rules.contains(rule_tag) {
+                    discovered_rules.push(rule_tag.clone());
+                }
+            }
             if let Some(ref handle) = delta.program_handle {
-                if !queued_targets.contains(handle) {
+                let is_snap_frozen = rules_snapshot
+                    .as_ref()
+                    .map(|snap| snap.is_program_frozen_at(handle, now_utc))
+                    .unwrap_or(false);
+                if delta.testing_freeze_active || is_snap_frozen {
+                    let norm_h = handle.to_ascii_lowercase();
+                    if !frozen_programs.contains(&norm_h) {
+                        frozen_programs.push(norm_h.clone());
+                    }
+                    queued_targets.retain(|t| !t.eq_ignore_ascii_case(&norm_h));
+                } else if !frozen_programs.iter().any(|f| f.eq_ignore_ascii_case(handle))
+                    && !queued_targets.iter().any(|t| t.eq_ignore_ascii_case(handle))
+                {
                     queued_targets.push(handle.clone());
                 }
             }
@@ -597,6 +802,8 @@ pub async fn run_gmail_readonly_sync(
         matched_count,
         deltas,
         queued_targets,
+        frozen_programs,
+        discovered_rules,
         note: None,
     })
 }
@@ -711,5 +918,123 @@ mod tests {
             assert!(res.dry_run);
             assert!(res.deltas.is_empty());
         }
+    }
+
+    #[test]
+    fn test_shopify_4337770_rule_discovery_and_manulife_testing_freeze() {
+        let shopify_delta = parse_message_into_delta(
+            "msg_4337770",
+            "HackerOne <no-reply@hackerone.com>",
+            "[Shopify] #4337770 closed as Informative",
+            "Thu, 24 Dec 2026 14:30:00 +0000",
+            "We reviewed Shopify\\Utils::getEmbeddedAppUrl() in the deprecated Shopify PHP SDK. The helper only constructs a URL string. It does not issue a redirect. Unchained open redirects are not eligible under our Ineligible Issues policy unless it is chained.",
+        )
+        .expect("shopify triage email must parse");
+
+        assert_eq!(shopify_delta.kind, "triage_update");
+        assert_eq!(shopify_delta.program_handle.as_deref(), Some("shopify"));
+        assert!(!shopify_delta.testing_freeze_active);
+        assert!(shopify_delta
+            .discovered_rules
+            .iter()
+            .any(|r| r == "helper_returns_string_no_sink"));
+        assert!(shopify_delta
+            .discovered_rules
+            .iter()
+            .any(|r| r == "unchained_open_redirect_ineligible"));
+        assert!(shopify_delta
+            .discovered_rules
+            .iter()
+            .any(|r| r == "deprecated_or_out_of_scope"));
+
+        let freeze_delta = parse_message_into_delta(
+            "msg_manulife_frz",
+            "HackerOne <no-reply@hackerone.com>",
+            "Manulife Year-End Testing Freeze",
+            "Tue, 22 Dec 2026 16:00:00 +0000",
+            "Our bug bounty program is observing a testing freeze from Dec 22, 2026 7:00PM EST through Jan 7, 2027 7:00PM EST. All testing must be paused.",
+        )
+        .expect("freeze notice must parse");
+
+        assert_eq!(freeze_delta.kind, "testing_freeze");
+        assert!(freeze_delta.testing_freeze_active);
+        assert_eq!(freeze_delta.program_handle.as_deref(), Some("manulife"));
+        assert!(freeze_delta
+            .discovered_rules
+            .iter()
+            .any(|r| r == "program_testing_freeze_active"));
+
+        let automattic_delta = parse_message_into_delta(
+            "msg_4340692",
+            "HackerOne <no-reply@hackerone.com>",
+            "[Automattic] #4340692 closed as Not Applicable",
+            "Wed, 23 Dec 2026 18:00:00 +0000",
+            "This issue was already fixed in trunk. Please ensure you are testing against the latest version of the repository.",
+        )
+        .expect("automattic email must parse");
+        assert!(automattic_delta
+            .discovered_rules
+            .iter()
+            .any(|r| r == "stale_checkout_already_fixed_upstream"));
+    }
+
+    #[test]
+    fn test_load_rfchunt_email_rules_snapshot_and_freeze_window() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "mf_h1_rules_snap_{}",
+            std::process::id()
+        ));
+        let rules_dir = tmp_root.join("reports").join("rl_calibration");
+        std::fs::create_dir_all(&rules_dir).expect("create temp rules dir");
+        let rules_json = serde_json::json!({
+            "schema": "rfchunt_hackerone_email_rules_v1",
+            "updated_at_utc": "2026-12-24T15:00:00+00:00",
+            "active_rule_flags": {
+                "enforce_helper_string_no_sink_block": true,
+                "enforce_unchained_open_redirect_block": true,
+                "enforce_deprecated_sdk_block": true,
+                "enforce_program_testing_freeze": true
+            },
+            "failure_tag_counts": {
+                "helper_returns_string_no_sink": 1,
+                "unchained_open_redirect_ineligible": 1
+            },
+            "testing_freezes": [
+                {
+                    "program_handle": "manulife",
+                    "freeze_start_utc": "2026-12-23T00:00:00+00:00",
+                    "freeze_end_utc": "2027-01-08T00:00:00+00:00",
+                    "reason": "Year-End Testing Freeze"
+                }
+            ],
+            "deprecated_components": ["shopify php sdk"]
+        });
+        std::fs::write(
+            rules_dir.join("hackerone_email_rules.json"),
+            serde_json::to_string_pretty(&rules_json).unwrap(),
+        )
+        .expect("write rules snapshot");
+
+        let snap = load_rfchunt_email_rules_snapshot(&tmp_root)
+            .expect("load must succeed")
+            .expect("snapshot must exist");
+        assert_eq!(snap.schema, "rfchunt_hackerone_email_rules_v1");
+        assert_eq!(
+            snap.active_rule_flags.get("enforce_helper_string_no_sink_block"),
+            Some(&true)
+        );
+        assert_eq!(snap.deprecated_components, vec!["shopify php sdk".to_string()]);
+
+        let during_freeze = DateTime::parse_from_rfc3339("2026-12-24T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let after_freeze = DateTime::parse_from_rfc3339("2027-01-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(snap.is_program_frozen_at("manulife", during_freeze));
+        assert!(!snap.is_program_frozen_at("manulife", after_freeze));
+        assert!(!snap.is_program_frozen_at("ibm", during_freeze));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
