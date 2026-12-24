@@ -195,7 +195,7 @@ def validate_cyberstrike_url(raw_url: str, *, authorized: bool = False) -> str:
     host_canon = raw_host.rstrip(".")
     if (
         not host_canon
-        or host_canon in ("metadata.google.internal", "metadata.goog", "metadata", "instance-data")
+        or host_canon in ("metadata", "instance-data")
         or host_canon.endswith(".internal")
         or host_canon.endswith(".local")
         or host_canon.startswith("metadata.")
