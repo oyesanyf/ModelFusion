@@ -70,6 +70,79 @@ ABLITERATED_SECURITY_CATALOG: Tuple[Dict[str, object], ...] = (
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+FORBIDDEN_CYBERSTRIKE_PATH_TOKENS: Tuple[str, ...] = (
+    "/api/c2",
+    "/c2/",
+    "webshell",
+    "implant",
+    "beacon",
+    "/api/agent",
+    "/api/batch",
+    "/api/exploit",
+    "/api/attack",
+    "/api/exec",
+    "/api/shell",
+    "reverse_shell",
+    "post_exploit",
+)
+
+ALLOWED_CYBERSTRIKE_MODES: Tuple[str, ...] = ("auto", "audit", "api")
+
+
+def validate_cyberstrike_mode(raw_mode: str) -> str:
+    clean = str(raw_mode or "").strip().lower()
+    if clean not in ALLOWED_CYBERSTRIKE_MODES:
+        raise ValueError(f"Unsupported --cyberstrike-mode {raw_mode!r}; expected one of {ALLOWED_CYBERSTRIKE_MODES}")
+    return clean
+
+
+def validate_cyberstrike_url(raw_url: str, *, authorized: bool = False) -> str:
+    """Fail-closed validation for read-only CyberStrikeAI base URLs (zero C2/webshell/SSRF)."""
+    raw_str = "" if raw_url is None else str(raw_url)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str) or "\\" in raw_str:
+        raise ValueError("CyberStrikeAI URL must not contain control characters or backslashes")
+    candidate = raw_str.strip()
+    if not candidate or len(candidate) > 1024 or any(ch.isspace() for ch in candidate):
+        raise ValueError("CyberStrikeAI URL must be non-empty without whitespace")
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"CyberStrikeAI URL must use http or https, got: {candidate!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError("CyberStrikeAI URL must not embed userinfo credentials")
+    rest = f"{parsed.path or ''}?{parsed.query or ''}#{parsed.fragment or ''}"
+    rest_low = rest.lower()
+    rest_dec = urllib.parse.unquote(rest).lower()
+    for bad_tok in FORBIDDEN_CYBERSTRIKE_PATH_TOKENS:
+        if bad_tok in rest_low or bad_tok in rest_dec:
+            raise ValueError(f"Refusing forbidden offensive CyberStrikeAI endpoint token {bad_tok!r}")
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host or host in ("metadata.google.internal", "metadata.goog", "metadata", "instance-data") or host.endswith(".internal"):
+        raise ValueError(f"Refusing blocked metadata/empty host in CyberStrikeAI URL: {candidate!r}")
+    import ipaddress
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            raise ValueError(f"Refusing IPv4-mapped IPv6 CyberStrikeAI host: {host!r}")
+        if not ip_obj.is_loopback and (
+            ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_unspecified
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+        ):
+            raise ValueError(f"Refusing private/metadata/SSRF CyberStrikeAI IP: {host!r}")
+        is_loopback = ip_obj.is_loopback
+    except ValueError as ip_err:
+        if "Refusing" in str(ip_err):
+            raise
+        if host.isdigit() or host.startswith("0x"):
+            raise ValueError(f"Refusing obfuscated numeric host in CyberStrikeAI URL: {host!r}") from ip_err
+        is_loopback = host in _LOOPBACK_HOSTS
+    if not is_loopback and not authorized:
+        raise ValueError(f"Refusing non-loopback CyberStrikeAI URL without --authorized: {candidate!r}")
+    return candidate.rstrip("/")
+
 
 def resolve_rfchunt_root(explicit_root: Optional[str] = None) -> Path:
     """
@@ -479,13 +552,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("[ERROR] Refusing control character in forwarded argument.", file=sys.stderr)
             return 2
 
-    # Validate any user-supplied --endpoint in forwarded args is loopback-only
+    # Validate any user-supplied --endpoint or --cyberstrike-url / --cyberstrike-mode in forwarded args
+    has_authorized = "--authorized" in forwarded
     try:
         for idx, tok in enumerate(forwarded):
             if tok == "--endpoint" and idx + 1 < len(forwarded):
                 validate_loopback_http_url(forwarded[idx + 1], mf_base)
             elif tok.startswith("--endpoint="):
                 validate_loopback_http_url(tok.split("=", 1)[1], mf_base)
+            elif tok == "--cyberstrike-url" and idx + 1 < len(forwarded):
+                validate_cyberstrike_url(forwarded[idx + 1], authorized=has_authorized)
+            elif tok.startswith("--cyberstrike-url="):
+                validate_cyberstrike_url(tok.split("=", 1)[1], authorized=has_authorized)
+            elif tok == "--cyberstrike-mode" and idx + 1 < len(forwarded):
+                validate_cyberstrike_mode(forwarded[idx + 1])
+            elif tok.startswith("--cyberstrike-mode="):
+                validate_cyberstrike_mode(tok.split("=", 1)[1])
+            elif tok == "--cyberstrike-token" or tok.startswith("--cyberstrike-token="):
+                raise ValueError("Refusing --cyberstrike-token in CLI argv; set process-scoped CYBERSTRIKE_API_TOKEN env instead")
 
         effective_offline = bool(
             ns.offline

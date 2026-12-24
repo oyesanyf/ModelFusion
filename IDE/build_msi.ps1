@@ -802,6 +802,18 @@ if (Test-Path $srcRfcHuntDir) {
         Exit 1
     }
     Write-Host "[OK] Staged mcp\rfchunt into $dstRfcHuntDir (robocopy exit=$rcExit)" -ForegroundColor Green
+    $srcLeanOracle = Join-Path $srcRfcHuntDir "formal\lean4\.lake\build\bin\rfchunt-lean-oracle.exe"
+    if (-not (Test-Path $srcLeanOracle)) {
+        $srcLeanOracle = Join-Path $srcRfcHuntDir "tools\bin\rfchunt-lean-oracle.exe"
+    }
+    if (Test-Path $srcLeanOracle) {
+        $dstLeanBin = Join-Path $dstRfcHuntDir "formal\lean4\.lake\build\bin"
+        $dstToolsBin = Join-Path $dstRfcHuntDir "tools\bin"
+        New-Item -ItemType Directory -Force -Path $dstLeanBin, $dstToolsBin | Out-Null
+        Copy-Item -Path $srcLeanOracle -Destination (Join-Path $dstLeanBin "rfchunt-lean-oracle.exe") -Force
+        Copy-Item -Path $srcLeanOracle -Destination (Join-Path $dstToolsBin "rfchunt-lean-oracle.exe") -Force
+        Write-Host "[OK] Staged compiled LeanGate oracle rfchunt-lean-oracle.exe into packaged mcp\rfchunt" -ForegroundColor Green
+    }
 } else {
     Write-Host "[WARN] Bundled mcp\rfchunt not found at $srcRfcHuntDir" -ForegroundColor Yellow
 }

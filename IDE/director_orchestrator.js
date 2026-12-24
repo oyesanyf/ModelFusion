@@ -1662,6 +1662,9 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
         authorized: false,
         enable_money_toolkit: false,
         enable_strix: false,
+        enable_cyberstrike_ai: true,
+        cyberstrike_mode: 'audit',
+        enable_leangate_path_accuracy: true,
         enable_diff_review: false,
         embedded: true,
         enable_llm_verify: false,
@@ -6095,6 +6098,9 @@ class DirectorDaemon {
             swarmWorkers: 1,
             embedded: initialEmbedded,
             noLlm: initialNoLlm,
+            enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi !== false,
+            cyberStrikeMode: cycleOptions.cyberStrikeMode || 'audit',
+            enableLeanGatePathAccuracy: cycleOptions.enableLeanGatePathAccuracy !== false,
             disabledTools: swarmDisabledTools,
             changedFilesFile: changedFilesListPath || undefined,
           });
@@ -6131,6 +6137,9 @@ class DirectorDaemon {
                 quorum: 1,
                 embedded: true,
                 noLlm: true,
+                enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi !== false,
+                cyberStrikeMode: cycleOptions.cyberStrikeMode || 'audit',
+                enableLeanGatePathAccuracy: cycleOptions.enableLeanGatePathAccuracy !== false,
                 disabledTools: swarmDisabledTools,
                 changedFilesFile: changedFilesListPath || undefined,
               });
@@ -6275,6 +6284,9 @@ class DirectorDaemon {
                 cpuAware: true,
                 swarmWorkers: 1,
                 quorum: 1,
+                enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi !== false,
+                cyberStrikeMode: cycleOptions.cyberStrikeMode || 'audit',
+                enableLeanGatePathAccuracy: cycleOptions.enableLeanGatePathAccuracy !== false,
                 disabledTools: swarmDisabledTools,
               });
               let fbRes = { status: 1, stdout: '', stderr: '' };
@@ -7681,6 +7693,9 @@ function parseCliArgs(argv) {
   }
   out.monorepoDiffFirst = !out['no-monorepo-diff-first'];
   out.monorepoFullTreeFallback = Boolean(out['monorepo-full-tree-fallback']);
+  out.enableCyberStrikeAi = !out['no-cyberstrike-ai'];
+  out.cyberStrikeMode = typeof out['cyberstrike-mode'] === 'string' ? out['cyberstrike-mode'] : 'audit';
+  out.enableLeanGatePathAccuracy = !out['no-leangate-path-accuracy'];
   return out;
 }
 
@@ -7703,6 +7718,9 @@ if (require.main === module) {
       includeVdp: Boolean(args['include-vdp']),
       monorepoDiffFirst: !args['no-monorepo-diff-first'],
       monorepoFullTreeFallback: Boolean(args['monorepo-full-tree-fallback']),
+      enableCyberStrikeAi: !args['no-cyberstrike-ai'],
+      cyberStrikeMode: typeof args['cyberstrike-mode'] === 'string' ? args['cyberstrike-mode'] : 'audit',
+      enableLeanGatePathAccuracy: !args['no-leangate-path-accuracy'],
       createVerificationZip: !args['no-poc-zip'],
       runSandboxVerification: !args['no-sandbox'],
       useVision: !args['no-vision'],

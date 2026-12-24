@@ -4960,6 +4960,70 @@ struct Args {
     #[arg(long, help = "Minimum independent engine quorum for --rfchunt-ensemble")]
     rfchunt_quorum: Option<u32>,
 
+    /// Enable or run defensive read-only CyberStrikeAI bridge & config/recipe auditor (zero C2/webshell)
+    #[arg(long, visible_alias = "enable-cyberstrike-ai", help = "Enable/run defensive read-only CyberStrikeAI bridge & config/recipe auditor (zero C2/webshell)")]
+    cyberstrike_ai: bool,
+
+    /// Disable CyberStrikeAI bridge during --rfchunt-ensemble
+    #[arg(long, help = "Disable CyberStrikeAI bridge during --rfchunt-ensemble")]
+    no_cyberstrike_ai: bool,
+
+    /// Optional loopback or --rfchunt-authorized CyberStrikeAI base URL for strictly read-only API ingestion
+    #[arg(long, help = "Optional loopback or --rfchunt-authorized CyberStrikeAI base URL (strictly read-only GET /api/health + /api/vulnerabilities)")]
+    cyberstrike_url: Option<String>,
+
+    /// Optional Bearer token for read-only CyberStrikeAI API (passed strictly via process-scoped CYBERSTRIKE_API_TOKEN env; never logged)
+    #[arg(long, help = "Optional Bearer token for read-only CyberStrikeAI API (never logged or written to argv)")]
+    cyberstrike_token: Option<String>,
+
+    /// CyberStrikeAI execution mode: auto, audit (offline only), or api (read-only API only)
+    #[arg(long, default_value = "auto", help = "CyberStrikeAI execution mode: auto, audit, or api")]
+    cyberstrike_mode: String,
+
+    /// Inspect local CyberStrikeAI full-clone installation status & defensive guardrails
+    #[arg(long, help = "Inspect local CyberStrikeAI full-clone installation status (fails closed on shallow clones)")]
+    cyberstrike_status: bool,
+
+    /// Explicitly authorize remote read-only CyberStrikeAI API endpoint (never permits C2/webshell or IMDS/RFC1918)
+    #[arg(long, help = "Explicitly authorize remote read-only CyberStrikeAI endpoint (never permits C2/webshell or private/IMDS IPs)")]
+    rfchunt_authorized: bool,
+
+    /// Enable LeanGate explorable-path mathematical accuracy pass (default enabled in --rfchunt-ensemble)
+    #[arg(long, help = "Enable LeanGate explorable-path mathematical accuracy verifier (ExplorablePathAccuracyInvariants.lean)")]
+    leangate_path_accuracy: bool,
+
+    /// Disable LeanGate explorable-path accuracy pass during --rfchunt-ensemble
+    #[arg(long, help = "Disable LeanGate explorable-path accuracy pass during --rfchunt-ensemble")]
+    no_leangate_path_accuracy: bool,
+
+    /// Run exhaustive 822-case LeanGate differential parity proof against compiled rfchunt-lean-oracle.exe
+    #[arg(long, help = "Run exhaustive 822-case LeanGate differential parity proof against compiled native Lean 4 oracle")]
+    leangate_verify: bool,
+
+    /// Evaluate comma-separated PathStepKind trace via LeanGate + compiled Lean 4 oracle
+    #[arg(long, help = "Evaluate comma-separated PathStepKind trace (e.g. untrustedEntry,passthrough,sinkCall) via LeanGate")]
+    leangate_steps: Option<String>,
+
+    /// Evaluate 16-field ExplorablePathInput JSON object via LeanGate + compiled Lean 4 oracle
+    #[arg(long, help = "Evaluate 16-field ExplorablePathInput JSON object via LeanGate + compiled Lean 4 oracle")]
+    leangate_eval_json: Option<String>,
+
+    /// Run RFCHunt autoprovision.py (full catalog including full-clone CyberStrikeAI, zero --depth 1)
+    #[arg(long, help = "Run RFCHunt autoprovision.py (full catalog including full-clone CyberStrikeAI & tools/bin/cyberstrike.exe)")]
+    rfchunt_autoprovision: bool,
+
+    /// Force re-provisioning of already installed tools in --rfchunt-autoprovision
+    #[arg(long, help = "Force re-provisioning in --rfchunt-autoprovision")]
+    rfchunt_autoprovision_force: bool,
+
+    /// Include Ollama model downloads in --rfchunt-autoprovision (default skips models)
+    #[arg(long, help = "Include Ollama model downloads in --rfchunt-autoprovision")]
+    rfchunt_autoprovision_models: bool,
+
+    /// Skip Docker checks in --rfchunt-autoprovision
+    #[arg(long, help = "Skip Docker checks in --rfchunt-autoprovision")]
+    rfchunt_autoprovision_no_docker: bool,
+
     /// Run or control the HugOS Threat Hunt Director
     #[arg(long, help = "Run or control the HugOS Threat Hunt Director")]
     rfchunt_director: bool,
@@ -6224,6 +6288,10 @@ pub async fn run_rfchunt_autoprovision_action(
     let stdout_tail: String = stdout_str.chars().rev().take(2400).collect::<String>().chars().rev().collect();
     let stderr_tail: String = stderr_str.chars().rev().take(1200).collect::<String>().chars().rev().collect();
 
+    let cs_install = modelfusion_core::rfchunt_bridge::inspect_cyberstrike_installation(&rfchunt_root);
+    let leangate_oracle = modelfusion_core::rfchunt_bridge::find_lean_oracle_binary(&rfchunt_root)
+        .map(|p| p.to_string_lossy().into_owned());
+
     Ok(serde_json::json!({
         "status": if status.success() { "ok" } else { "error" },
         "exit_code": status.code().unwrap_or(-1),
@@ -6231,6 +6299,8 @@ pub async fn run_rfchunt_autoprovision_action(
         "script": script.to_string_lossy(),
         "report_path": report_path.to_string_lossy(),
         "report": report,
+        "cyberstrike_ai": cs_install,
+        "leangate_oracle_binary": leangate_oracle,
         "stdout_tail": stdout_tail,
         "stderr_tail": stderr_tail
     }))
@@ -6288,6 +6358,42 @@ pub async fn run_rfchunt_ensemble_audit_action(
     quorum: Option<u32>,
     extra_flags: Option<Vec<String>>,
 ) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let default_cs = modelfusion_core::rfchunt_bridge::CyberStrikeLeanGateOptions::default();
+    run_rfchunt_ensemble_audit_action_ex(
+        target,
+        proxy,
+        program,
+        output_dir,
+        dry_run,
+        embedded,
+        model,
+        no_llm,
+        stride,
+        quorum,
+        extra_flags,
+        &default_cs,
+    )
+    .await
+}
+
+/// Executes RFCHunt's `rfc_hunt_swarm.py --all --ensemble --proxy <proxy> <target>` with explicit
+/// defensive CyberStrikeAI & LeanGate explorable-path accuracy configuration.
+/// Secret `cyberstrike_token` is passed strictly via process-scoped `CYBERSTRIKE_API_TOKEN` env
+/// and is NEVER included in `argv`, logs, or serialized JSON output.
+pub async fn run_rfchunt_ensemble_audit_action_ex(
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<Vec<String>>,
+    cs_opts: &modelfusion_core::rfchunt_bridge::CyberStrikeLeanGateOptions,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
     use tokio::io::AsyncBufReadExt;
 
     let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
@@ -6299,7 +6405,7 @@ pub async fn run_rfchunt_ensemble_audit_action(
     };
 
     let (mut cmd, argv, target_clean, proxy_clean) =
-        modelfusion_core::rfchunt_bridge::build_rfchunt_swarm_command(
+        modelfusion_core::rfchunt_bridge::build_rfchunt_swarm_command_ex(
             &rfchunt_root,
             &py,
             target,
@@ -6313,6 +6419,7 @@ pub async fn run_rfchunt_ensemble_audit_action(
             stride,
             quorum,
             extra_flags.as_deref(),
+            cs_opts,
         )
         .map_err(|e| (400, e.to_string()))?;
 
@@ -6330,7 +6437,10 @@ pub async fn run_rfchunt_ensemble_audit_action(
         "rfchunt",
         "INFO",
         "ensemble_audit",
-        &format!("Launching rfc_hunt_swarm.py --all --ensemble (proxy={}, target={})", proxy_clean, target_clean),
+        &format!(
+            "Launching rfc_hunt_swarm.py --all --ensemble (proxy={}, target={}, cyberstrike_ai={}, leangate={})",
+            proxy_clean, target_clean, cs_opts.enable_cyberstrike_ai, cs_opts.enable_leangate_path_accuracy
+        ),
     );
 
     let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
@@ -6390,9 +6500,271 @@ pub async fn run_rfchunt_ensemble_audit_action(
         "program": program,
         "output_dir": output_dir,
         "dry_run": dry_run,
+        "cyberstrike_ai": cs_opts.enable_cyberstrike_ai,
+        "cyberstrike_mode": cs_opts.cyberstrike_mode.as_deref().unwrap_or("auto"),
+        "cyberstrike_url": cs_opts.cyberstrike_url,
+        "cyberstrike_token_configured": cs_opts.cyberstrike_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+        "leangate_path_accuracy": cs_opts.enable_leangate_path_accuracy,
         "stdout_tail": stdout_tail,
         "stderr_tail": stderr_tail
     }))
+}
+
+/// Runs strictly defensive, read-only CyberStrikeAI status inspection or offline config/YAML/JSON/.env/recipe
+/// + optional loopback/authorized read-only API audit with LeanGate path accuracy (zero C2/webshell, lossless).
+pub async fn run_rfchunt_cyberstrike_audit_action(
+    action: &str,
+    target: &str,
+    mode: &str,
+    cyberstrike_url: Option<&str>,
+    cyberstrike_token: Option<&str>,
+    authorized: bool,
+    enable_leangate: bool,
+    dry_run: bool,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let install = modelfusion_core::rfchunt_bridge::inspect_cyberstrike_installation(&rfchunt_root);
+    let leangate_oracle = modelfusion_core::rfchunt_bridge::find_lean_oracle_binary(&rfchunt_root)
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let act = action.trim().to_ascii_lowercase();
+    if act == "status" {
+        return Ok(serde_json::json!({
+            "status": "ok",
+            "action": "status",
+            "rfchunt_root": rfchunt_root.to_string_lossy(),
+            "installation": install,
+            "leangate_oracle_binary": leangate_oracle,
+            "read_only_enforced": true,
+            "c2_webshell_blocked": true
+        }));
+    }
+    if act != "audit" {
+        return Err((
+            400,
+            format!("Unsupported CyberStrikeAI action '{}': expected 'audit' or 'status'", action),
+        ));
+    }
+
+    let target_clean_raw = target.trim();
+    if target_clean_raw.is_empty()
+        || target_clean_raw.starts_with('-')
+        || target_clean_raw.chars().any(|c| c.is_control())
+    {
+        return Err((
+            400,
+            "Invalid target: must be non-empty, must not start with '-', and must not contain control characters".to_string(),
+        ));
+    }
+    let target_resolved: String = {
+        let lower_t = target_clean_raw.to_ascii_lowercase();
+        if lower_t.starts_with("http://") || lower_t.starts_with("https://") {
+            target_clean_raw.to_string()
+        } else {
+            let p = std::path::Path::new(target_clean_raw);
+            if p.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(p).to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| target_clean_raw.to_string())
+            } else {
+                target_clean_raw.to_string()
+            }
+        }
+    };
+    let target_clean = target_resolved.as_str();
+    let clean_mode = modelfusion_core::rfchunt_bridge::validate_cyberstrike_mode(mode)
+        .map_err(|e| (400, e.to_string()))?;
+    let clean_url = match cyberstrike_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => Some(
+            modelfusion_core::rfchunt_bridge::validate_cyberstrike_url(u, authorized)
+                .map_err(|e| (400, e.to_string()))?,
+        ),
+        None => None,
+    };
+    let clean_token = match cyberstrike_token.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) => Some(
+            modelfusion_core::rfchunt_bridge::validate_cyberstrike_token(tok)
+                .map_err(|e| (400, e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    if dry_run {
+        return Ok(serde_json::json!({
+            "status": "ok",
+            "action": "audit",
+            "dry_run": true,
+            "rfchunt_root": rfchunt_root.to_string_lossy(),
+            "target": target_clean,
+            "mode": clean_mode,
+            "cyberstrike_url": clean_url,
+            "cyberstrike_token_configured": clean_token.is_some(),
+            "authorized": authorized,
+            "enable_leangate": enable_leangate,
+            "read_only_enforced": true,
+            "c2_webshell_blocked": true,
+            "dropped_count": 0,
+            "installation": install,
+            "leangate_oracle_binary": leangate_oracle
+        }));
+    }
+
+    let bridge_py = rfchunt_root.join("engine").join("cyberstrike_ai_bridge.py");
+    if !bridge_py.is_file() {
+        return Err((
+            404,
+            format!("RFCHunt CyberStrikeAI bridge not found at {}", bridge_py.display()),
+        ));
+    }
+
+    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
+        r"C:\Python314\python.exe".to_string()
+    } else {
+        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
+    };
+
+    let py_snippet = concat!(
+        "import json, os\n",
+        "from pathlib import Path\n",
+        "from engine.cyberstrike_ai_bridge import CyberStrikeAIBridge\n",
+        "res = CyberStrikeAIBridge.run(\n",
+        "    os.environ['MF_CS_TARGET'],\n",
+        "    api_url=os.environ.get('MF_CS_URL') or None,\n",
+        "    api_token=os.environ.get('CYBERSTRIKE_API_TOKEN') or None,\n",
+        "    mode=os.environ.get('MF_CS_MODE', 'audit'),\n",
+        "    authorized=os.environ.get('MF_CS_AUTH') == '1',\n",
+        "    auto_install=False,\n",
+        "    enable_leangate=os.environ.get('MF_CS_LG', '1') == '1',\n",
+        "    repo_root=Path(os.environ['MF_RFCHUNT_ROOT']),\n",
+        ")\n",
+        "print(json.dumps(res, ensure_ascii=False))\n"
+    );
+
+    let mut cmd = tokio::process::Command::new(&py);
+    cmd.arg("-c")
+        .arg(py_snippet)
+        .current_dir(&rfchunt_root)
+        .env("PYTHONPATH", &rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("MF_RFCHUNT_ROOT", &rfchunt_root)
+        .env("MF_CS_TARGET", target_clean)
+        .env("MF_CS_MODE", &clean_mode)
+        .env("MF_CS_AUTH", if authorized { "1" } else { "0" })
+        .env("MF_CS_LG", if enable_leangate { "1" } else { "0" })
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if clean_mode == "audit" {
+        cmd.env("RFCHUNT_OFFLINE", "1");
+    }
+    if let Some(ref u) = clean_url {
+        cmd.env("MF_CS_URL", u);
+    }
+    if let Some(ref tok) = clean_token {
+        cmd.env("CYBERSTRIKE_API_TOKEN", tok);
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    get_rfchunt_log_broadcaster().publish(
+        "rfchunt",
+        "INFO",
+        "cyberstrike_ai",
+        &format!(
+            "Running defensive read-only CyberStrikeAI audit (mode={}, target={}, leangate={})",
+            clean_mode, target_clean, enable_leangate
+        ),
+    );
+
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let child = cmd
+        .spawn()
+        .map_err(|e| (500, format!("Failed to spawn CyberStrikeAI bridge: {}", e)))?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
+        .await
+        .map_err(|_| (504, "CyberStrikeAI defensive audit timed out after 60s".to_string()))?
+        .map_err(|e| (500, format!("CyberStrikeAI bridge execution failed: {}", e)))?;
+    drop(job);
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr_str = String::from_utf8_lossy(&out.stderr).into_owned();
+    let parsed = stdout_str
+        .lines()
+        .rev()
+        .find_map(|l| {
+            let t = l.trim();
+            if t.starts_with('{') {
+                serde_json::from_str::<serde_json::Value>(t).ok()
+            } else {
+                None
+            }
+        });
+
+    Ok(serde_json::json!({
+        "status": if out.status.success() && parsed.is_some() { "ok" } else { "error" },
+        "exit_code": out.status.code().unwrap_or(-1),
+        "action": "audit",
+        "rfchunt_root": rfchunt_root.to_string_lossy(),
+        "target": target_clean,
+        "mode": clean_mode,
+        "cyberstrike_url": clean_url,
+        "cyberstrike_token_configured": clean_token.is_some(),
+        "enable_leangate": enable_leangate,
+        "read_only_enforced": true,
+        "c2_webshell_blocked": true,
+        "installation": install,
+        "leangate_oracle_binary": leangate_oracle,
+        "result": parsed,
+        "stderr_tail": stderr_str.chars().rev().take(1000).collect::<String>().chars().rev().collect::<String>()
+    }))
+}
+
+/// Runs LeanGate mathematical explorable-path accuracy verification (`verify`, `path`, or `evaluate`)
+/// against `RFCHunt.ExplorablePathLeanGate` and the compiled native `rfchunt-lean-oracle.exe` binary.
+pub async fn run_rfchunt_leangate_action(
+    action: &str,
+    steps_csv: Option<&str>,
+    input_json: Option<&serde_json::Value>,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    match action.trim().to_ascii_lowercase().as_str() {
+        "" | "verify" | "parity" => {
+            modelfusion_core::rfchunt_bridge::verify_leangate_differential_parity(&rfchunt_root)
+                .await
+                .map_err(|e| (500, e.to_string()))
+        }
+        "path" => {
+            let csv = steps_csv.unwrap_or("none");
+            let steps = modelfusion_core::rfchunt_bridge::parse_leangate_steps_csv(csv)
+                .map_err(|e| (400, e.to_string()))?;
+            modelfusion_core::rfchunt_bridge::evaluate_leangate_path_with_oracle(&rfchunt_root, &steps)
+                .await
+                .map_err(|e| (500, e.to_string()))
+        }
+        "evaluate" | "eval" | "gate" => {
+            let val = input_json.ok_or_else(|| {
+                (400, "Missing 'input' JSON object for LeanGate evaluate action".to_string())
+            })?;
+            let inp: modelfusion_core::rfchunt_bridge::ExplorablePathInput =
+                serde_json::from_value(val.clone())
+                    .map_err(|e| (400, format!("Invalid ExplorablePathInput JSON: {}", e)))?;
+            modelfusion_core::rfchunt_bridge::evaluate_leangate_gate_with_oracle(&rfchunt_root, &inp)
+                .await
+                .map_err(|e| (500, e.to_string()))
+        }
+        other => Err((
+            400,
+            format!("Unsupported LeanGate action '{}': expected 'verify', 'path', or 'evaluate'", other),
+        )),
+    }
 }
 
 pub fn validate_hackerone_url(url: &str) -> std::result::Result<String, (u16, String)> {
@@ -7740,6 +8112,18 @@ where
                 args.remove(1);
                 args[1] = "rfchunt-ensemble".to_string();
             }
+            if (sub_clean == "cyberstrike" || sub_clean == "cyberstrike-ai" || sub_clean == "cyberstrike_ai") && !has_combinator {
+                args.remove(1);
+                args[1] = "cyberstrike".to_string();
+            }
+            if (sub_clean == "leangate" || sub_clean == "leangate-verify" || sub_clean == "leangate-path-accuracy") && !has_combinator {
+                args.remove(1);
+                args[1] = "leangate".to_string();
+            }
+            if (sub_clean == "autoprovision" || sub_clean == "rfchunt-autoprovision") && !has_combinator {
+                args.remove(1);
+                args[1] = "autoprovision".to_string();
+            }
             if (sub_clean == "director" || sub_clean == "threat-hunt-director" || sub_clean == "threat_hunt_director") && !has_combinator {
                 args.remove(1);
                 args[1] = "director".to_string();
@@ -8887,6 +9271,45 @@ where
                     normalized.push("--rfchunt-quorum".to_string());
                     normalized.push(v.to_string());
                     i += 1;
+                } else if tok == "--cyberstrike-ai" || tok == "--enable-cyberstrike-ai" {
+                    normalized.push("--cyberstrike-ai".to_string());
+                    i += 1;
+                } else if tok == "--no-cyberstrike-ai" {
+                    normalized.push("--no-cyberstrike-ai".to_string());
+                    i += 1;
+                } else if tok == "--cyberstrike-url" && i + 1 < args.len() {
+                    normalized.push("--cyberstrike-url".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--cyberstrike-url=") {
+                    normalized.push("--cyberstrike-url".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--cyberstrike-token" && i + 1 < args.len() {
+                    normalized.push("--cyberstrike-token".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--cyberstrike-token=") {
+                    normalized.push("--cyberstrike-token".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--cyberstrike-mode" && i + 1 < args.len() {
+                    normalized.push("--cyberstrike-mode".to_string());
+                    normalized.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--cyberstrike-mode=") {
+                    normalized.push("--cyberstrike-mode".to_string());
+                    normalized.push(v.to_string());
+                    i += 1;
+                } else if tok == "--leangate-path-accuracy" {
+                    normalized.push("--leangate-path-accuracy".to_string());
+                    i += 1;
+                } else if tok == "--no-leangate-path-accuracy" {
+                    normalized.push("--no-leangate-path-accuracy".to_string());
+                    i += 1;
+                } else if tok == "--authorized" {
+                    normalized.push("--rfchunt-authorized".to_string());
+                    i += 1;
                 } else if tok.starts_with('-') {
                     normalized.push(args[i].clone());
                     i += 1;
@@ -8897,6 +9320,140 @@ where
                     i += 1;
                 } else {
                     i += 1;
+                }
+            }
+            return normalized;
+        }
+        "cyberstrike" | "/cyberstrike" | "@agent/cyberstrike" | "@agent:cyberstrike" | "@cyberstrike"
+        | "cyberstrike-ai" | "/cyberstrike-ai" | "@agent/cyberstrike-ai" | "@agent:cyberstrike-ai" => {
+            let mut normalized = vec![args[0].clone()];
+            let mut is_status = false;
+            let mut target_set = false;
+            let mut rest = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                let low = tok.trim_start_matches('/').to_ascii_lowercase();
+                if low == "status" || tok == "--status" {
+                    is_status = true;
+                    i += 1;
+                } else if (tok == "--mode" || tok == "--cyberstrike-mode") && i + 1 < args.len() {
+                    rest.push("--cyberstrike-mode".to_string());
+                    rest.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--mode=").or_else(|| tok.strip_prefix("--cyberstrike-mode=")) {
+                    rest.push("--cyberstrike-mode".to_string());
+                    rest.push(v.to_string());
+                    i += 1;
+                } else if (tok == "--url" || tok == "--cyberstrike-url") && i + 1 < args.len() {
+                    rest.push("--cyberstrike-url".to_string());
+                    rest.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--url=").or_else(|| tok.strip_prefix("--cyberstrike-url=")) {
+                    rest.push("--cyberstrike-url".to_string());
+                    rest.push(v.to_string());
+                    i += 1;
+                } else if (tok == "--token" || tok == "--cyberstrike-token") && i + 1 < args.len() {
+                    rest.push("--cyberstrike-token".to_string());
+                    rest.push(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--token=").or_else(|| tok.strip_prefix("--cyberstrike-token=")) {
+                    rest.push("--cyberstrike-token".to_string());
+                    rest.push(v.to_string());
+                    i += 1;
+                } else if tok == "--target" && i + 1 < args.len() {
+                    rest.push("--rfchunt-target".to_string());
+                    rest.push(args[i + 1].clone());
+                    target_set = true;
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--target=") {
+                    rest.push("--rfchunt-target".to_string());
+                    rest.push(v.to_string());
+                    target_set = true;
+                    i += 1;
+                } else if tok == "--dry-run" {
+                    rest.push("--rfchunt-dry-run".to_string());
+                    i += 1;
+                } else if tok == "--authorized" {
+                    rest.push("--rfchunt-authorized".to_string());
+                    i += 1;
+                } else if tok == "--no-leangate-path-accuracy" {
+                    rest.push("--no-leangate-path-accuracy".to_string());
+                    i += 1;
+                } else if tok == "--leangate-path-accuracy" {
+                    rest.push("--leangate-path-accuracy".to_string());
+                    i += 1;
+                } else if tok.starts_with('-') {
+                    rest.push(args[i].clone());
+                    i += 1;
+                } else if !target_set && low != "audit" {
+                    rest.push("--rfchunt-target".to_string());
+                    rest.push(args[i].clone());
+                    target_set = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if is_status {
+                normalized.push("--cyberstrike-status".to_string());
+            } else {
+                normalized.push("--cyberstrike-ai".to_string());
+            }
+            normalized.extend(rest);
+            return normalized;
+        }
+        "leangate" | "/leangate" | "@agent/leangate" | "@agent:leangate" | "@leangate"
+        | "leangate-verify" | "/leangate-verify" => {
+            let mut normalized = vec![args[0].clone()];
+            let mut saw_specific = false;
+            let mut i = 2;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                let low = tok.trim_start_matches('/').to_ascii_lowercase();
+                if (low == "path" || tok == "--steps" || tok == "--leangate-steps") && i + 1 < args.len() {
+                    normalized.push("--leangate-steps".to_string());
+                    normalized.push(args[i + 1].clone());
+                    saw_specific = true;
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--steps=").or_else(|| tok.strip_prefix("--leangate-steps=")) {
+                    normalized.push("--leangate-steps".to_string());
+                    normalized.push(v.to_string());
+                    saw_specific = true;
+                    i += 1;
+                } else if (low == "eval" || low == "evaluate" || tok == "--eval" || tok == "--leangate-eval-json") && i + 1 < args.len() {
+                    normalized.push("--leangate-eval-json".to_string());
+                    normalized.push(args[i + 1].clone());
+                    saw_specific = true;
+                    i += 2;
+                } else if let Some(v) = tok.strip_prefix("--eval=").or_else(|| tok.strip_prefix("--leangate-eval-json=")) {
+                    normalized.push("--leangate-eval-json".to_string());
+                    normalized.push(v.to_string());
+                    saw_specific = true;
+                    i += 1;
+                } else if low == "verify" || low == "parity" || tok == "--verify" {
+                    normalized.push("--leangate-verify".to_string());
+                    saw_specific = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if !saw_specific {
+                normalized.push("--leangate-verify".to_string());
+            }
+            return normalized;
+        }
+        "autoprovision" | "/autoprovision" | "@agent/autoprovision" | "@agent:autoprovision" | "@autoprovision"
+        | "rfchunt-autoprovision" | "/rfchunt-autoprovision" => {
+            let mut normalized = vec![args[0].clone(), "--rfchunt-autoprovision".to_string()];
+            for tok in &args[2..] {
+                match tok.as_str() {
+                    "--force" => normalized.push("--rfchunt-autoprovision-force".to_string()),
+                    "--models" | "--include-models" => normalized.push("--rfchunt-autoprovision-models".to_string()),
+                    "--no-docker" => normalized.push("--rfchunt-autoprovision-no-docker".to_string()),
+                    other if other.starts_with("--rfchunt-autoprovision") => normalized.push(other.to_string()),
+                    _ => {}
                 }
             }
             return normalized;
@@ -10884,7 +11441,15 @@ async fn run(args: Args) -> Result<()> {
             .or(args.query.as_deref())
             .or(args.prompt.as_deref())
             .unwrap_or(".");
-        match run_rfchunt_ensemble_audit_action(
+        let cs_opts = modelfusion_core::rfchunt_bridge::CyberStrikeLeanGateOptions {
+            enable_cyberstrike_ai: !args.no_cyberstrike_ai,
+            cyberstrike_url: args.cyberstrike_url.clone(),
+            cyberstrike_token: args.cyberstrike_token.clone(),
+            cyberstrike_mode: Some(args.cyberstrike_mode.clone()),
+            enable_leangate_path_accuracy: !args.no_leangate_path_accuracy,
+            authorized: args.rfchunt_authorized,
+        };
+        match run_rfchunt_ensemble_audit_action_ex(
             target,
             Some(args.rfchunt_proxy.as_str()),
             args.rfchunt_program.as_deref(),
@@ -10896,6 +11461,7 @@ async fn run(args: Args) -> Result<()> {
             args.rfchunt_stride,
             args.rfchunt_quorum,
             None,
+            &cs_opts,
         )
         .await
         {
@@ -10905,6 +11471,79 @@ async fn run(args: Args) -> Result<()> {
             }
             Err((code, msg)) => {
                 anyhow::bail!("RFCHunt ensemble audit failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
+    // RFCHunt Tool Auto-Provisioning (`--rfchunt-autoprovision`) CLI Dispatch
+    if args.rfchunt_autoprovision {
+        match run_rfchunt_autoprovision_action(
+            args.rfchunt_autoprovision_force,
+            !args.rfchunt_autoprovision_models,
+            args.rfchunt_autoprovision_no_docker,
+        )
+        .await
+        {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("RFCHunt autoprovision failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
+    // Defensive Read-Only CyberStrikeAI (`--cyberstrike-status` / `--cyberstrike-ai`) CLI Dispatch
+    if args.cyberstrike_status || args.cyberstrike_ai {
+        let action = if args.cyberstrike_status { "status" } else { "audit" };
+        let target = args
+            .rfchunt_target
+            .as_deref()
+            .or(args.folder.as_deref())
+            .or(args.file.as_deref())
+            .or(args.query.as_deref())
+            .unwrap_or(".");
+        match run_rfchunt_cyberstrike_audit_action(
+            action,
+            target,
+            args.cyberstrike_mode.as_str(),
+            args.cyberstrike_url.as_deref(),
+            args.cyberstrike_token.as_deref(),
+            args.rfchunt_authorized,
+            !args.no_leangate_path_accuracy,
+            args.rfchunt_dry_run,
+        )
+        .await
+        {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("CyberStrikeAI defensive action failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
+    // LeanGate Explorable Path Accuracy (`--leangate-verify` / `--leangate-steps` / `--leangate-eval-json`) CLI Dispatch
+    if args.leangate_verify || args.leangate_steps.is_some() || args.leangate_eval_json.is_some() {
+        let (action, steps_opt, eval_val) = if let Some(ref steps) = args.leangate_steps {
+            ("path", Some(steps.as_str()), None)
+        } else if let Some(ref raw_json) = args.leangate_eval_json {
+            let parsed: serde_json::Value = serde_json::from_str(raw_json)
+                .map_err(|e| anyhow::anyhow!("Invalid --leangate-eval-json payload: {}", e))?;
+            ("evaluate", None, Some(parsed))
+        } else {
+            ("verify", None, None)
+        };
+        match run_rfchunt_leangate_action(action, steps_opt, eval_val.as_ref()).await {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("LeanGate verification failed (HTTP {}): {}", code, msg);
             }
         }
     }
@@ -20936,7 +21575,34 @@ public class ShortcutHelper {
                             .collect()
                     });
 
-                let (status_line, resp_body) = match run_rfchunt_ensemble_audit_action(
+                let cs_opts = modelfusion_core::rfchunt_bridge::CyberStrikeLeanGateOptions {
+                    enable_cyberstrike_ai: request_json
+                        .get("enable_cyberstrike_ai")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    cyberstrike_url: request_json
+                        .get("cyberstrike_url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    cyberstrike_token: request_json
+                        .get("cyberstrike_token")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    cyberstrike_mode: request_json
+                        .get("cyberstrike_mode")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    enable_leangate_path_accuracy: request_json
+                        .get("enable_leangate_path_accuracy")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    authorized: request_json
+                        .get("authorized")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                };
+
+                let (status_line, resp_body) = match run_rfchunt_ensemble_audit_action_ex(
                     target,
                     proxy,
                     program,
@@ -20948,6 +21614,7 @@ public class ShortcutHelper {
                     stride,
                     quorum,
                     extra_flags,
+                    &cs_opts,
                 )
                 .await
                 {
@@ -20958,6 +21625,115 @@ public class ShortcutHelper {
                     ),
                     Err((404, msg)) => (
                         "HTTP/1.1 404 Not Found",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt Defensive CyberStrikeAI Endpoint (/api/rfchunt/cyberstrike, loopback-gated) ──
+            if request_path == "/api/rfchunt/cyberstrike" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt CyberStrikeAI endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let action = request_json.get("action").and_then(|v| v.as_str()).unwrap_or("audit");
+                let target = request_json.get("target").and_then(|v| v.as_str()).unwrap_or(".");
+                let mode = request_json.get("mode").and_then(|v| v.as_str()).unwrap_or("audit");
+                let cs_url = request_json
+                    .get("cyberstrike_url")
+                    .or_else(|| request_json.get("api_url"))
+                    .and_then(|v| v.as_str());
+                let cs_tok = request_json
+                    .get("cyberstrike_token")
+                    .or_else(|| request_json.get("api_token"))
+                    .and_then(|v| v.as_str());
+                let authorized = request_json.get("authorized").and_then(|v| v.as_bool()).unwrap_or(false);
+                let enable_lg = request_json.get("enable_leangate").and_then(|v| v.as_bool()).unwrap_or(true);
+                let dry_run = request_json.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let (status_line, resp_body) = match run_rfchunt_cyberstrike_audit_action(
+                    action, target, mode, cs_url, cs_tok, authorized, enable_lg, dry_run,
+                )
+                .await
+                {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((404, msg)) => (
+                        "HTTP/1.1 404 Not Found",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"status": "error", "error": msg}).to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
+            // ── RFCHunt LeanGate Explorable Path Accuracy Endpoint (/api/rfchunt/leangate, loopback-gated) ──
+            if request_path == "/api/rfchunt/leangate" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt LeanGate endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let action = request_json.get("action").and_then(|v| v.as_str()).unwrap_or("verify");
+                let steps = request_json.get("steps").and_then(|v| v.as_str());
+                let input_obj = request_json.get("input");
+
+                let (status_line, resp_body) = match run_rfchunt_leangate_action(action, steps, input_obj).await {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
                         serde_json::json!({"status": "error", "error": msg}).to_string(),
                     ),
                     Err((_, msg)) => (
@@ -27522,7 +28298,15 @@ async fn run_mcp_server(handler: ComprehensiveTaskHandler) -> Result<()> {
                     let no_llm = arguments["no_llm"].as_bool().unwrap_or(false);
                     let stride = arguments["stride"].as_bool().unwrap_or(false);
                     let quorum = arguments["quorum"].as_u64().map(|q| q as u32);
-                    match run_rfchunt_ensemble_audit_action(
+                    let cs_opts = modelfusion_core::rfchunt_bridge::CyberStrikeLeanGateOptions {
+                        enable_cyberstrike_ai: arguments["enable_cyberstrike_ai"].as_bool().unwrap_or(true),
+                        cyberstrike_url: arguments["cyberstrike_url"].as_str().map(|s| s.to_string()),
+                        cyberstrike_token: arguments["cyberstrike_token"].as_str().map(|s| s.to_string()),
+                        cyberstrike_mode: arguments["cyberstrike_mode"].as_str().map(|s| s.to_string()),
+                        enable_leangate_path_accuracy: arguments["enable_leangate_path_accuracy"].as_bool().unwrap_or(true),
+                        authorized: arguments["authorized"].as_bool().unwrap_or(false),
+                    };
+                    match run_rfchunt_ensemble_audit_action_ex(
                         target,
                         proxy,
                         program,
@@ -27534,6 +28318,7 @@ async fn run_mcp_server(handler: ComprehensiveTaskHandler) -> Result<()> {
                         stride,
                         quorum,
                         None,
+                        &cs_opts,
                     )
                     .await
                     {
@@ -27546,6 +28331,39 @@ async fn run_mcp_server(handler: ComprehensiveTaskHandler) -> Result<()> {
                     let no_models = arguments["no_models"].as_bool().unwrap_or(true);
                     let no_docker = arguments["no_docker"].as_bool().unwrap_or(false);
                     match run_rfchunt_autoprovision_action(force, no_models, no_docker).await {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rfchunt_cyberstrike_audit" => {
+                    let action = arguments["action"].as_str().unwrap_or("audit");
+                    let target = arguments["target"].as_str().unwrap_or(".");
+                    let mode = arguments["mode"].as_str().unwrap_or("audit");
+                    let cs_url = arguments
+                        .get("cyberstrike_url")
+                        .or_else(|| arguments.get("api_url"))
+                        .and_then(|v| v.as_str());
+                    let cs_tok = arguments
+                        .get("cyberstrike_token")
+                        .or_else(|| arguments.get("api_token"))
+                        .and_then(|v| v.as_str());
+                    let authorized = arguments["authorized"].as_bool().unwrap_or(false);
+                    let enable_lg = arguments["enable_leangate"].as_bool().unwrap_or(true);
+                    let dry_run = arguments["dry_run"].as_bool().unwrap_or(false);
+                    match run_rfchunt_cyberstrike_audit_action(
+                        action, target, mode, cs_url, cs_tok, authorized, enable_lg, dry_run,
+                    )
+                    .await
+                    {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rfchunt_leangate_verify" => {
+                    let action = arguments["action"].as_str().unwrap_or("verify");
+                    let steps = arguments["steps"].as_str();
+                    let input_obj = arguments.get("input").filter(|v| !v.is_null());
+                    match run_rfchunt_leangate_action(action, steps, input_obj).await {
                         Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
                         Err((_, msg)) => format!("Error: {}", msg),
                     }
@@ -31888,6 +32706,155 @@ public class Pr {
             "--quiet".to_string(),
         ]);
         assert!(p_dir_quiet.contains(&"--rfchunt-director-quiet".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_cyberstrike_leangate_and_autoprovision_cli_and_mcp_integration() {
+        // 1. preprocess_cli_args for @agent rfchunt-all with CyberStrikeAI & LeanGate flags
+        let p_ens = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "rfchunt-all".to_string(),
+            ".".to_string(),
+            "--cyberstrike-mode".to_string(),
+            "audit".to_string(),
+            "--cyberstrike-url".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+            "--no-leangate-path-accuracy".to_string(),
+            "--authorized".to_string(),
+            "--dry-run".to_string(),
+        ]);
+        assert_eq!(p_ens[1], "--rfchunt-ensemble");
+        assert!(p_ens.windows(2).any(|w| w == ["--cyberstrike-mode", "audit"]));
+        assert!(p_ens.windows(2).any(|w| w == ["--cyberstrike-url", "http://127.0.0.1:8080"]));
+        assert!(p_ens.contains(&"--no-leangate-path-accuracy".to_string()));
+        assert!(p_ens.contains(&"--rfchunt-authorized".to_string()));
+
+        // 2. preprocess_cli_args for @agent cyberstrike, @agent leangate, @agent autoprovision
+        let p_cs_st = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "cyberstrike".to_string(),
+            "status".to_string(),
+        ]);
+        assert_eq!(p_cs_st[1], "--cyberstrike-status");
+
+        let p_cs_aud = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "cyberstrike".to_string(),
+            ".".to_string(),
+            "--mode".to_string(),
+            "audit".to_string(),
+            "--dry-run".to_string(),
+        ]);
+        assert_eq!(p_cs_aud[1], "--cyberstrike-ai");
+        assert!(p_cs_aud.windows(2).any(|w| w == ["--rfchunt-target", "."]));
+        assert!(p_cs_aud.windows(2).any(|w| w == ["--cyberstrike-mode", "audit"]));
+        assert!(p_cs_aud.contains(&"--rfchunt-dry-run".to_string()));
+
+        let p_lg_v = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "leangate".to_string(),
+            "verify".to_string(),
+        ]);
+        assert_eq!(p_lg_v[1], "--leangate-verify");
+
+        let p_lg_p = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "leangate".to_string(),
+            "path".to_string(),
+            "untrustedEntry,passthrough,sinkCall".to_string(),
+        ]);
+        assert!(p_lg_p.windows(2).any(|w| w == ["--leangate-steps", "untrustedEntry,passthrough,sinkCall"]));
+
+        let p_ap = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "autoprovision".to_string(),
+            "--force".to_string(),
+            "--no-docker".to_string(),
+        ]);
+        assert_eq!(p_ap[1], "--rfchunt-autoprovision");
+        assert!(p_ap.contains(&"--rfchunt-autoprovision-force".to_string()));
+        assert!(p_ap.contains(&"--rfchunt-autoprovision-no-docker".to_string()));
+
+        // 3. MCP catalog exposes CyberStrikeAI + LeanGate tools and upgraded ensemble schema
+        let tools = super::mcp_catalog::get_master_mcp_tools();
+        let ens_tool = tools.iter().find(|t| t["name"] == "rfchunt_ensemble_audit").expect("rfchunt_ensemble_audit in MCP catalog");
+        assert!(ens_tool["inputSchema"]["properties"]["enable_cyberstrike_ai"].is_object());
+        assert!(ens_tool["inputSchema"]["properties"]["cyberstrike_mode"].is_object());
+        assert!(ens_tool["inputSchema"]["properties"]["enable_leangate_path_accuracy"].is_object());
+        assert!(tools.iter().any(|t| t["name"] == "rfchunt_cyberstrike_audit"));
+        assert!(tools.iter().any(|t| t["name"] == "rfchunt_leangate_verify"));
+
+        // 4. Defensive fail-closed checks on run_rfchunt_cyberstrike_audit_action (C2/SSRF blocked, token never echoed)
+        let secret_tok = "cs_test_secret_token_DO_NOT_LEAK_42";
+        assert_eq!(
+            super::run_rfchunt_cyberstrike_audit_action(
+                "audit", ".", "audit", Some("http://127.0.0.1:8080/api/c2/beacon"), Some(secret_tok), true, true, true
+            )
+            .await
+            .unwrap_err()
+            .0,
+            400
+        );
+        assert_eq!(
+            super::run_rfchunt_cyberstrike_audit_action(
+                "audit", ".", "api", Some("https://remote.example.com:8080"), None, false, true, true
+            )
+            .await
+            .unwrap_err()
+            .0,
+            400
+        );
+        let dry_ok = super::run_rfchunt_cyberstrike_audit_action(
+            "audit", ".", "audit", Some("http://127.0.0.1:8080"), Some(secret_tok), false, true, true
+        )
+        .await
+        .expect("dry-run loopback cyberstrike audit should succeed");
+        let dry_json = serde_json::to_string(&dry_ok).unwrap();
+        assert!(!dry_json.contains(secret_tok), "CyberStrikeAI action response must never echo token");
+        assert_eq!(dry_ok["cyberstrike_token_configured"], true);
+        assert_eq!(dry_ok["read_only_enforced"], true);
+        assert_eq!(dry_ok["c2_webshell_blocked"], true);
+
+        // 5. LeanGate path & evaluate actions
+        let lg_path_ok = super::run_rfchunt_leangate_action("path", Some("untrustedEntry,passthrough,sinkCall"), None)
+            .await
+            .expect("leangate path explorable should succeed");
+        assert_eq!(lg_path_ok["structurally_explorable"], true);
+
+        let lg_path_san = super::run_rfchunt_leangate_action("path", Some("untrustedEntry,sanitizer,sinkCall"), None)
+            .await
+            .expect("leangate path sanitized should succeed");
+        assert_eq!(lg_path_san["structurally_explorable"], false);
+
+        let lg_eval = super::run_rfchunt_leangate_action(
+            "evaluate",
+            None,
+            Some(&serde_json::json!({
+                "is_forbidden_offensive_path": false,
+                "file_exists_in_repo": true,
+                "line_in_bounds": true,
+                "has_untrusted_entry": true,
+                "reaches_sink": true,
+                "independent_oracles": 0,
+                "correlated_llm_oracles": 8,
+                "poe_level": 4,
+                "runtime_poe_executed": true,
+                "runtime_poe_passed": true,
+                "static_invariant_witness": true,
+                "target_synced_to_latest": true
+            })),
+        )
+        .await
+        .expect("leangate evaluate LLM-only should succeed");
+        assert_eq!(lg_eval["verdict"], "UNRESOLVED_NEEDS_PROOF");
+        assert_eq!(lg_eval["is_verified_accurate"], false);
+        assert_eq!(lg_eval["bounty_permitted"], false);
     }
 
     #[test]

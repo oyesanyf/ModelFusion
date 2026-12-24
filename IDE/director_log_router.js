@@ -50,6 +50,8 @@ const SECRET_ENV_KEYS = Object.freeze([
   'RFCHUNT_GMAIL_REFRESH_TOKEN',
   'RFCHUNT_SUPERVISOR_TOKEN',
   'HACKERONE_SESSION_COOKIE',
+  'CYBERSTRIKE_API_TOKEN',
+  'CYBERSTRIKE_TOKEN',
 ]);
 
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -99,9 +101,10 @@ function redactSecrets(input, extraEnv = null) {
   if (input === undefined || input === null) return '';
   let out = String(input);
 
-  // 1. Scrub Bearer and Basic authorization credentials
+  // 1. Scrub Bearer and Basic authorization credentials and CLI --cyberstrike-token flags
   out = out.replace(/\b(Bearer)\s+[A-Za-z0-9\-._~+/]+=*/gi, '$1 [REDACTED]');
   out = out.replace(/\b(Basic)\s+[A-Za-z0-9+/=]{4,}/gi, '$1 [REDACTED]');
+  out = out.replace(/(--cyberstrike-token(?:\s*=\s*|\s+))(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[REDACTED]');
 
   // 2. Scrub KEY=VALUE, KEY: VALUE, and JSON "KEY": "VALUE" forms
   const keyAlternation = SECRET_ENV_KEYS.map(escapeRegExp).join('|');

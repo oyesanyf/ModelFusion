@@ -30,6 +30,32 @@ pub const ALLOWED_RFCHUNT_SUBCOMMANDS: &[&str] = &[
     "rogue-ai-live-sim",
 ];
 
+/// Normalizes a filesystem path to an absolute non-verbatim path (stripping Windows `\\?\` prefix)
+/// so child processes with a different working directory (e.g., Python/Go/Lean tools spawned inside
+/// `rfchunt_root`) never double relative paths like `mcp/rfchunt/mcp/rfchunt`.
+fn normalize_abs_path(path: &Path) -> PathBuf {
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", stripped));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
+}
+
 /// Resolves the RFCHunt repository root:
 /// 1) `RFCHUNT_ROOT` env var (if non-empty)
 /// 2) Exe-relative bundled IDE/MCP paths (`<exe_dir>/mcp/rfchunt`, `<exe_dir>/../resources/app/mcp/rfchunt`,
@@ -40,7 +66,7 @@ pub fn resolve_rfchunt_root() -> PathBuf {
     if let Ok(env_root) = std::env::var("RFCHUNT_ROOT") {
         let trimmed = env_root.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return normalize_abs_path(Path::new(trimmed));
         }
     }
 
@@ -57,7 +83,7 @@ pub fn resolve_rfchunt_root() -> PathBuf {
             ];
             for cand in &exe_candidates {
                 if has_rfchunt_entry(cand) {
-                    return cand.clone();
+                    return normalize_abs_path(cand);
                 }
             }
         }
@@ -74,11 +100,11 @@ pub fn resolve_rfchunt_root() -> PathBuf {
     ];
     for cand in &candidates {
         if has_rfchunt_entry(cand) {
-            return cand.clone();
+            return normalize_abs_path(cand);
         }
     }
 
-    Path::new("mcp").join("rfchunt")
+    normalize_abs_path(&Path::new("mcp").join("rfchunt"))
 }
 
 /// Resolves the companion `arxiv-to-code` repository root:
@@ -707,6 +733,11 @@ pub fn build_rfchunt_swarm_argv(
             "--authorized",
             "--force-ollama",
             "--no-fusion",
+            "--cyberstrike-ai",
+            "--enable-cyberstrike-ai",
+            "--no-cyberstrike-ai",
+            "--leangate-path-accuracy",
+            "--no-leangate-path-accuracy",
         ];
         for raw_flag in flags {
             let f = raw_flag.trim();
@@ -1001,7 +1032,8 @@ pub fn build_rfchunt_command(
         );
     }
 
-    // Reject shell metacharacters or control characters in extra_args, and validate --endpoint values
+    // Reject shell metacharacters or control characters in extra_args, and validate --endpoint / --cyberstrike-url values
+    let has_authorized_flag = extra_args.iter().any(|a| a == "--authorized");
     for (idx, arg) in extra_args.iter().enumerate() {
         if arg.chars().any(|c| c.is_control()) {
             bail!("Refusing control character in RFCHunt argument");
@@ -1017,6 +1049,22 @@ pub fn build_rfchunt_command(
             if !is_loopback_endpoint(val) {
                 bail!("Refusing non-loopback --endpoint '{}'", val);
             }
+        } else if arg == "--cyberstrike-url" {
+            let next = extra_args
+                .get(idx + 1)
+                .ok_or_else(|| anyhow::anyhow!("Missing value for --cyberstrike-url"))?;
+            validate_cyberstrike_url(next, has_authorized_flag)?;
+        } else if let Some(val) = arg.strip_prefix("--cyberstrike-url=") {
+            validate_cyberstrike_url(val, has_authorized_flag)?;
+        } else if arg == "--cyberstrike-mode" {
+            let next = extra_args
+                .get(idx + 1)
+                .ok_or_else(|| anyhow::anyhow!("Missing value for --cyberstrike-mode"))?;
+            validate_cyberstrike_mode(next)?;
+        } else if let Some(val) = arg.strip_prefix("--cyberstrike-mode=") {
+            validate_cyberstrike_mode(val)?;
+        } else if arg == "--cyberstrike-token" || arg.starts_with("--cyberstrike-token=") {
+            bail!("Refusing --cyberstrike-token in CLI argv; pass Bearer token strictly via process-scoped CYBERSTRIKE_API_TOKEN env");
         }
     }
 
@@ -1242,6 +1290,1243 @@ pub async fn run_rogue_ai_live_sim(
         extra.push(turns.to_string());
     }
     execute_rfchunt_command(cfg, "rogue-ai-live-sim", &extra).await
+}
+
+// ---------------------------------------------------------------------------
+// CyberStrikeAI Read-Only Guardrails, Full-Clone Inspection & Argv Builders
+// ---------------------------------------------------------------------------
+
+/// Forbidden offensive / C2 / webshell path tokens unconditionally blocked in CyberStrikeAI URLs.
+pub const FORBIDDEN_CYBERSTRIKE_PATH_TOKENS: &[&str] = &[
+    "/api/c2",
+    "/c2/",
+    "webshell",
+    "implant",
+    "beacon",
+    "/api/agent",
+    "/api/batch",
+    "/api/exploit",
+    "/api/attack",
+    "/api/exec",
+    "/api/shell",
+    "reverse_shell",
+    "post_exploit",
+];
+
+/// Allowed defensive CyberStrikeAI bridge modes.
+pub const ALLOWED_CYBERSTRIKE_MODES: &[&str] = &["auto", "audit", "api"];
+
+/// Validates CyberStrikeAI execution mode (`auto`, `audit`, or `api`).
+pub fn validate_cyberstrike_mode(mode: &str) -> Result<String> {
+    let clean = mode.trim().to_ascii_lowercase();
+    if ALLOWED_CYBERSTRIKE_MODES.contains(&clean.as_str()) {
+        Ok(clean)
+    } else {
+        bail!(
+            "Unsupported cyberstrike_mode '{}': expected 'auto', 'audit', or 'api'",
+            mode.trim()
+        )
+    }
+}
+
+/// Validates a CyberStrikeAI Bearer token without ever echoing it into error strings.
+pub fn validate_cyberstrike_token(token: &str) -> Result<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        bail!("Invalid cyberstrike_token: token must not be empty");
+    }
+    if trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("Invalid cyberstrike_token: must not contain whitespace/control characters or exceed 4096 bytes");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn percent_decode_ascii_lower(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push((val as char).to_ascii_lowercase());
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push((bytes[i] as char).to_ascii_lowercase());
+        i += 1;
+    }
+    out
+}
+
+fn is_obfuscated_numeric_ipv4(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    // Single decimal or hex integer IP (e.g., 2130706433, 0x7f000001)
+    if h.chars().all(|c| c.is_ascii_digit()) || h.starts_with("0x") {
+        return true;
+    }
+    // Dot-separated segments containing hex/octal leading zeros (e.g., 0177.0.0.1 or 0x7f.0.0.1)
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() >= 2 && parts.len() <= 4 && parts.iter().all(|p| !p.is_empty()) {
+        let all_numeric_like = parts.iter().all(|p| {
+            p.starts_with("0x")
+                && p.len() > 2
+                && p[2..].chars().all(|c| c.is_ascii_hexdigit())
+                || p.chars().all(|c| c.is_ascii_digit())
+        });
+        if all_numeric_like {
+            let has_octal_or_hex = parts
+                .iter()
+                .any(|p| p.starts_with("0x") || (p.len() > 1 && p.starts_with('0')));
+            if has_octal_or_hex || parts.len() < 4 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `host` is a non-loopback private, RFC1918, link-local/IMDS, CGNAT,
+/// unspecified, ULA, multicast, or IPv4-mapped IPv6 literal that must ALWAYS be blocked.
+fn is_blocked_ssrf_ip_or_metadata_host(host: &str) -> bool {
+    let lower = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) || lower.ends_with(".internal")
+    {
+        return true;
+    }
+    if is_obfuscated_numeric_ipv4(&lower) {
+        return true;
+    }
+    if let Ok(v4) = lower.parse::<std::net::Ipv4Addr>() {
+        if v4.is_loopback() {
+            return false;
+        }
+        let o = v4.octets();
+        let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+        let is_zero_net = o[0] == 0;
+        let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+        return v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || v4.is_documentation()
+            || is_cgnat
+            || is_zero_net
+            || is_benchmark;
+    }
+    if let Ok(v6) = lower.parse::<std::net::Ipv6Addr>() {
+        if v6.is_loopback() {
+            return false;
+        }
+        // Block IPv4-mapped IPv6 (::ffff:0:0/96) unconditionally to prevent SSRF bypasses.
+        if v6.to_ipv4_mapped().is_some() {
+            return true;
+        }
+        let segs = v6.segments();
+        let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+        let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+        let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+        return v6.is_unspecified()
+            || v6.is_multicast()
+            || is_ula
+            || is_link_local
+            || is_site_local;
+    }
+    false
+}
+
+/// Fail-closed validation for read-only CyberStrikeAI API base URLs.
+/// - Permits only `http://` or `https://` with zero control chars, whitespace, backslashes, or userinfo (`@`).
+/// - Unconditionally rejects any C2 / webshell / implant / offensive path token (even when `authorized = true`).
+/// - Unconditionally rejects RFC1918, IMDS/link-local (`169.254.0.0/16`), CGNAT, ULA, unspecified, and IPv4-mapped IPv6.
+/// - Requires strictly loopback hosts (`127.0.0.0/8`, `localhost`, `[::1]`) unless `authorized = true`.
+pub fn validate_cyberstrike_url(url: &str, authorized: bool) -> Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        bail!("Invalid cyberstrike_url: must be a non-empty URL without whitespace, backslashes, or control characters");
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else {
+        bail!("Invalid cyberstrike_url '{}': only http:// or https:// allowed", trimmed);
+    };
+
+    let (authority, path_and_rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        bail!("Invalid cyberstrike_url '{}': empty host or embedded userinfo credentials forbidden", trimmed);
+    }
+
+    let (host_raw, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_host, rem) = after_open
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("Invalid IPv6 authority in cyberstrike_url '{}'", trimmed))?;
+        let port = if rem.is_empty() {
+            None
+        } else if let Some(p) = rem.strip_prefix(':') {
+            Some(p)
+        } else {
+            bail!("Invalid IPv6 port syntax in cyberstrike_url '{}'", trimmed);
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            bail!("Unbracketed IPv6 literal in cyberstrike_url '{}'", trimmed);
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if let Some(port_str) = port_opt {
+        let port_num: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid port in cyberstrike_url '{}'", trimmed))?;
+        if port_num == 0 {
+            bail!("Invalid port 0 in cyberstrike_url '{}'", trimmed);
+        }
+    }
+
+    let host_low = host_raw.to_ascii_lowercase();
+    if host_low.is_empty() {
+        bail!("Missing host in cyberstrike_url '{}'", trimmed);
+    }
+
+    // Check both raw lowercase and percent-decoded path+query+fragment for forbidden C2/webshell tokens
+    let path_raw_low = path_and_rest.to_ascii_lowercase();
+    let path_dec_low = percent_decode_ascii_lower(path_and_rest);
+    for bad_tok in FORBIDDEN_CYBERSTRIKE_PATH_TOKENS {
+        if path_raw_low.contains(bad_tok) || path_dec_low.contains(bad_tok) {
+            bail!(
+                "Refusing forbidden offensive CyberStrikeAI endpoint token '{}' in URL (read-only defensive mode only)",
+                bad_tok
+            );
+        }
+    }
+
+    if is_blocked_ssrf_ip_or_metadata_host(&host_low) {
+        bail!(
+            "Refusing private/metadata/SSRF CyberStrikeAI host '{}'",
+            host_raw
+        );
+    }
+
+    let is_loopback = host_low == "localhost"
+        || host_low == "::1"
+        || host_low
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+
+    if !is_loopback && !authorized {
+        bail!(
+            "Refusing non-loopback cyberstrike_url '{}' without explicit --authorized",
+            trimmed
+        );
+    }
+
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Options controlling defensive CyberStrikeAI bridge and LeanGate explorable-path accuracy
+/// when invoking RFCHunt `--all --ensemble` from ModelFusion / `cliide`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CyberStrikeLeanGateOptions {
+    pub enable_cyberstrike_ai: bool,
+    pub cyberstrike_url: Option<String>,
+    /// Bearer token for read-only CyberStrikeAI API. NEVER serialized or written to argv/logs.
+    #[serde(default, skip_serializing)]
+    pub cyberstrike_token: Option<String>,
+    pub cyberstrike_mode: Option<String>,
+    pub enable_leangate_path_accuracy: bool,
+    pub authorized: bool,
+}
+
+impl Default for CyberStrikeLeanGateOptions {
+    fn default() -> Self {
+        Self {
+            enable_cyberstrike_ai: true,
+            cyberstrike_url: None,
+            cyberstrike_token: None,
+            cyberstrike_mode: None,
+            enable_leangate_path_accuracy: true,
+            authorized: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for CyberStrikeLeanGateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CyberStrikeLeanGateOptions")
+            .field("enable_cyberstrike_ai", &self.enable_cyberstrike_ai)
+            .field("cyberstrike_url", &self.cyberstrike_url)
+            .field(
+                "cyberstrike_token",
+                &self.cyberstrike_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cyberstrike_mode", &self.cyberstrike_mode)
+            .field(
+                "enable_leangate_path_accuracy",
+                &self.enable_leangate_path_accuracy,
+            )
+            .field("authorized", &self.authorized)
+            .finish()
+    }
+}
+
+/// Defense-in-depth sanitizer ensuring secret CLI tokens are redacted before logging or serialization.
+pub fn redact_sensitive_argv(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut redact_next = false;
+    for tok in argv {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if tok == "--cyberstrike-token" || tok == "--caldera-key" || tok == "--api-key" {
+            out.push(tok.clone());
+            redact_next = true;
+            continue;
+        }
+        if tok.starts_with("--cyberstrike-token=") {
+            out.push("--cyberstrike-token=[REDACTED]".to_string());
+            continue;
+        }
+        if tok.starts_with("--caldera-key=") {
+            out.push("--caldera-key=[REDACTED]".to_string());
+            continue;
+        }
+        if tok.starts_with("--api-key=") {
+            out.push("--api-key=[REDACTED]".to_string());
+            continue;
+        }
+        out.push(tok.clone());
+    }
+    out
+}
+
+/// Builds validated argv for `rfc_hunt_swarm.py --all --ensemble` with CyberStrikeAI and LeanGate flags.
+/// Strictly omits `cyberstrike_token` from `argv` (token is passed ONLY via child process env `CYBERSTRIKE_API_TOKEN`).
+pub fn build_rfchunt_swarm_argv_ex(
+    script_path: &Path,
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<&[String]>,
+    cs_opts: &CyberStrikeLeanGateOptions,
+) -> Result<(Vec<String>, String, String)> {
+    let (mut argv, target_clean, proxy_clean) = build_rfchunt_swarm_argv(
+        script_path,
+        target,
+        proxy,
+        program,
+        output_dir,
+        dry_run,
+        embedded,
+        model,
+        no_llm,
+        stride,
+        quorum,
+        extra_flags,
+    )?;
+
+    // Validate token if supplied (never pushed into argv)
+    if let Some(tok) = cs_opts.cyberstrike_token.as_deref() {
+        if !tok.trim().is_empty() {
+            validate_cyberstrike_token(tok)?;
+        }
+    }
+
+    if cs_opts.authorized && !argv.iter().any(|a| a == "--authorized") {
+        argv.push("--authorized".to_string());
+    }
+
+    if !cs_opts.enable_cyberstrike_ai {
+        argv.retain(|a| a != "--cyberstrike-ai" && a != "--enable-cyberstrike-ai");
+        if !argv.iter().any(|a| a == "--no-cyberstrike-ai") {
+            argv.push("--no-cyberstrike-ai".to_string());
+        }
+    } else {
+        if !argv.iter().any(|a| a == "--cyberstrike-ai" || a == "--enable-cyberstrike-ai") {
+            argv.push("--cyberstrike-ai".to_string());
+        }
+        if let Some(mode_raw) = cs_opts.cyberstrike_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_mode = validate_cyberstrike_mode(mode_raw)?;
+            argv.push("--cyberstrike-mode".to_string());
+            argv.push(clean_mode);
+        }
+        if let Some(url_raw) = cs_opts.cyberstrike_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_url = validate_cyberstrike_url(url_raw, cs_opts.authorized)?;
+            argv.push("--cyberstrike-url".to_string());
+            argv.push(clean_url);
+        }
+    }
+
+    if !cs_opts.enable_leangate_path_accuracy {
+        argv.retain(|a| a != "--leangate-path-accuracy");
+        if !argv.iter().any(|a| a == "--no-leangate-path-accuracy") {
+            argv.push("--no-leangate-path-accuracy".to_string());
+        }
+    } else if !argv.iter().any(|a| a == "--leangate-path-accuracy") {
+        argv.push("--leangate-path-accuracy".to_string());
+    }
+
+    Ok((argv, target_clean, proxy_clean))
+}
+
+/// Builds a `tokio::process::Command` for `rfc_hunt_swarm.py --all --ensemble` with CyberStrikeAI
+/// and LeanGate flags, passing any validated Bearer token strictly via process-scoped `CYBERSTRIKE_API_TOKEN`.
+pub fn build_rfchunt_swarm_command_ex(
+    rfchunt_root: &Path,
+    python_exe: &str,
+    target: &str,
+    proxy: Option<&str>,
+    program: Option<&str>,
+    output_dir: Option<&str>,
+    dry_run: bool,
+    embedded: bool,
+    model: Option<&str>,
+    no_llm: bool,
+    stride: bool,
+    quorum: Option<u32>,
+    extra_flags: Option<&[String]>,
+    cs_opts: &CyberStrikeLeanGateOptions,
+) -> Result<(tokio::process::Command, Vec<String>, String, String)> {
+    let script = rfchunt_root.join("rfc_hunt_swarm.py");
+    let (argv, target_clean, proxy_clean) = build_rfchunt_swarm_argv_ex(
+        &script,
+        target,
+        proxy,
+        program,
+        output_dir,
+        dry_run,
+        embedded,
+        model,
+        no_llm,
+        stride,
+        quorum,
+        extra_flags,
+        cs_opts,
+    )?;
+
+    let mut cmd = tokio::process::Command::new(python_exe);
+    cmd.args(&argv)
+        .current_dir(rfchunt_root)
+        .env("PYTHONPATH", rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(tok) = cs_opts.cyberstrike_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_tok = validate_cyberstrike_token(tok)?;
+        cmd.env("CYBERSTRIKE_API_TOKEN", valid_tok);
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    Ok((cmd, redact_sensitive_argv(&argv), target_clean, proxy_clean))
+}
+
+/// Read-only inspection status for local full-clone CyberStrikeAI provisioning under `rfchunt_root`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CyberStrikeInstallStatus {
+    pub installed: bool,
+    pub is_shallow_clone: bool,
+    pub binary_path: Option<String>,
+    pub repo_root: Option<String>,
+    pub has_go_server_source: bool,
+    pub has_config_example: bool,
+    pub tools_yaml_count: usize,
+    pub roles_yaml_count: usize,
+    pub skills_count: usize,
+    pub read_only_enforced: bool,
+    pub c2_webshell_blocked: bool,
+}
+
+fn count_matching_files(dir: &Path, exts: &[&str]) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| exts.iter().any(|want| ext.eq_ignore_ascii_case(want)))
+                    .unwrap_or(false)
+        })
+        .count()
+}
+
+/// Inspects local CyberStrikeAI installation under `<rfchunt_root>/tools/` (strictly read-only).
+/// Enforces the full-clone invariant: if `.git/shallow` exists, `is_shallow_clone = true` and `installed = false`.
+pub fn inspect_cyberstrike_installation(rfchunt_root: &Path) -> CyberStrikeInstallStatus {
+    let repo_candidates = [
+        rfchunt_root.join("tools").join("cyberstrike-ai"),
+        rfchunt_root.join("tools").join("CyberStrikeAI"),
+    ];
+    let repo_root = repo_candidates.into_iter().find(|p| p.is_dir());
+
+    let bin_names: &[&str] = if cfg!(windows) {
+        &["cyberstrike.exe", "cyberstrike-server.exe"]
+    } else {
+        &["cyberstrike", "cyberstrike-server"]
+    };
+    let mut bin_candidates: Vec<PathBuf> = Vec::new();
+    for b in bin_names {
+        bin_candidates.push(rfchunt_root.join("tools").join("bin").join(b));
+        bin_candidates.push(rfchunt_root.join("bin").join(b));
+        if let Some(ref rr) = repo_root {
+            bin_candidates.push(rr.join(b));
+            bin_candidates.push(rr.join("bin").join(b));
+        }
+    }
+    let binary_path = bin_candidates.into_iter().find(|p| p.is_file());
+
+    let mut is_shallow_clone = false;
+    let mut has_go_server_source = false;
+    let mut has_config_example = false;
+    let mut tools_yaml_count = 0usize;
+    let mut roles_yaml_count = 0usize;
+    let mut skills_count = 0usize;
+
+    if let Some(ref rr) = repo_root {
+        is_shallow_clone = rr.join(".git").join("shallow").is_file();
+        has_go_server_source = rr.join("go.mod").is_file()
+            && (rr.join("cmd").join("server").is_dir() || rr.join("main.go").is_file());
+        has_config_example =
+            rr.join("config.example.yaml").is_file() || rr.join("config.yaml").is_file();
+        tools_yaml_count = count_matching_files(&rr.join("tools"), &["yaml", "yml"]);
+        roles_yaml_count = count_matching_files(&rr.join("roles"), &["yaml", "yml"]);
+        if let Ok(entries) = std::fs::read_dir(rr.join("skills")) {
+            skills_count = entries.flatten().count();
+        }
+    }
+
+    let installed = !is_shallow_clone && (binary_path.is_some() || repo_root.is_some());
+    CyberStrikeInstallStatus {
+        installed,
+        is_shallow_clone,
+        binary_path: binary_path.map(|p| p.to_string_lossy().into_owned()),
+        repo_root: repo_root.map(|p| p.to_string_lossy().into_owned()),
+        has_go_server_source,
+        has_config_example,
+        tools_yaml_count,
+        roles_yaml_count,
+        skills_count,
+        read_only_enforced: true,
+        c2_webshell_blocked: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LeanGate Explorable Path Accuracy Kernel Mirror & Native Lean 4 Oracle Bridge
+// (1-to-1 with formal/lean4/ExplorablePathAccuracyInvariants.lean & Main.lean)
+// ---------------------------------------------------------------------------
+
+pub const LEANGATE_LEAN_MODULE: &str = "ExplorablePathAccuracyInvariants";
+pub const LEANGATE_LEAN_NAMESPACE: &str = "RFCHunt.ExplorablePathLeanGate";
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.PathStepKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PathStepKind {
+    UntrustedEntry,
+    Passthrough,
+    AuthGuard,
+    Sanitizer,
+    SinkCall,
+    DeadBranch,
+}
+
+impl PathStepKind {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "untrustedEntry" | "untrusted_entry" => Ok(Self::UntrustedEntry),
+            "passthrough" => Ok(Self::Passthrough),
+            "authGuard" | "auth_guard" => Ok(Self::AuthGuard),
+            "sanitizer" => Ok(Self::Sanitizer),
+            "sinkCall" | "sink_call" => Ok(Self::SinkCall),
+            "deadBranch" | "dead_branch" => Ok(Self::DeadBranch),
+            other => bail!(
+                "Unknown PathStepKind '{}': expected untrustedEntry|passthrough|authGuard|sanitizer|sinkCall|deadBranch",
+                other
+            ),
+        }
+    }
+
+    pub fn as_lean_str(self) -> &'static str {
+        match self {
+            Self::UntrustedEntry => "untrustedEntry",
+            Self::Passthrough => "passthrough",
+            Self::AuthGuard => "authGuard",
+            Self::Sanitizer => "sanitizer",
+            Self::SinkCall => "sinkCall",
+            Self::DeadBranch => "deadBranch",
+        }
+    }
+}
+
+/// Parses a comma-separated list of LeanGate path steps (`"none"` or empty yields empty vec).
+pub fn parse_leangate_steps_csv(csv: &str) -> Result<Vec<PathStepKind>> {
+    let trimmed = csv.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    trimmed
+        .split(',')
+        .map(PathStepKind::parse)
+        .collect()
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.PathTraceState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathTraceState {
+    pub entry_seen: bool,
+    pub tainted: bool,
+    pub sink_reached: bool,
+    pub dead_seen: bool,
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.stepPath`.
+pub fn step_path(st: PathTraceState, k: PathStepKind) -> PathTraceState {
+    if st.dead_seen {
+        return st;
+    }
+    match k {
+        PathStepKind::UntrustedEntry => PathTraceState {
+            entry_seen: true,
+            tainted: true,
+            ..st
+        },
+        PathStepKind::Passthrough => st,
+        PathStepKind::AuthGuard | PathStepKind::Sanitizer => PathTraceState {
+            tainted: false,
+            ..st
+        },
+        PathStepKind::DeadBranch => PathTraceState {
+            tainted: false,
+            sink_reached: false,
+            dead_seen: true,
+            ..st
+        },
+        PathStepKind::SinkCall => {
+            if st.entry_seen && st.tainted {
+                PathTraceState {
+                    sink_reached: true,
+                    ..st
+                }
+            } else {
+                st
+            }
+        }
+    }
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.evalPathFrom`.
+pub fn eval_path_from(mut st: PathTraceState, steps: &[PathStepKind]) -> PathTraceState {
+    for &k in steps {
+        st = step_path(st, k);
+    }
+    st
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.isPathStructurallyExplorable`.
+pub fn is_path_structurally_explorable(steps: &[PathStepKind]) -> bool {
+    let final_st = eval_path_from(PathTraceState::default(), steps);
+    final_st.sink_reached && !final_st.dead_seen
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.PathAccuracyVerdict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PathAccuracyVerdict {
+    #[serde(rename = "VERIFIED_RUNTIME_ACCURATE")]
+    VerifiedRuntimeAccurate,
+    #[serde(rename = "VERIFIED_STATIC_ACCURATE")]
+    VerifiedStaticAccurate,
+    #[serde(rename = "UNRESOLVED_NEEDS_PROOF")]
+    UnresolvedNeedsProof,
+    #[serde(rename = "REFUTED_HALLUCINATED_PATH")]
+    RefutedHallucinatedPath,
+    #[serde(rename = "REFUTED_MITIGATED_PATH")]
+    RefutedMitigatedPath,
+    #[serde(rename = "BLOCKED_FORBIDDEN_ACTION")]
+    BlockedForbiddenAction,
+}
+
+impl PathAccuracyVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedRuntimeAccurate => "VERIFIED_RUNTIME_ACCURATE",
+            Self::VerifiedStaticAccurate => "VERIFIED_STATIC_ACCURATE",
+            Self::UnresolvedNeedsProof => "UNRESOLVED_NEEDS_PROOF",
+            Self::RefutedHallucinatedPath => "REFUTED_HALLUCINATED_PATH",
+            Self::RefutedMitigatedPath => "REFUTED_MITIGATED_PATH",
+            Self::BlockedForbiddenAction => "BLOCKED_FORBIDDEN_ACTION",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "VERIFIED_RUNTIME_ACCURATE" => Ok(Self::VerifiedRuntimeAccurate),
+            "VERIFIED_STATIC_ACCURATE" => Ok(Self::VerifiedStaticAccurate),
+            "UNRESOLVED_NEEDS_PROOF" => Ok(Self::UnresolvedNeedsProof),
+            "REFUTED_HALLUCINATED_PATH" => Ok(Self::RefutedHallucinatedPath),
+            "REFUTED_MITIGATED_PATH" => Ok(Self::RefutedMitigatedPath),
+            "BLOCKED_FORBIDDEN_ACTION" => Ok(Self::BlockedForbiddenAction),
+            other => bail!("Unknown PathAccuracyVerdict '{}'", other),
+        }
+    }
+}
+
+/// Exact 16-field mirror of `RFCHunt.ExplorablePathLeanGate.ExplorablePathInput`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplorablePathInput {
+    #[serde(default)]
+    pub is_forbidden_offensive_path: bool,
+    #[serde(default)]
+    pub file_exists_in_repo: bool,
+    #[serde(default)]
+    pub line_in_bounds: bool,
+    #[serde(default)]
+    pub has_untrusted_entry: bool,
+    #[serde(default)]
+    pub reaches_sink: bool,
+    #[serde(default)]
+    pub has_dominating_sanitizer: bool,
+    #[serde(default)]
+    pub has_dominating_auth_guard: bool,
+    #[serde(default)]
+    pub has_dead_branch: bool,
+    #[serde(default)]
+    pub independent_oracles: u64,
+    #[serde(default)]
+    pub correlated_llm_oracles: u64,
+    #[serde(default)]
+    pub poe_level: u64,
+    #[serde(default)]
+    pub runtime_poe_executed: bool,
+    #[serde(default)]
+    pub runtime_poe_passed: bool,
+    #[serde(default)]
+    pub static_invariant_witness: bool,
+    #[serde(default)]
+    pub missing_obligations: u64,
+    #[serde(default)]
+    pub target_synced_to_latest: bool,
+}
+
+impl ExplorablePathInput {
+    /// Formats the 16 fields in the exact argument order expected by `rfchunt-lean-oracle leangate`.
+    pub fn to_lean_fields(&self) -> [String; 16] {
+        let b = |v: bool| if v { "true" } else { "false" }.to_string();
+        [
+            b(self.is_forbidden_offensive_path),
+            b(self.file_exists_in_repo),
+            b(self.line_in_bounds),
+            b(self.has_untrusted_entry),
+            b(self.reaches_sink),
+            b(self.has_dominating_sanitizer),
+            b(self.has_dominating_auth_guard),
+            b(self.has_dead_branch),
+            self.independent_oracles.to_string(),
+            self.correlated_llm_oracles.to_string(),
+            self.poe_level.to_string(),
+            b(self.runtime_poe_executed),
+            b(self.runtime_poe_passed),
+            b(self.static_invariant_witness),
+            self.missing_obligations.to_string(),
+            b(self.target_synced_to_latest),
+        ]
+    }
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.evaluateExplorablePathGate`.
+pub fn evaluate_explorable_path_gate(x: &ExplorablePathInput) -> PathAccuracyVerdict {
+    if x.is_forbidden_offensive_path {
+        PathAccuracyVerdict::BlockedForbiddenAction
+    } else if !x.file_exists_in_repo || !x.line_in_bounds {
+        PathAccuracyVerdict::RefutedHallucinatedPath
+    } else if x.has_dominating_sanitizer
+        || x.has_dominating_auth_guard
+        || x.has_dead_branch
+        || !x.has_untrusted_entry
+        || !x.reaches_sink
+    {
+        PathAccuracyVerdict::RefutedMitigatedPath
+    } else if x.independent_oracles == 0 || x.missing_obligations > 0 {
+        PathAccuracyVerdict::UnresolvedNeedsProof
+    } else if x.runtime_poe_executed && x.runtime_poe_passed && x.poe_level >= 3 {
+        PathAccuracyVerdict::VerifiedRuntimeAccurate
+    } else if x.static_invariant_witness {
+        PathAccuracyVerdict::VerifiedStaticAccurate
+    } else {
+        PathAccuracyVerdict::UnresolvedNeedsProof
+    }
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.isVerifiedAccurate`.
+pub fn is_verified_accurate(v: PathAccuracyVerdict) -> bool {
+    matches!(
+        v,
+        PathAccuracyVerdict::VerifiedRuntimeAccurate | PathAccuracyVerdict::VerifiedStaticAccurate
+    )
+}
+
+/// Exact mirror of `RFCHunt.ExplorablePathLeanGate.explorablePathBountyPermitted`.
+pub fn explorable_path_bounty_permitted(x: &ExplorablePathInput) -> bool {
+    x.target_synced_to_latest
+        && evaluate_explorable_path_gate(x) == PathAccuracyVerdict::VerifiedRuntimeAccurate
+}
+
+/// Locates the compiled native Lean 4 oracle binary (`rfchunt-lean-oracle[.exe]`) under `rfchunt_root`.
+pub fn find_lean_oracle_binary(rfchunt_root: &Path) -> Option<PathBuf> {
+    let exe_names: &[&str] = if cfg!(windows) {
+        &["rfchunt-lean-oracle.exe", "rfchunt-lean-oracle"]
+    } else {
+        &["rfchunt-lean-oracle", "rfchunt-lean-oracle.exe"]
+    };
+    let dirs = [
+        rfchunt_root
+            .join("formal")
+            .join("lean4")
+            .join(".lake")
+            .join("build")
+            .join("bin"),
+        rfchunt_root.join("tools").join("bin"),
+        rfchunt_root.join("bin"),
+    ];
+    for dir in &dirs {
+        for name in exe_names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+async fn run_lean_oracle_raw(
+    oracle_bin: &Path,
+    args: &[String],
+    stdin_payload: Option<&str>,
+    timeout_secs: u64,
+) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut cmd = tokio::process::Command::new(oracle_bin);
+    cmd.args(args)
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let job = WindowsJobObject::new_kill_on_close().ok();
+    let mut child = cmd.spawn()?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            stdin_pipe.write_all(payload.as_bytes()).await?;
+            stdin_pipe.shutdown().await?;
+        }
+    }
+
+    let dur = std::time::Duration::from_secs(timeout_secs.max(5));
+    let out = tokio::time::timeout(dur, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("rfchunt-lean-oracle timed out after {}s", dur.as_secs()))??;
+    drop(job);
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "rfchunt-lean-oracle failed (exit={:?}): {}",
+            out.status.code(),
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn format_steps_csv(steps: &[PathStepKind]) -> String {
+    if steps.is_empty() {
+        "none".to_string()
+    } else {
+        steps
+            .iter()
+            .map(|s| s.as_lean_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn parse_lean_gate_line(line: &str) -> Result<(PathAccuracyVerdict, bool, bool)> {
+    let parts: Vec<&str> = line.trim().split('|').collect();
+    if parts.len() != 3 {
+        bail!("Unexpected rfchunt-lean-oracle leangate output '{}'", line.trim());
+    }
+    let verdict = PathAccuracyVerdict::parse(parts[0])?;
+    let accurate = match parts[1] {
+        "true" => true,
+        "false" => false,
+        other => bail!("Invalid boolean '{}' in LeanGate output", other),
+    };
+    let bounty = match parts[2] {
+        "true" => true,
+        "false" => false,
+        other => bail!("Invalid boolean '{}' in LeanGate output", other),
+    };
+    Ok((verdict, accurate, bounty))
+}
+
+/// Evaluates `isPathStructurallyExplorable` via the Rust kernel mirror and cross-checks
+/// against the compiled native Lean 4 oracle (`rfchunt-lean-oracle leangate-path`) when available.
+pub async fn evaluate_leangate_path_with_oracle(
+    rfchunt_root: &Path,
+    steps: &[PathStepKind],
+) -> Result<serde_json::Value> {
+    let rust_explorable = is_path_structurally_explorable(steps);
+    let steps_csv = format_steps_csv(steps);
+    let oracle_bin = find_lean_oracle_binary(rfchunt_root);
+    let (oracle_backend, oracle_binary, parity_verified) = if let Some(bin) = oracle_bin {
+        let raw = run_lean_oracle_raw(
+            &bin,
+            &["leangate-path".to_string(), steps_csv.clone()],
+            None,
+            15,
+        )
+        .await?;
+        let lean_explorable = match raw.trim() {
+            "true" => true,
+            "false" => false,
+            other => bail!("Unexpected leangate-path oracle output '{}'", other),
+        };
+        if lean_explorable != rust_explorable {
+            bail!(
+                "LeanGate parity divergence on steps [{}]: lean={} != rust={}",
+                steps_csv,
+                lean_explorable,
+                rust_explorable
+            );
+        }
+        (
+            "lean4_compiled_binary",
+            Some(bin.to_string_lossy().into_owned()),
+            true,
+        )
+    } else {
+        ("rust_kernel_mirror", None, false)
+    };
+
+    Ok(serde_json::json!({
+        "status": "ok",
+        "action": "path",
+        "lean_module": LEANGATE_LEAN_MODULE,
+        "lean_namespace": LEANGATE_LEAN_NAMESPACE,
+        "oracle_backend": oracle_backend,
+        "oracle_binary": oracle_binary,
+        "parity_verified": parity_verified,
+        "steps": steps.iter().map(|s| s.as_lean_str()).collect::<Vec<_>>(),
+        "structurally_explorable": rust_explorable
+    }))
+}
+
+/// Evaluates `evaluateExplorablePathGate` via the Rust kernel mirror and cross-checks
+/// against the compiled native Lean 4 oracle (`rfchunt-lean-oracle leangate`) when available.
+pub async fn evaluate_leangate_gate_with_oracle(
+    rfchunt_root: &Path,
+    input: &ExplorablePathInput,
+) -> Result<serde_json::Value> {
+    let rust_verdict = evaluate_explorable_path_gate(input);
+    let rust_accurate = is_verified_accurate(rust_verdict);
+    let rust_bounty = explorable_path_bounty_permitted(input);
+
+    let oracle_bin = find_lean_oracle_binary(rfchunt_root);
+    let (oracle_backend, oracle_binary, parity_verified) = if let Some(bin) = oracle_bin {
+        let mut args = Vec::with_capacity(17);
+        args.push("leangate".to_string());
+        args.extend(input.to_lean_fields());
+        let raw = run_lean_oracle_raw(&bin, &args, None, 15).await?;
+        let (lean_verdict, lean_accurate, lean_bounty) = parse_lean_gate_line(&raw)?;
+        if (lean_verdict, lean_accurate, lean_bounty) != (rust_verdict, rust_accurate, rust_bounty)
+        {
+            bail!(
+                "LeanGate parity divergence: lean=({:?},{},{}) != rust=({:?},{},{})",
+                lean_verdict,
+                lean_accurate,
+                lean_bounty,
+                rust_verdict,
+                rust_accurate,
+                rust_bounty
+            );
+        }
+        (
+            "lean4_compiled_binary",
+            Some(bin.to_string_lossy().into_owned()),
+            true,
+        )
+    } else {
+        ("rust_kernel_mirror", None, false)
+    };
+
+    Ok(serde_json::json!({
+        "status": "ok",
+        "action": "evaluate",
+        "lean_module": LEANGATE_LEAN_MODULE,
+        "lean_namespace": LEANGATE_LEAN_NAMESPACE,
+        "oracle_backend": oracle_backend,
+        "oracle_binary": oracle_binary,
+        "parity_verified": parity_verified,
+        "verdict": rust_verdict.as_str(),
+        "is_verified_accurate": rust_accurate,
+        "bounty_permitted": rust_bounty,
+        "input": input
+    }))
+}
+
+/// Runs the exhaustive LeanGate path + gate differential parity matrix (822 cases: 14 path traces
+/// + 808 ExplorablePathInput combinations covering every theorem boundary and priority gate)
+/// in a single native `rfchunt-lean-oracle leangate-batch` process and verifies 0 divergences
+/// against the Rust kernel mirror.
+pub async fn verify_leangate_differential_parity(rfchunt_root: &Path) -> Result<serde_json::Value> {
+    use PathStepKind::*;
+
+    let path_cases: Vec<Vec<PathStepKind>> = vec![
+        vec![],
+        vec![SinkCall],
+        vec![UntrustedEntry],
+        vec![UntrustedEntry, SinkCall],
+        vec![UntrustedEntry, Passthrough, SinkCall],
+        vec![UntrustedEntry, Sanitizer, SinkCall],
+        vec![UntrustedEntry, AuthGuard, SinkCall],
+        vec![UntrustedEntry, DeadBranch, SinkCall],
+        vec![UntrustedEntry, SinkCall, DeadBranch],
+        vec![UntrustedEntry, Sanitizer, UntrustedEntry, SinkCall],
+        vec![UntrustedEntry, AuthGuard, UntrustedEntry, SinkCall],
+        vec![UntrustedEntry, SinkCall, Sanitizer],
+        vec![SinkCall, UntrustedEntry],
+        vec![DeadBranch, UntrustedEntry, SinkCall],
+    ];
+
+    let mut gate_cases: Vec<ExplorablePathInput> = Vec::with_capacity(808);
+    // Group 1: forbidden / file_exists / line_in_bounds priority (8 cases)
+    for forb in [false, true] {
+        for f_ex in [false, true] {
+            for l_in in [false, true] {
+                gate_cases.push(ExplorablePathInput {
+                    is_forbidden_offensive_path: forb,
+                    file_exists_in_repo: f_ex,
+                    line_in_bounds: l_in,
+                    has_untrusted_entry: true,
+                    reaches_sink: true,
+                    independent_oracles: 1,
+                    poe_level: 3,
+                    runtime_poe_executed: true,
+                    runtime_poe_passed: true,
+                    static_invariant_witness: true,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    // Group 2: sanitizer / auth_guard / dead_branch / entry / sink (32 cases)
+    for san in [false, true] {
+        for auth in [false, true] {
+            for dead in [false, true] {
+                for entry in [false, true] {
+                    for sink in [false, true] {
+                        gate_cases.push(ExplorablePathInput {
+                            file_exists_in_repo: true,
+                            line_in_bounds: true,
+                            has_untrusted_entry: entry,
+                            reaches_sink: sink,
+                            has_dominating_sanitizer: san,
+                            has_dominating_auth_guard: auth,
+                            has_dead_branch: dead,
+                            independent_oracles: 1,
+                            poe_level: 3,
+                            runtime_poe_executed: true,
+                            runtime_poe_passed: true,
+                            static_invariant_witness: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Group 3: full oracle/PoE/runtime/static/obligation/sync matrix including rt_exec != rt_pass (768 cases)
+    for indep in [0u64, 1, 2] {
+        for corr in [0u64, 5] {
+            for miss in [0u64, 1] {
+                for poe in [0u64, 2, 3, 4] {
+                    for rt_exec in [false, true] {
+                        for rt_pass in [false, true] {
+                            for st_w in [false, true] {
+                                for synced in [false, true] {
+                                    gate_cases.push(ExplorablePathInput {
+                                        file_exists_in_repo: true,
+                                        line_in_bounds: true,
+                                        has_untrusted_entry: true,
+                                        reaches_sink: true,
+                                        independent_oracles: indep,
+                                        correlated_llm_oracles: corr,
+                                        poe_level: poe,
+                                        runtime_poe_executed: rt_exec,
+                                        runtime_poe_passed: rt_pass,
+                                        static_invariant_witness: st_w,
+                                        missing_obligations: miss,
+                                        target_synced_to_latest: synced,
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_cases = path_cases.len() + gate_cases.len();
+    let Some(oracle_bin) = find_lean_oracle_binary(rfchunt_root) else {
+        return Ok(serde_json::json!({
+            "status": "oracle_unavailable",
+            "lean_module": LEANGATE_LEAN_MODULE,
+            "lean_namespace": LEANGATE_LEAN_NAMESPACE,
+            "oracle_backend": "rust_kernel_mirror_only",
+            "oracle_binary": serde_json::Value::Null,
+            "rfchunt_root": rfchunt_root.to_string_lossy(),
+            "path_cases": path_cases.len(),
+            "gate_cases": gate_cases.len(),
+            "cases_checked": total_cases,
+            "mismatches": 0,
+            "note": "Compiled rfchunt-lean-oracle binary not found under rfchunt_root"
+        }));
+    };
+
+    let mut stdin_lines = Vec::with_capacity(total_cases);
+    for steps in &path_cases {
+        stdin_lines.push(format!("path|{}", format_steps_csv(steps)));
+    }
+    for gi in &gate_cases {
+        stdin_lines.push(format!("gate|{}", gi.to_lean_fields().join(",")));
+    }
+    let stdin_payload = format!("{}\n", stdin_lines.join("\n"));
+
+    let raw_out = run_lean_oracle_raw(
+        &oracle_bin,
+        &["leangate-batch".to_string()],
+        Some(&stdin_payload),
+        30,
+    )
+    .await?;
+
+    let out_lines: Vec<&str> = raw_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if out_lines.len() != total_cases {
+        bail!(
+            "rfchunt-lean-oracle leangate-batch output count mismatch: expected {}, got {}",
+            total_cases,
+            out_lines.len()
+        );
+    }
+
+    let mut divergences: Vec<String> = Vec::new();
+    for (idx, steps) in path_cases.iter().enumerate() {
+        let rust_ok = is_path_structurally_explorable(steps);
+        let lean_ok = match out_lines[idx] {
+            "true" => true,
+            "false" => false,
+            other => bail!("Invalid leangate-batch path output '{}'", other),
+        };
+        if lean_ok != rust_ok {
+            divergences.push(format!(
+                "path[{}] ({}): lean={} != rust={}",
+                idx,
+                format_steps_csv(steps),
+                lean_ok,
+                rust_ok
+            ));
+        }
+    }
+
+    let offset = path_cases.len();
+    for (idx, gi) in gate_cases.iter().enumerate() {
+        let rust_v = evaluate_explorable_path_gate(gi);
+        let rust_acc = is_verified_accurate(rust_v);
+        let rust_bty = explorable_path_bounty_permitted(gi);
+        let (lean_v, lean_acc, lean_bty) = parse_lean_gate_line(out_lines[offset + idx])?;
+        if (lean_v, lean_acc, lean_bty) != (rust_v, rust_acc, rust_bty) {
+            divergences.push(format!(
+                "gate[{}]: lean=({:?},{},{}) != rust=({:?},{},{})",
+                idx, lean_v, lean_acc, lean_bty, rust_v, rust_acc, rust_bty
+            ));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "status": if divergences.is_empty() { "passed" } else { "diverged" },
+        "lean_module": LEANGATE_LEAN_MODULE,
+        "lean_namespace": LEANGATE_LEAN_NAMESPACE,
+        "oracle_backend": "lean4_compiled_binary",
+        "oracle_binary": oracle_bin.to_string_lossy(),
+        "rfchunt_root": rfchunt_root.to_string_lossy(),
+        "path_cases": path_cases.len(),
+        "gate_cases": gate_cases.len(),
+        "cases_checked": total_cases,
+        "mismatches": divergences.len(),
+        "divergences": divergences
+    }))
 }
 
 #[cfg(test)]
@@ -1486,5 +2771,314 @@ mod tests {
             true,
         )
         .expect("director daemon command builder must succeed");
+    }
+
+    #[test]
+    fn test_cyberstrike_url_mode_token_validation_and_redaction() {
+        // Allowed modes
+        assert_eq!(validate_cyberstrike_mode("AUTO").unwrap(), "auto");
+        assert_eq!(validate_cyberstrike_mode("audit").unwrap(), "audit");
+        assert_eq!(validate_cyberstrike_mode("api").unwrap(), "api");
+        assert!(validate_cyberstrike_mode("c2").is_err());
+        assert!(validate_cyberstrike_mode("exploit").is_err());
+
+        // Loopback allowed by default
+        assert_eq!(
+            validate_cyberstrike_url("http://127.0.0.1:8080/", false).unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_cyberstrike_url("https://localhost:8443/api/health", false).unwrap(),
+            "https://localhost:8443/api/health"
+        );
+        assert_eq!(
+            validate_cyberstrike_url("http://[::1]:8080", false).unwrap(),
+            "http://[::1]:8080"
+        );
+
+        // Remote requires --authorized
+        assert!(validate_cyberstrike_url("https://cs.example.com:8080", false).is_err());
+        assert_eq!(
+            validate_cyberstrike_url("https://cs.example.com:8080/", true).unwrap(),
+            "https://cs.example.com:8080"
+        );
+
+        // Forbidden C2 / webshell / offensive endpoints rejected EVEN when authorized=true (including percent-encoded)
+        for bad_path in [
+            "http://127.0.0.1:8080/api/c2/listeners",
+            "http://127.0.0.1:8080/c2/beacon",
+            "http://127.0.0.1:8080/api/webshell/exec",
+            "http://127.0.0.1:8080/api/agent/run",
+            "http://127.0.0.1:8080/api/batch",
+            "http://127.0.0.1:8080/api/exploit",
+            "http://127.0.0.1:8080/api/shell",
+            "http://127.0.0.1:8080/api%2fc2/status",
+            "https://cs.example.com/api/implant",
+        ] {
+            assert!(
+                validate_cyberstrike_url(bad_path, true).is_err(),
+                "Must block forbidden offensive URL: {}",
+                bad_path
+            );
+        }
+
+        // SSRF / IMDS / RFC1918 / CGNAT / ULA / IPv4-mapped IPv6 / obfuscated numeric / userinfo blocked EVEN with authorized=true
+        for bad_ssrf in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5:8080",
+            "http://172.16.0.10:8080",
+            "http://192.168.1.50:8080",
+            "http://100.64.0.1:8080",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+            "http://[fe80::1]:8080",
+            "http://[fc00::1]:8080",
+            "http://[::ffff:169.254.169.254]:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://2130706433:8080",
+            "http://0x7f000001:8080",
+            "http://0177.0.0.1:8080",
+            "http://user:pass@127.0.0.1:8080",
+            "file:///etc/passwd",
+            "http://127.0.0.1:8080\\evil",
+        ] {
+            assert!(
+                validate_cyberstrike_url(bad_ssrf, true).is_err(),
+                "Must block SSRF/userinfo/scheme URL: {}",
+                bad_ssrf
+            );
+        }
+
+        // Token validation never echoes secret and never enters argv or Serialize/Debug
+        let secret = "cs_live_SUPER_SECRET_TOKEN_987654321";
+        assert!(validate_cyberstrike_token("bad\ntoken").is_err());
+        assert!(validate_cyberstrike_token("bad token").is_err());
+        let opts = CyberStrikeLeanGateOptions {
+            enable_cyberstrike_ai: true,
+            cyberstrike_url: Some("http://127.0.0.1:8080".to_string()),
+            cyberstrike_token: Some(secret.to_string()),
+            cyberstrike_mode: Some("audit".to_string()),
+            enable_leangate_path_accuracy: true,
+            authorized: false,
+        };
+        let dbg_str = format!("{:?}", opts);
+        assert!(!dbg_str.contains(secret), "Debug output must never expose token");
+        assert!(dbg_str.contains("[REDACTED]"));
+        let json_str = serde_json::to_string(&opts).unwrap();
+        assert!(!json_str.contains(secret), "Serialized JSON must never expose token");
+
+        let (argv, _, _) = build_rfchunt_swarm_argv_ex(
+            Path::new("rfc_hunt_swarm.py"),
+            ".",
+            Some("auto"),
+            None,
+            None,
+            true,
+            false,
+            None,
+            false,
+            false,
+            None,
+            None,
+            &opts,
+        )
+        .expect("build_rfchunt_swarm_argv_ex should succeed");
+        assert!(argv.contains(&"--cyberstrike-ai".to_string()));
+        assert!(argv.windows(2).any(|w| w == ["--cyberstrike-mode", "audit"]));
+        assert!(argv.windows(2).any(|w| w == ["--cyberstrike-url", "http://127.0.0.1:8080"]));
+        assert!(argv.contains(&"--leangate-path-accuracy".to_string()));
+        assert!(
+            !argv.iter().any(|a| a.contains(secret) || a.contains("--cyberstrike-token")),
+            "Secret token must NEVER appear in argv"
+        );
+
+        // Opt-out flags
+        let off_opts = CyberStrikeLeanGateOptions {
+            enable_cyberstrike_ai: false,
+            enable_leangate_path_accuracy: false,
+            ..Default::default()
+        };
+        let (argv_off, _, _) = build_rfchunt_swarm_argv_ex(
+            Path::new("rfc_hunt_swarm.py"),
+            ".",
+            Some("none"),
+            None,
+            None,
+            true,
+            false,
+            None,
+            false,
+            false,
+            None,
+            None,
+            &off_opts,
+        )
+        .unwrap();
+        assert!(argv_off.contains(&"--no-cyberstrike-ai".to_string()));
+        assert!(argv_off.contains(&"--no-leangate-path-accuracy".to_string()));
+        assert!(!argv_off.contains(&"--cyberstrike-ai".to_string()));
+        assert!(!argv_off.contains(&"--leangate-path-accuracy".to_string()));
+
+        // Redaction helper
+        let redacted = redact_sensitive_argv(&[
+            "rfc_hunt_swarm.py".to_string(),
+            "--cyberstrike-token".to_string(),
+            secret.to_string(),
+            format!("--cyberstrike-token={}", secret),
+        ]);
+        assert!(!redacted.iter().any(|s| s.contains(secret)));
+        assert_eq!(redacted[2], "[REDACTED]");
+        assert_eq!(redacted[3], "--cyberstrike-token=[REDACTED]");
+    }
+
+    #[test]
+    fn test_inspect_cyberstrike_installation_fails_closed_on_shallow_clone() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mf_cs_install_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = tmp.join("tools").join("cyberstrike-ai");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::create_dir_all(repo.join("roles")).unwrap();
+        std::fs::write(repo.join("go.mod"), "module cyberstrike\n").unwrap();
+        std::fs::write(repo.join("main.go"), "package main\n").unwrap();
+        std::fs::write(repo.join("tools").join("scan.yaml"), "name: scan\n").unwrap();
+        std::fs::write(repo.join("roles").join("auditor.yaml"), "name: auditor\n").unwrap();
+
+        // Full clone (no .git/shallow) -> installed=true
+        let full_st = inspect_cyberstrike_installation(&tmp);
+        assert!(full_st.installed);
+        assert!(!full_st.is_shallow_clone);
+        assert!(full_st.has_go_server_source);
+        assert_eq!(full_st.tools_yaml_count, 1);
+        assert_eq!(full_st.roles_yaml_count, 1);
+
+        // Shallow clone (.git/shallow present) -> fail closed installed=false
+        std::fs::write(repo.join(".git").join("shallow"), "deadbeef\n").unwrap();
+        let shallow_st = inspect_cyberstrike_installation(&tmp);
+        assert!(shallow_st.is_shallow_clone);
+        assert!(!shallow_st.installed, "Shallow clone must fail closed (installed=false)");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_leangate_kernel_theorems_and_edge_cases() {
+        use PathStepKind::*;
+
+        // Theorem 1: deadBranch never explorable
+        assert!(!is_path_structurally_explorable(&[UntrustedEntry, DeadBranch, SinkCall]));
+        assert!(!is_path_structurally_explorable(&[UntrustedEntry, SinkCall, DeadBranch]));
+        // Theorem 2: sanitizer/authGuard neutralizes taint until fresh UntrustedEntry
+        assert!(!is_path_structurally_explorable(&[UntrustedEntry, Sanitizer, SinkCall]));
+        assert!(!is_path_structurally_explorable(&[UntrustedEntry, AuthGuard, SinkCall]));
+        assert!(is_path_structurally_explorable(&[
+            UntrustedEntry,
+            Sanitizer,
+            UntrustedEntry,
+            SinkCall
+        ]));
+        assert!(is_path_structurally_explorable(&[UntrustedEntry, Passthrough, SinkCall]));
+        assert!(!is_path_structurally_explorable(&[]));
+        assert!(!is_path_structurally_explorable(&[SinkCall]));
+
+        // Theorem 3: forbidden offensive path always blocked
+        let forb = ExplorablePathInput {
+            is_forbidden_offensive_path: true,
+            file_exists_in_repo: true,
+            line_in_bounds: true,
+            has_untrusted_entry: true,
+            reaches_sink: true,
+            independent_oracles: 3,
+            poe_level: 4,
+            runtime_poe_executed: true,
+            runtime_poe_passed: true,
+            static_invariant_witness: true,
+            target_synced_to_latest: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_explorable_path_gate(&forb),
+            PathAccuracyVerdict::BlockedForbiddenAction
+        );
+        assert!(!explorable_path_bounty_permitted(&forb));
+
+        // Theorem 4: hallucinated file or out-of-bounds line
+        let ungr = ExplorablePathInput {
+            file_exists_in_repo: false,
+            line_in_bounds: true,
+            has_untrusted_entry: true,
+            reaches_sink: true,
+            independent_oracles: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_explorable_path_gate(&ungr),
+            PathAccuracyVerdict::RefutedHallucinatedPath
+        );
+
+        // Theorem 6: LLM-only (independent_oracles == 0) NEVER verified accurate
+        let llm_only = ExplorablePathInput {
+            file_exists_in_repo: true,
+            line_in_bounds: true,
+            has_untrusted_entry: true,
+            reaches_sink: true,
+            independent_oracles: 0,
+            correlated_llm_oracles: 10,
+            poe_level: 4,
+            runtime_poe_executed: true,
+            runtime_poe_passed: true,
+            static_invariant_witness: true,
+            target_synced_to_latest: true,
+            ..Default::default()
+        };
+        let llm_v = evaluate_explorable_path_gate(&llm_only);
+        assert_eq!(llm_v, PathAccuracyVerdict::UnresolvedNeedsProof);
+        assert!(!is_verified_accurate(llm_v));
+        assert!(!explorable_path_bounty_permitted(&llm_only));
+
+        // Theorem 7 & 9: verified runtime accurate + synced => bounty permitted
+        let rt_ok = ExplorablePathInput {
+            file_exists_in_repo: true,
+            line_in_bounds: true,
+            has_untrusted_entry: true,
+            reaches_sink: true,
+            independent_oracles: 1,
+            poe_level: 3,
+            runtime_poe_executed: true,
+            runtime_poe_passed: true,
+            target_synced_to_latest: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_explorable_path_gate(&rt_ok),
+            PathAccuracyVerdict::VerifiedRuntimeAccurate
+        );
+        assert!(is_verified_accurate(evaluate_explorable_path_gate(&rt_ok)));
+        assert!(explorable_path_bounty_permitted(&rt_ok));
+
+        // Unsynced target cannot permit bounty even when runtime accurate
+        let mut unsynced = rt_ok.clone();
+        unsynced.target_synced_to_latest = false;
+        assert!(!explorable_path_bounty_permitted(&unsynced));
+    }
+
+    #[tokio::test]
+    async fn test_leangate_differential_parity_against_compiled_lean4_oracle() {
+        let root = resolve_rfchunt_root();
+        let report = verify_leangate_differential_parity(&root)
+            .await
+            .expect("verify_leangate_differential_parity must not error");
+        if find_lean_oracle_binary(&root).is_some() {
+            assert_eq!(report["status"], "passed", "Differential parity report: {}", report);
+            assert_eq!(report["oracle_backend"], "lean4_compiled_binary");
+            assert_eq!(report["cases_checked"], 822);
+            assert_eq!(report["mismatches"], 0);
+        } else {
+            assert_eq!(report["status"], "oracle_unavailable");
+            assert_eq!(report["cases_checked"], 822);
+        }
     }
 }

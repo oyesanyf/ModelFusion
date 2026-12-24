@@ -193,6 +193,8 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'createChatParticipant("hugos.formal"' in content
         and 'createChatParticipant("hugos.help"' in content
         and 'runFormalChatCommandAsync' in content
+        and 'runCyberStrikeAuditAsync' in content
+        and 'runLeanGateVerifyAsync' in content
         and 'monorepoDiffFirst' in content
         and 'monorepoFullTreeFallback' in content
         and 'director_log_router.js' in content
@@ -530,6 +532,46 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: \"autoprovision\", status: res.status }} }};\n"
         f"                }}\n"
+        f"                if (cmd === \"cyberstrike\" || (participantRole === \"rfchunt\" && /^\\/?cyberstrike\\b/i.test(prompt))) {{\n"
+        f"                  if (_logRouter) _logRouter.showChannel(\"rfchunt\", true);\n"
+        f"                  const wsFolders = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                  const defaultTarget = (wsFolders[0] && wsFolders[0].uri && wsFolders[0].uri.fsPath) || process.cwd();\n"
+        f"                  const csAction = /\\bstatus\\b/i.test(prompt) ? \"status\" : \"audit\";\n"
+        f"                  const csModeM = prompt.match(/--(?:cyberstrike-mode|mode)(?:=|\\s+)([a-zA-Z]+)/i);\n"
+        f"                  const csUrlM = prompt.match(/--(?:cyberstrike-url|url)(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const csTokM = prompt.match(/--(?:cyberstrike-token|token)(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const cleanedCs = prompt\n"
+        f"                    .replace(/^\\/?cyberstrike\\b/i, \"\")\n"
+        f"                    .replace(/--(?:cyberstrike-mode|mode|cyberstrike-url|url|cyberstrike-token|token)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
+        f"                    .replace(/--(?:dry-run|authorized|no-leangate-path-accuracy|leangate-path-accuracy|status)\\b/gi, \"\")\n"
+        f"                    .trim();\n"
+        f"                  const csTarget = cleanedCs.split(/\\s+/).find((t) => t && !t.startsWith(\"-\") && t.toLowerCase() !== \"status\") || defaultTarget;\n"
+        f"                  stream.progress(csAction === \"status\" ? \"Checking CyberStrikeAI full-clone status...\" : `Running defensive read-only CyberStrikeAI audit on ${{csTarget}}...`);\n"
+        f"                  const res = await _bridge.runCyberStrikeAuditAsync({{\n"
+        f"                    action: csAction,\n"
+        f"                    target: csTarget,\n"
+        f"                    mode: csModeM ? csModeM[1] : \"audit\",\n"
+        f"                    cyberStrikeUrl: csUrlM ? csUrlM[1] : undefined,\n"
+        f"                    cyberStrikeToken: csTokM ? csTokM[1] : undefined,\n"
+        f"                    authorized: /--authorized\\b/i.test(prompt),\n"
+        f"                    enableLeanGate: !/--no-leangate-path-accuracy\\b/i.test(prompt),\n"
+        f"                    dryRun: /--dry-run\\b/i.test(prompt),\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: \"cyberstrike\", status: res.status }} }};\n"
+        f"                }}\n"
+        f"                if (cmd === \"leangate\" || (participantRole === \"rfchunt\" && /^\\/?leangate\\b/i.test(prompt))) {{\n"
+        f"                  if (_logRouter) _logRouter.showChannel(\"rfchunt\", true);\n"
+        f"                  const stepsM = prompt.match(/--steps(?:=|\\s+)([^\\s]+)/i) || prompt.match(/\\bpath\\s+([^\\s]+)/i);\n"
+        f"                  const lgAction = stepsM ? \"path\" : \"verify\";\n"
+        f"                  stream.progress(lgAction === \"path\" ? \"Checking LeanGate path explorability via compiled Lean 4 oracle...\" : \"Running LeanGate differential parity verification...\");\n"
+        f"                  const res = await _bridge.runLeanGateVerifyAsync({{\n"
+        f"                    action: lgAction,\n"
+        f"                    steps: stepsM ? stepsM[1] : undefined,\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: \"leangate\", status: res.status }} }};\n"
+        f"                }}\n"
         f"                if (\n"
         f"                  cmd === \"rfchunt-all\" ||\n"
         f"                  cmd === \"rfchunt-ensemble\" ||\n"
@@ -542,11 +584,15 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const proxyM = prompt.match(/--proxy(?:=|\\s+)([^\\s]+)/i);\n"
         f"                  const progM = prompt.match(/--program(?:=|\\s+)([A-Za-z0-9_-]{{1,64}})/i);\n"
         f"                  const outM = prompt.match(/--output-dir(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const csModeM = prompt.match(/--cyberstrike-mode(?:=|\\s+)([a-zA-Z]+)/i);\n"
+        f"                  const csUrlM = prompt.match(/--cyberstrike-url(?:=|\\s+)([^\\s]+)/i);\n"
+        f"                  const csTokM = prompt.match(/--cyberstrike-token(?:=|\\s+)([^\\s]+)/i);\n"
         f"                  const cleanedTokens = prompt\n"
         f"                    .replace(/--proxy(?:=|\\s+)[^\\s]+/gi, \"\")\n"
         f"                    .replace(/--program(?:=|\\s+)[A-Za-z0-9_-]+/gi, \"\")\n"
         f"                    .replace(/--output-dir(?:=|\\s+)[^\\s]+/gi, \"\")\n"
-        f"                    .replace(/--(?:all|ensemble|dry-run|embedded|no-llm|stride)\\b/gi, \"\")\n"
+        f"                    .replace(/--cyberstrike-(?:mode|url|token)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
+        f"                    .replace(/--(?:all|ensemble|dry-run|embedded|no-llm|stride|authorized|cyberstrike-ai|enable-cyberstrike-ai|no-cyberstrike-ai|leangate-path-accuracy|no-leangate-path-accuracy)\\b/gi, \"\")\n"
         f"                    .trim();\n"
         f"                  const targetToken = cleanedTokens.split(/\\s+/).find((t) => t && !t.startsWith(\"-\")) || defaultTarget;\n"
         f"                  stream.progress(`Running RFCHunt --all --ensemble --proxy on ${{targetToken}}...`);\n"
@@ -559,6 +605,12 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    embedded: /--embedded\\b/i.test(prompt),\n"
         f"                    noLlm: /--no-llm\\b/i.test(prompt),\n"
         f"                    stride: /--stride\\b/i.test(prompt),\n"
+        f"                    authorized: /--authorized\\b/i.test(prompt),\n"
+        f"                    enableCyberStrikeAi: !/--no-cyberstrike-ai\\b/i.test(prompt),\n"
+        f"                    cyberStrikeMode: csModeM ? csModeM[1] : undefined,\n"
+        f"                    cyberStrikeUrl: csUrlM ? csUrlM[1] : undefined,\n"
+        f"                    cyberStrikeToken: csTokM ? csTokM[1] : undefined,\n"
+        f"                    enableLeanGatePathAccuracy: !/--no-leangate-path-accuracy\\b/i.test(prompt),\n"
         f"                  }});\n"
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: cmd || \"rfchunt-ensemble\", status: res.status }} }};\n"
@@ -845,6 +897,8 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "api", "description": "Query HackerOne Hacker API v1 (balance, notifications, needs_action_reports, hacktivity, scope_exclusions, report_intents, etc.)"},
         {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
         {"name": "save-portal-drafts", "description": "Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
+        {"name": "cyberstrike", "description": "Run defensive read-only CyberStrikeAI config/recipe auditor or inspect full-clone status (zero C2/webshell)"},
+        {"name": "leangate", "description": "Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle (ExplorablePathAccuracyInvariants.lean)"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
 
@@ -1022,6 +1076,8 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
         {"name": "save-portal-drafts", "description": "Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
         {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
+        {"name": "cyberstrike", "description": "Run defensive read-only CyberStrikeAI auditor or inspect full-clone status (zero C2/webshell)"},
+        {"name": "leangate", "description": "Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
     for p in participants:
