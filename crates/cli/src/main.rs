@@ -7289,13 +7289,20 @@ async fn forward_to_live_director_control(
 }
 
 pub async fn get_rfchunt_director_status() -> std::result::Result<serde_json::Value, (u16, String)> {
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let email_rules_snapshot =
+        gmail_sync::build_email_rules_status_summary(&rfchunt_root, chrono::Utc::now());
+
     if let Some(lock) = read_live_director_lock() {
-        if let Ok(live) = forward_to_live_director_control(
+        if let Ok(mut live) = forward_to_live_director_control(
             &lock,
             &serde_json::json!({"action": "status"}),
         )
         .await
         {
+            if let Some(obj) = live.as_object_mut() {
+                obj.insert("email_rules_snapshot".to_string(), email_rules_snapshot);
+            }
             return Ok(live);
         }
     }
@@ -7306,6 +7313,7 @@ pub async fn get_rfchunt_director_status() -> std::result::Result<serde_json::Va
             if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(obj) = parsed.as_object_mut() {
                     obj.entry("daemon_running").or_insert(serde_json::Value::Bool(false));
+                    obj.insert("email_rules_snapshot".to_string(), email_rules_snapshot);
                 }
                 return Ok(parsed);
             }
@@ -7318,7 +7326,8 @@ pub async fn get_rfchunt_director_status() -> std::result::Result<serde_json::Va
         "loop_state": "idle",
         "cycle_number": 0,
         "state_path": state_path.to_string_lossy(),
-        "log_stream": "/api/rfchunt/logs/stream?channel=director"
+        "log_stream": "/api/rfchunt/logs/stream?channel=director",
+        "email_rules_snapshot": email_rules_snapshot
     }))
 }
 
@@ -7346,6 +7355,19 @@ pub async fn run_rfchunt_director_action_ex(
         .and_then(|v| v.as_str())
         .unwrap_or("run_once")
         .to_string();
+
+    if matches!(action.as_str(), "start_247" | "run_once") {
+        if let Some(program_spec) = normalized.get("program").and_then(|v| v.as_str()) {
+            let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+            if let Err(freeze_err) = gmail_sync::check_program_testing_freeze_in_root(
+                &rfchunt_root,
+                program_spec,
+                chrono::Utc::now(),
+            ) {
+                return Err((409, freeze_err));
+            }
+        }
+    }
 
     if detached_cli
         && matches!(
