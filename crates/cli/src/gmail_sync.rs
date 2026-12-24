@@ -143,8 +143,10 @@ impl RfchuntEmailRulesSnapshot {
                 continue;
             }
             let handle_matches = fh == needle
-                || needle.starts_with(&format!("{}_", fh))
-                || needle.starts_with(&format!("{}-", fh));
+                || needle
+                    .strip_prefix(fh.as_str())
+                    .and_then(|rest| rest.as_bytes().first().copied())
+                    .is_some_and(|b| b == b'_' || b == b'-');
             if handle_matches && frz.is_active_at(now) {
                 return true;
             }
@@ -178,17 +180,28 @@ impl RfchuntEmailRulesSnapshot {
 pub fn load_rfchunt_email_rules_snapshot(
     rfchunt_root: &Path,
 ) -> Result<Option<RfchuntEmailRulesSnapshot>, String> {
-    let rules_path = rfchunt_root
+    let canon_root = std::fs::canonicalize(rfchunt_root)
+        .unwrap_or_else(|_| rfchunt_root.to_path_buf());
+    let rules_path = canon_root
         .join("reports")
         .join("rl_calibration")
         .join("hackerone_email_rules.json");
     if !rules_path.is_file() {
         return Ok(None);
     }
-    let raw = std::fs::read_to_string(&rules_path)
-        .map_err(|e| format!("Failed reading '{}': {}", rules_path.display(), e))?;
+    let canon_rules = std::fs::canonicalize(&rules_path)
+        .map_err(|e| format!("Failed canonicalizing '{}': {}", rules_path.display(), e))?;
+    if !canon_rules.starts_with(&canon_root) {
+        return Err(format!(
+            "Refused reading '{}' outside canonical RFCHunt root '{}'",
+            canon_rules.display(),
+            canon_root.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(&canon_rules)
+        .map_err(|e| format!("Failed reading '{}': {}", canon_rules.display(), e))?;
     let parsed: RfchuntEmailRulesSnapshot = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid JSON in '{}': {}", rules_path.display(), e))?;
+        .map_err(|e| format!("Invalid JSON in '{}': {}", canon_rules.display(), e))?;
     Ok(Some(parsed))
 }
 
@@ -200,7 +213,9 @@ pub fn check_program_testing_freeze_in_root(
     program_spec: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    let Some(snap) = load_rfchunt_email_rules_snapshot(rfchunt_root).ok().flatten() else {
+    let canon_root = std::fs::canonicalize(rfchunt_root)
+        .unwrap_or_else(|_| rfchunt_root.to_path_buf());
+    let Some(snap) = load_rfchunt_email_rules_snapshot(&canon_root).ok().flatten() else {
         return Ok(());
     };
     let mut blocked: Vec<String> = Vec::new();
@@ -1427,7 +1442,7 @@ mod tests {
         let cf_delta = parse_message_into_delta_with_body(
             "1a2a8fe1764e89c4",
             "\"cloudflare_security (via HackerOne)\" <no-reply@hackerone.com>",
-            "[cloudflare] #4337681: Path Traversal in mcp-server-cloudflare",
+            "[cloudflare] #4337681: Outbound Path Rewrite in mcp-server-cloudflare",
             "Thu, 24 Dec 2026 16:59:13 +0000",
             "Thank you for the detailed report and offline tests.",
             &extracted,
