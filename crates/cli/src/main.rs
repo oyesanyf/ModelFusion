@@ -6172,11 +6172,13 @@ pub async fn run_rfchunt_autoprovision_action(
         ));
     }
 
-    let lock_guard = match modelfusion_core::rfchunt_bridge::acquire_autoprovision_lock(
-        &rfchunt_root,
-        "server",
-    ) {
-        Ok(Some(g)) => g,
+    // Pre-check lock & recover stale dead-PID locks, then immediately release BEFORE spawning
+    // autoprovision.py so the child atomically acquires tools/.autoprovision.lock with its own PID
+    // (holding the lock in the parent causes autoprovision.py to see the live parent PID and exit immediately).
+    match modelfusion_core::rfchunt_bridge::acquire_autoprovision_lock(&rfchunt_root, "server") {
+        Ok(Some(lock_guard)) => {
+            drop(lock_guard);
+        }
         Ok(None) => {
             get_rfchunt_log_broadcaster().publish(
                 "provision",
@@ -6199,13 +6201,9 @@ pub async fn run_rfchunt_autoprovision_action(
                 format!("Failed to acquire atomic tools/.autoprovision.lock: {}", e),
             ));
         }
-    };
+    }
 
-    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
-        r"C:\Python314\python.exe".to_string()
-    } else {
-        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
-    };
+    let py = modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root);
 
     let mut cmd = modelfusion_core::rfchunt_bridge::build_autoprovision_command(
         &rfchunt_root,
@@ -6262,22 +6260,23 @@ pub async fn run_rfchunt_autoprovision_action(
         lines_buf.join("\n")
     });
 
-    let mut hb_interval = tokio::time::interval(std::time::Duration::from_secs(10));
-    let status = loop {
-        tokio::select! {
-            res = child.wait() => {
-                break res.map_err(|e| (500, format!("autoprovision.py wait failed: {}", e)))?;
-            }
-            _ = hb_interval.tick() => {
-                let _ = lock_guard.refresh_heartbeat();
-            }
-        }
-    };
-    drop(lock_guard);
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| (500, format!("autoprovision.py wait failed: {}", e)))?;
     drop(job);
 
     let stdout_str = stdout_task.await.unwrap_or_default();
     let stderr_str = stderr_task.await.unwrap_or_default();
+
+    let child_already_running = stdout_str.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with('{')
+            && serde_json::from_str::<serde_json::Value>(t)
+                .ok()
+                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "already_running"))
+                .unwrap_or(false)
+    });
 
     let report_path = rfchunt_root.join("tools").join("provision_report.json");
     let report = std::fs::read_to_string(&report_path)
@@ -6292,8 +6291,16 @@ pub async fn run_rfchunt_autoprovision_action(
     let leangate_oracle = modelfusion_core::rfchunt_bridge::find_lean_oracle_binary(&rfchunt_root)
         .map(|p| p.to_string_lossy().into_owned());
 
+    let overall_status = if child_already_running {
+        "already_running"
+    } else if status.success() {
+        "ok"
+    } else {
+        "error"
+    };
+
     Ok(serde_json::json!({
-        "status": if status.success() { "ok" } else { "error" },
+        "status": overall_status,
         "exit_code": status.code().unwrap_or(-1),
         "rfchunt_root": rfchunt_root.to_string_lossy(),
         "script": script.to_string_lossy(),
@@ -6398,11 +6405,7 @@ pub async fn run_rfchunt_ensemble_audit_action_ex(
 
     let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
     let script = rfchunt_root.join("rfc_hunt_swarm.py");
-    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
-        r"C:\Python314\python.exe".to_string()
-    } else {
-        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
-    };
+    let py = modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root);
 
     let (mut cmd, argv, target_clean, proxy_clean) =
         modelfusion_core::rfchunt_bridge::build_rfchunt_swarm_command_ex(
@@ -6505,8 +6508,8 @@ pub async fn run_rfchunt_ensemble_audit_action_ex(
         "cyberstrike_url": cs_opts.cyberstrike_url,
         "cyberstrike_token_configured": cs_opts.cyberstrike_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
         "leangate_path_accuracy": cs_opts.enable_leangate_path_accuracy,
-        "stdout_tail": stdout_tail,
-        "stderr_tail": stderr_tail
+        "stdout_tail": modelfusion_core::rfchunt_bridge::redact_secret_from_text(&stdout_tail, cs_opts.cyberstrike_token.as_deref()),
+        "stderr_tail": modelfusion_core::rfchunt_bridge::redact_secret_from_text(&stderr_tail, cs_opts.cyberstrike_token.as_deref())
     }))
 }
 
@@ -6617,11 +6620,7 @@ pub async fn run_rfchunt_cyberstrike_audit_action(
         ));
     }
 
-    let py = if std::path::Path::new(r"C:\Python314\python.exe").is_file() {
-        r"C:\Python314\python.exe".to_string()
-    } else {
-        modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root)
-    };
+    let py = modelfusion_core::rfchunt_bridge::resolve_rfchunt_python(&rfchunt_root);
 
     let py_snippet = concat!(
         "import json, os\n",
@@ -6694,8 +6693,14 @@ pub async fn run_rfchunt_cyberstrike_audit_action(
         .map_err(|e| (500, format!("CyberStrikeAI bridge execution failed: {}", e)))?;
     drop(job);
 
-    let stdout_str = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr_str = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout_str = modelfusion_core::rfchunt_bridge::redact_secret_from_text(
+        &String::from_utf8_lossy(&out.stdout),
+        clean_token.as_deref(),
+    );
+    let stderr_str = modelfusion_core::rfchunt_bridge::redact_secret_from_text(
+        &String::from_utf8_lossy(&out.stderr),
+        clean_token.as_deref(),
+    );
     let parsed = stdout_str
         .lines()
         .rev()
@@ -9310,6 +9315,21 @@ where
                 } else if tok == "--authorized" {
                     normalized.push("--rfchunt-authorized".to_string());
                     i += 1;
+                } else if (tok == "--folder" || tok == "--repo" || tok == "--dir" || tok == "--target") && i + 1 < args.len() {
+                    normalized.push("--rfchunt-target".to_string());
+                    normalized.push(args[i + 1].clone());
+                    target_set = true;
+                    i += 2;
+                } else if let Some(v) = tok
+                    .strip_prefix("--folder=")
+                    .or_else(|| tok.strip_prefix("--repo="))
+                    .or_else(|| tok.strip_prefix("--dir="))
+                    .or_else(|| tok.strip_prefix("--target="))
+                {
+                    normalized.push("--rfchunt-target".to_string());
+                    normalized.push(v.to_string());
+                    target_set = true;
+                    i += 1;
                 } else if tok.starts_with('-') {
                     normalized.push(args[i].clone());
                     i += 1;
@@ -9334,7 +9354,7 @@ where
             while i < args.len() {
                 let tok = args[i].as_str();
                 let low = tok.trim_start_matches('/').to_ascii_lowercase();
-                if low == "status" || tok == "--status" {
+                if tok == "--status" || (i == 2 && !target_set && low == "status") {
                     is_status = true;
                     i += 1;
                 } else if (tok == "--mode" || tok == "--cyberstrike-mode") && i + 1 < args.len() {
@@ -9361,12 +9381,17 @@ where
                     rest.push("--cyberstrike-token".to_string());
                     rest.push(v.to_string());
                     i += 1;
-                } else if tok == "--target" && i + 1 < args.len() {
+                } else if (tok == "--target" || tok == "--folder" || tok == "--repo" || tok == "--dir") && i + 1 < args.len() {
                     rest.push("--rfchunt-target".to_string());
                     rest.push(args[i + 1].clone());
                     target_set = true;
                     i += 2;
-                } else if let Some(v) = tok.strip_prefix("--target=") {
+                } else if let Some(v) = tok
+                    .strip_prefix("--target=")
+                    .or_else(|| tok.strip_prefix("--folder="))
+                    .or_else(|| tok.strip_prefix("--repo="))
+                    .or_else(|| tok.strip_prefix("--dir="))
+                {
                     rest.push("--rfchunt-target".to_string());
                     rest.push(v.to_string());
                     target_set = true;
@@ -11486,6 +11511,9 @@ async fn run(args: Args) -> Result<()> {
         {
             Ok(val) => {
                 println!("{}", serde_json::to_string_pretty(&val)?);
+                if val.get("status").and_then(|v| v.as_str()) == Some("error") {
+                    anyhow::bail!("RFCHunt autoprovision exited with error (exit_code={})", val["exit_code"]);
+                }
                 return Ok(());
             }
             Err((code, msg)) => {
@@ -11518,6 +11546,9 @@ async fn run(args: Args) -> Result<()> {
         {
             Ok(val) => {
                 println!("{}", serde_json::to_string_pretty(&val)?);
+                if val.get("status").and_then(|v| v.as_str()) == Some("error") {
+                    anyhow::bail!("CyberStrikeAI defensive action exited with error (exit_code={})", val["exit_code"]);
+                }
                 return Ok(());
             }
             Err((code, msg)) => {
@@ -11540,6 +11571,11 @@ async fn run(args: Args) -> Result<()> {
         match run_rfchunt_leangate_action(action, steps_opt, eval_val.as_ref()).await {
             Ok(val) => {
                 println!("{}", serde_json::to_string_pretty(&val)?);
+                let st = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let parity_bad = val.get("parity_verified").and_then(|v| v.as_bool()) == Some(false);
+                if st == "error" || st == "diverged" || st == "oracle_unavailable" || parity_bad {
+                    anyhow::bail!("LeanGate verification failed closed (status='{}', parity_verified={})", st, !parity_bad);
+                }
                 return Ok(());
             }
             Err((code, msg)) => {
@@ -21582,10 +21618,12 @@ public class ShortcutHelper {
                         .unwrap_or(true),
                     cyberstrike_url: request_json
                         .get("cyberstrike_url")
+                        .or_else(|| request_json.get("api_url"))
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
                     cyberstrike_token: request_json
                         .get("cyberstrike_token")
+                        .or_else(|| request_json.get("api_token"))
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
                     cyberstrike_mode: request_json
@@ -28300,8 +28338,16 @@ async fn run_mcp_server(handler: ComprehensiveTaskHandler) -> Result<()> {
                     let quorum = arguments["quorum"].as_u64().map(|q| q as u32);
                     let cs_opts = modelfusion_core::rfchunt_bridge::CyberStrikeLeanGateOptions {
                         enable_cyberstrike_ai: arguments["enable_cyberstrike_ai"].as_bool().unwrap_or(true),
-                        cyberstrike_url: arguments["cyberstrike_url"].as_str().map(|s| s.to_string()),
-                        cyberstrike_token: arguments["cyberstrike_token"].as_str().map(|s| s.to_string()),
+                        cyberstrike_url: arguments
+                            .get("cyberstrike_url")
+                            .or_else(|| arguments.get("api_url"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        cyberstrike_token: arguments
+                            .get("cyberstrike_token")
+                            .or_else(|| arguments.get("api_token"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
                         cyberstrike_mode: arguments["cyberstrike_mode"].as_str().map(|s| s.to_string()),
                         enable_leangate_path_accuracy: arguments["enable_leangate_path_accuracy"].as_bool().unwrap_or(true),
                         authorized: arguments["authorized"].as_bool().unwrap_or(false),
@@ -28430,17 +28476,24 @@ async fn run_mcp_server(handler: ComprehensiveTaskHandler) -> Result<()> {
                 }
             };
 
+            let is_mcp_tool_error = result_text.starts_with("Error: ");
+            let mut mcp_result_obj = serde_json::json!({
+                "content": [
+                    {
+                        "type": "text",
+                        "text": result_text
+                    }
+                ]
+            });
+            if is_mcp_tool_error {
+                if let Some(obj) = mcp_result_obj.as_object_mut() {
+                    obj.insert("isError".to_string(), serde_json::json!(true));
+                }
+            }
             let response = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": result_text
-                        }
-                    ]
-                }
+                "result": mcp_result_obj
             });
             let response_str = serde_json::to_string(&response)? + "\n";
             stdout.write_all(response_str.as_bytes()).await?;
@@ -32753,6 +32806,31 @@ public class Pr {
         assert!(p_cs_aud.windows(2).any(|w| w == ["--cyberstrike-mode", "audit"]));
         assert!(p_cs_aud.contains(&"--rfchunt-dry-run".to_string()));
 
+        // Regression: --folder / --repo must consume their path value without dangling flags
+        let p_cs_folder = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "cyberstrike".to_string(),
+            "--folder".to_string(),
+            "./target_dir".to_string(),
+            "--dry-run".to_string(),
+        ]);
+        assert_eq!(p_cs_folder[1], "--cyberstrike-ai");
+        assert!(p_cs_folder.windows(2).any(|w| w == ["--rfchunt-target", "./target_dir"]));
+        assert!(!p_cs_folder.contains(&"--folder".to_string()));
+
+        let p_ens_folder = super::preprocess_cli_args(vec![
+            "cliide.exe".to_string(),
+            "@agent".to_string(),
+            "rfchunt-all".to_string(),
+            "--folder".to_string(),
+            "./target_dir".to_string(),
+            "--dry-run".to_string(),
+        ]);
+        assert_eq!(p_ens_folder[1], "--rfchunt-ensemble");
+        assert!(p_ens_folder.windows(2).any(|w| w == ["--rfchunt-target", "./target_dir"]));
+        assert!(!p_ens_folder.contains(&"--folder".to_string()));
+
         let p_lg_v = super::preprocess_cli_args(vec![
             "cliide.exe".to_string(),
             "@agent".to_string(),
@@ -32792,15 +32870,27 @@ public class Pr {
 
         // 4. Defensive fail-closed checks on run_rfchunt_cyberstrike_audit_action (C2/SSRF blocked, token never echoed)
         let secret_tok = "cs_test_secret_token_DO_NOT_LEAK_42";
-        assert_eq!(
-            super::run_rfchunt_cyberstrike_audit_action(
-                "audit", ".", "audit", Some("http://127.0.0.1:8080/api/c2/beacon"), Some(secret_tok), true, true, true
-            )
-            .await
-            .unwrap_err()
-            .0,
-            400
-        );
+        for bad_url in [
+            "http://127.0.0.1:8080/api/c2/beacon",
+            "http://127.0.0.1:8080/api%252fc2/listeners",
+            "http://127.0.0.1:8080/api//agent",
+            "http://127.0.0.1:8080/api/health/../c2",
+            "http://metadata.google.internal./",
+            "http://[::a9fe:a9fe]/",
+            "http://[64:ff9b::169.254.169.254]/",
+        ] {
+            assert_eq!(
+                super::run_rfchunt_cyberstrike_audit_action(
+                    "audit", ".", "audit", Some(bad_url), Some(secret_tok), true, true, true
+                )
+                .await
+                .unwrap_err()
+                .0,
+                400,
+                "Hardened URL bypass must fail closed with HTTP 400: {}",
+                bad_url
+            );
+        }
         assert_eq!(
             super::run_rfchunt_cyberstrike_audit_action(
                 "audit", ".", "api", Some("https://remote.example.com:8080"), None, false, true, true

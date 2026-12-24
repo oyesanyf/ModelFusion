@@ -1662,9 +1662,9 @@ function selectToolsForProgramAndSurface(programMeta = {}, targetPath = '', inst
         authorized: false,
         enable_money_toolkit: false,
         enable_strix: false,
-        enable_cyberstrike_ai: true,
-        cyberstrike_mode: 'audit',
-        enable_leangate_path_accuracy: true,
+        enable_cyberstrike_ai: meta.enableCyberStrikeAi !== false,
+        cyberstrike_mode: String(meta.cyberStrikeMode || 'audit'),
+        enable_leangate_path_accuracy: meta.enableLeanGatePathAccuracy !== false,
         enable_diff_review: false,
         embedded: true,
         enable_llm_verify: false,
@@ -6100,6 +6100,9 @@ class DirectorDaemon {
             noLlm: initialNoLlm,
             enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi !== false,
             cyberStrikeMode: cycleOptions.cyberStrikeMode || 'audit',
+            cyberStrikeUrl: cycleOptions.cyberStrikeUrl || undefined,
+            cyberStrikeToken: cycleOptions.cyberStrikeToken || undefined,
+            authorized: Boolean(cycleOptions.authorized),
             enableLeanGatePathAccuracy: cycleOptions.enableLeanGatePathAccuracy !== false,
             disabledTools: swarmDisabledTools,
             changedFilesFile: changedFilesListPath || undefined,
@@ -6139,6 +6142,9 @@ class DirectorDaemon {
                 noLlm: true,
                 enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi !== false,
                 cyberStrikeMode: cycleOptions.cyberStrikeMode || 'audit',
+                cyberStrikeUrl: cycleOptions.cyberStrikeUrl || undefined,
+                cyberStrikeToken: cycleOptions.cyberStrikeToken || undefined,
+                authorized: Boolean(cycleOptions.authorized),
                 enableLeanGatePathAccuracy: cycleOptions.enableLeanGatePathAccuracy !== false,
                 disabledTools: swarmDisabledTools,
                 changedFilesFile: changedFilesListPath || undefined,
@@ -6158,7 +6164,8 @@ class DirectorDaemon {
                   rfchuntRoot,
                   'ensemble_audit',
                   signal,
-                  attemptTimeoutMs
+                  attemptTimeoutMs,
+                  ensBuilt.secretEnv
                 ),
                 cycleOptions
               );
@@ -6286,6 +6293,9 @@ class DirectorDaemon {
                 quorum: 1,
                 enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi !== false,
                 cyberStrikeMode: cycleOptions.cyberStrikeMode || 'audit',
+                cyberStrikeUrl: cycleOptions.cyberStrikeUrl || undefined,
+                cyberStrikeToken: cycleOptions.cyberStrikeToken || undefined,
+                authorized: Boolean(cycleOptions.authorized),
                 enableLeanGatePathAccuracy: cycleOptions.enableLeanGatePathAccuracy !== false,
                 disabledTools: swarmDisabledTools,
               });
@@ -6302,7 +6312,8 @@ class DirectorDaemon {
                     rfchuntRoot,
                     'ensemble_audit_full_tree_fallback',
                     signal,
-                    0
+                    0,
+                    fallbackBuilt.secretEnv
                   ),
                   cycleOptions
                 );

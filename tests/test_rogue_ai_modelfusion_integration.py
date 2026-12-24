@@ -437,14 +437,36 @@ class TestRogueAiModelFusionIntegration(unittest.TestCase):
             ("https://cs.example.com:8443", False),
             ("http://127.0.0.1:8080/api/c2/beacon", True),
             ("http://127.0.0.1:8080/api%2fc2/listeners", True),
+            ("http://127.0.0.1:8080/api%252fc2/listeners", True),
+            ("http://127.0.0.1:8080/%ZZ/api%2fc2/listeners", True),
+            ("http://127.0.0.1:8080/api//c2/listeners", True),
+            ("http://127.0.0.1:8080/api/./c2/listeners", True),
+            ("http://127.0.0.1:8080/api/health/../c2", True),
+            ("http://127.0.0.1:8080/api//agent", True),
+            ("http://127.0.0.1:8080/api%2f%00health", True),
             ("http://127.0.0.1:8080/api/webshell", True),
             ("http://169.254.169.254/latest/meta-data/", True),
+            ("http://metadata.google.internal./", True),
+            ("http://svc.internal./", True),
+            ("http://0251.0376.0251.0376/", True),
+            ("http://0xa9.0xfe.0xa9.0xfe/", True),
+            ("http://169.254.43518/", True),
+            ("http://127.0.0.1:0/", True),
             ("http://10.0.0.5:8080", True),
             ("http://[::ffff:169.254.169.254]:8080", True),
+            ("http://[::a9fe:a9fe]:8080", True),
+            ("http://[64:ff9b::169.254.169.254]:8080", True),
+            ("http://[fec0::1]:8080", True),
             ("http://user:pass@127.0.0.1:8080", True),
         ):
             with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_url}"):
                 mod.validate_cyberstrike_url(bad_url, authorized=auth)
+
+        # Expanded IPv6 loopback must be accepted without authorized=True
+        self.assertEqual(
+            mod.validate_cyberstrike_url("http://[0:0:0:0:0:0:0:1]:8080/", authorized=False),
+            "http://[0:0:0:0:0:0:0:1]:8080",
+        )
 
         # Runner CLI must reject --cyberstrike-token in argv cleanly (exit 2, no traceback)
         rfchunt_root = _find_rfchunt_root()

@@ -1757,12 +1757,30 @@ function getRfcHuntProvisionReport(explicitRoot) {
   }
 }
 
+function _detectAutoprovisionAlreadyRunning(stdoutText) {
+  const lines = String(stdoutText || '').split(/\r?\n/);
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(t);
+      if (obj && obj.status === 'already_running') {
+        return obj;
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
 function runRfcHuntAutoProvision(options = {}) {
   const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
   const scriptPath = path.join(rfchuntRoot, 'autoprovision.py');
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`RFCHunt autoprovision.py not found at ${scriptPath}`);
   }
+  // Pre-check lock & recover stale dead-PID locks, then release BEFORE spawning autoprovision.py
+  // so autoprovision.py itself atomically acquires tools/.autoprovision.lock with its own child PID
+  // (holding the lock in the parent causes autoprovision.py to see the live parent PID and exit immediately).
   const lockHandle = acquireAutoProvisionLock(rfchuntRoot, 'bridge_sync');
   if (!lockHandle.acquired) {
     const report = getRfcHuntProvisionReport(rfchuntRoot);
@@ -1774,76 +1792,85 @@ function runRfcHuntAutoProvision(options = {}) {
       report_path: report.report_path,
       summary: report.summary,
       holder: lockHandle.holder,
+      cyberstrike_ai: inspectCyberStrikeInstallation(rfchuntRoot),
+      leangate_oracle_binary: findLeanOracleBinary(rfchuntRoot),
       stdout: '',
       stderr: '',
       markdown: `ℹ️ \`autoprovision.py\` is already running (PID \`${lockHandle.holder ? lockHandle.holder.pid : '?'}\`). Streaming live logs to \`rfchunt Provisioning\`.`,
     };
   }
-  try {
-    const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
-    const argv = [scriptPath, '--json-stream', '--parent-pid', String(process.pid)];
-    if (options.force) argv.push('--force');
-    if (options.noModels) argv.push('--no-models');
-    if (options.noDocker) argv.push('--no-docker');
+  releaseAutoProvisionLock(lockHandle);
 
-    const timeoutMs = (
-      options.timeoutMs !== undefined
-      && options.timeoutMs !== null
-      && Number.isFinite(Number(options.timeoutMs))
-      && Number(options.timeoutMs) > 0
-    )
-      ? Number(options.timeoutMs)
-      : 0;
-    const syncOpts = {
-      cwd: rfchuntRoot,
-      encoding: 'utf8',
-      shell: false,
-      windowsHide: true,
-      env: Object.assign({}, process.env, {
-        PYTHONPATH: rfchuntRoot,
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUNBUFFERED: '1',
-      }),
-    };
-    if (timeoutMs > 0) syncOpts.timeout = timeoutMs;
-    const res = spawnSync(pythonExe, argv, syncOpts);
-    if (res.error) throw res.error;
+  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+  const argv = [scriptPath, '--json-stream', '--parent-pid', String(process.pid)];
+  if (options.force) argv.push('--force');
+  if (options.noModels) argv.push('--no-models');
+  if (options.noDocker) argv.push('--no-docker');
 
-    const router = getBridgeLogRouter();
-    if (router) {
-      for (const line of String(res.stdout || '').split(/\r?\n/)) {
-        if (line.trim()) router.info('provision', 'autoprovision', line);
-      }
-      for (const line of String(res.stderr || '').split(/\r?\n/)) {
-        if (line.trim()) router.warn('provision', 'autoprovision', line);
-      }
+  const timeoutMs = (
+    options.timeoutMs !== undefined
+    && options.timeoutMs !== null
+    && Number.isFinite(Number(options.timeoutMs))
+    && Number(options.timeoutMs) > 0
+  )
+    ? Number(options.timeoutMs)
+    : 0;
+  const syncOpts = {
+    cwd: rfchuntRoot,
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    env: Object.assign({}, process.env, {
+      PYTHONPATH: rfchuntRoot,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUNBUFFERED: '1',
+    }),
+  };
+  if (timeoutMs > 0) syncOpts.timeout = timeoutMs;
+  const res = spawnSync(pythonExe, argv, syncOpts);
+  if (res.error) throw res.error;
+
+  const stdoutStr = String(res.stdout || '');
+  const stderrStr = String(res.stderr || '');
+  const router = getBridgeLogRouter();
+  if (router) {
+    for (const line of stdoutStr.split(/\r?\n/)) {
+      if (line.trim()) router.info('provision', 'autoprovision', line);
     }
-
-    const report = getRfcHuntProvisionReport(rfchuntRoot);
-    const sum = report.summary || {};
-    const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
-    const markdown = [
-      '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
-      '',
-      `- **Exit Code:** \`${res.status}\``,
-      `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
-      `- **Report:** \`${report.report_path}\``,
-    ].join('\n');
-
-    return {
-      status: res.status === 0 ? 'ok' : 'error',
-      exit_code: res.status,
-      rfchunt_root: rfchuntRoot,
-      script: scriptPath,
-      report_path: report.report_path,
-      summary: report.summary,
-      stdout: String(res.stdout || ''),
-      stderr: String(res.stderr || ''),
-      markdown,
-    };
-  } finally {
-    releaseAutoProvisionLock(lockHandle);
+    for (const line of stderrStr.split(/\r?\n/)) {
+      if (line.trim()) router.warn('provision', 'autoprovision', line);
+    }
   }
+
+  const alreadyRunningObj = _detectAutoprovisionAlreadyRunning(stdoutStr);
+  const report = getRfcHuntProvisionReport(rfchuntRoot);
+  const sum = report.summary || {};
+  const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
+  const statusVal = alreadyRunningObj ? 'already_running' : (res.status === 0 ? 'ok' : 'error');
+  const markdown = alreadyRunningObj
+    ? `ℹ️ \`autoprovision.py\` is already running (PID \`${(alreadyRunningObj.lock && alreadyRunningObj.lock.pid) || '?'}\`). Streaming live logs to \`rfchunt Provisioning\`.`
+    : [
+        '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
+        '',
+        `- **Exit Code:** \`${res.status}\``,
+        `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
+        `- **Report:** \`${report.report_path}\``,
+      ].join('\n');
+
+  return {
+    status: statusVal,
+    exit_code: res.status,
+    rfchunt_root: rfchuntRoot,
+    script: scriptPath,
+    report_path: report.report_path,
+    summary: report.summary,
+    holder: alreadyRunningObj ? alreadyRunningObj.lock : undefined,
+    cyberstrike_ai: inspectCyberStrikeInstallation(rfchuntRoot),
+    leangate_oracle_binary: findLeanOracleBinary(rfchuntRoot),
+    stdout: stdoutStr,
+    stderr: stderrStr,
+    markdown,
+  };
 }
 
 const FORBIDDEN_CYBERSTRIKE_PATH_TOKENS = Object.freeze([
@@ -1886,11 +1913,96 @@ function validateCyberStrikeToken(token) {
   return s;
 }
 
+function _percentDecodeOnceLower(input) {
+  return String(input || '')
+    .replace(/%([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .toLowerCase();
+}
+
+function _percentDecodeIterativeLower(input) {
+  let cur = String(input || '').toLowerCase();
+  for (let i = 0; i < 6; i++) {
+    const next = _percentDecodeOnceLower(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function _normalizeUrlRestLower(restLower) {
+  const s = String(restLower || '');
+  let splitIdx = s.length;
+  const qIdx = s.indexOf('?');
+  const hIdx = s.indexOf('#');
+  if (qIdx !== -1 && qIdx < splitIdx) splitIdx = qIdx;
+  if (hIdx !== -1 && hIdx < splitIdx) splitIdx = hIdx;
+  const pathPart = s.slice(0, splitIdx);
+  const suffixPart = s.slice(splitIdx);
+  const stack = [];
+  for (const seg of pathPart.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  const normPath = stack.length ? `/${stack.join('/')}` : '/';
+  return { normalized: `${normPath}${suffixPart}`, segments: stack };
+}
+
+function _parseIpv6Segments(rawHost) {
+  let s = String(rawHost || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!s || !s.includes(':') || s.includes('%')) return null;
+  const lastColon = s.lastIndexOf(':');
+  const tail = s.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4Parts = tail.split('.');
+    if (v4Parts.length !== 4 || !v4Parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)) {
+      return null;
+    }
+    const [a, b, c, d] = v4Parts.map(Number);
+    const hi = ((a << 8) | b).toString(16);
+    const lo = ((c << 8) | d).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (part) => {
+    if (!part) return [];
+    const groups = part.split(':');
+    const out = [];
+    for (const g of groups) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  if (halves.length === 1) {
+    const segs = parseSide(halves[0]);
+    return segs && segs.length === 8 ? segs : null;
+  }
+  const left = parseSide(halves[0]);
+  const right = parseSide(halves[1]);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const zeros = new Array(8 - left.length - right.length).fill(0);
+  return [...left, ...zeros, ...right];
+}
+
+function _isIpv6Loopback(rawHost) {
+  const segs = _parseIpv6Segments(rawHost);
+  if (!segs) return false;
+  return segs[0] === 0 && segs[1] === 0 && segs[2] === 0 && segs[3] === 0
+    && segs[4] === 0 && segs[5] === 0 && segs[6] === 0 && segs[7] === 1;
+}
+
 function _isBlockedSsrfHost(hostname) {
-  const h = String(hostname || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const rawTrim = String(hostname || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!rawTrim || rawTrim.includes('%')) return true;
+  const h = rawTrim.replace(/\.+$/, '');
   if (!h) return true;
-  // Block cloud metadata hostnames (including *.internal, *.goog metadata aliases, and instance-data)
-  if (h === 'metadata' || h === 'instance-data' || h.endsWith('.internal') || h.startsWith('metadata.')) {
+  // Block cloud metadata hostnames (including trailing-dot, *.internal, *.local, metadata.*, instance-data)
+  if (h === 'metadata' || h === 'instance-data' || h.endsWith('.internal') || h.endsWith('.local') || h.startsWith('metadata.')) {
     return true;
   }
   if (/^\d+$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) return true;
@@ -1912,14 +2024,35 @@ function _isBlockedSsrfHost(hostname) {
     if (a >= 224) return true;
     return false;
   }
-  if (h.includes(':')) {
-    if (h === '::1' || h === '0:0:0:0:0:0:0:1') return false;
-    if (h === '::' || h === '0:0:0:0:0:0:0:0') return true;
-    if (h.includes('::ffff:') || h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb') || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('ff')) {
-      return true;
-    }
+  if (rawTrim.includes(':')) {
+    const segs = _parseIpv6Segments(rawTrim);
+    if (!segs) return true;
+    const isLoop = segs[0] === 0 && segs[1] === 0 && segs[2] === 0 && segs[3] === 0
+      && segs[4] === 0 && segs[5] === 0 && segs[6] === 0 && segs[7] === 1;
+    if (isLoop) return false;
+    const isUnspec = segs.every((x) => x === 0);
+    const isMapped = segs[0] === 0 && segs[1] === 0 && segs[2] === 0 && segs[3] === 0 && segs[4] === 0 && segs[5] === 0xffff;
+    const isCompat = segs[0] === 0 && segs[1] === 0 && segs[2] === 0 && segs[3] === 0 && segs[4] === 0 && segs[5] === 0;
+    const isNat64 = (segs[0] === 0x0064 && segs[1] === 0xff9b && segs[2] === 0 && segs[3] === 0 && segs[4] === 0 && segs[5] === 0)
+      || (segs[0] === 0x0064 && segs[1] === 0xff9b && segs[2] === 0x0001);
+    const is6to4 = segs[0] === 0x2002;
+    const isTeredo = segs[0] === 0x2001 && segs[1] === 0x0000;
+    const isDiscard = segs[0] === 0x0100 && segs[1] === 0 && segs[2] === 0 && segs[3] === 0;
+    const isDoc = segs[0] === 0x2001 && segs[1] === 0x0db8;
+    const isUla = (segs[0] & 0xfe00) === 0xfc00;
+    const isLinkLocal = (segs[0] & 0xffc0) === 0xfe80;
+    const isSiteLocal = (segs[0] & 0xffc0) === 0xfec0;
+    const isMulticast = (segs[0] & 0xff00) === 0xff00;
+    return isUnspec || isMapped || isCompat || isNat64 || is6to4 || isTeredo || isDiscard || isDoc || isUla || isLinkLocal || isSiteLocal || isMulticast;
   }
   return false;
+}
+
+function redactSecretFromText(text, secret) {
+  const s = String(text || '');
+  const tok = secret ? String(secret).trim() : '';
+  if (!tok || !s.includes(tok)) return s;
+  return s.split(tok).join('[REDACTED]');
 }
 
 function validateCyberStrikeUrl(rawUrl, authorized = false) {
@@ -1937,28 +2070,73 @@ function validateCyberStrikeUrl(rawUrl, authorized = false) {
   if (scheme !== 'http:' && scheme !== 'https:') {
     throw new Error(`Invalid cyberstrike_url '${s}': only http:// or https:// allowed`);
   }
-  const rawAuthority = s.slice(scheme.length + 2).split(/[/?#]/)[0];
-  if (parsed.username || parsed.password || rawAuthority.includes('@')) {
-    throw new Error('Invalid cyberstrike_url: embedded userinfo credentials are forbidden');
+  const afterScheme = s.slice(scheme.length + 2);
+  const restStartIdx = afterScheme.search(/[/?#]/);
+  const rawAuthority = restStartIdx === -1 ? afterScheme : afterScheme.slice(0, restStartIdx);
+  const rawAfterAuthority = restStartIdx === -1 ? '' : afterScheme.slice(restStartIdx);
+  if (!rawAuthority || parsed.username || parsed.password || rawAuthority.includes('@')) {
+    throw new Error('Invalid cyberstrike_url: empty host or embedded userinfo credentials are forbidden');
   }
-  const rawHost = rawAuthority.startsWith('[')
-    ? rawAuthority.slice(1, rawAuthority.indexOf(']') === -1 ? rawAuthority.length : rawAuthority.indexOf(']')).toLowerCase()
-    : rawAuthority.split(':')[0].toLowerCase();
-  const rawRest = `${parsed.pathname || ''}${parsed.search || ''}${parsed.hash || ''}`;
-  let decRest = rawRest;
-  try { decRest = decodeURIComponent(rawRest); } catch (_) {}
+  let rawHost = '';
+  let rawPort = '';
+  if (rawAuthority.startsWith('[')) {
+    const closeIdx = rawAuthority.indexOf(']');
+    if (closeIdx === -1) throw new Error(`Invalid IPv6 authority in cyberstrike_url '${s}'`);
+    rawHost = rawAuthority.slice(1, closeIdx).toLowerCase();
+    const rem = rawAuthority.slice(closeIdx + 1);
+    if (rem) {
+      if (!rem.startsWith(':')) throw new Error(`Invalid IPv6 port in cyberstrike_url '${s}'`);
+      rawPort = rem.slice(1);
+    }
+  } else {
+    const colonIdx = rawAuthority.lastIndexOf(':');
+    if (colonIdx !== -1) {
+      rawHost = rawAuthority.slice(0, colonIdx).toLowerCase();
+      rawPort = rawAuthority.slice(colonIdx + 1);
+    } else {
+      rawHost = rawAuthority.toLowerCase();
+    }
+  }
+  if (rawPort !== '') {
+    if (!/^\d+$/.test(rawPort)) throw new Error(`Invalid port in cyberstrike_url '${s}'`);
+    const pNum = Number(rawPort);
+    if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+      throw new Error(`Invalid port ${rawPort} in cyberstrike_url '${s}'`);
+    }
+  }
+  const rawRest = rawAfterAuthority || `${parsed.pathname || ''}${parsed.search || ''}${parsed.hash || ''}`;
   const lowRaw = rawRest.toLowerCase();
-  const lowDec = decRest.toLowerCase();
+  const lowDec = _percentDecodeIterativeLower(rawRest);
+  if (/[\x00-\x1f\x7f\\]/.test(lowDec)) {
+    throw new Error('Invalid cyberstrike_url: percent-decoded control character or backslash forbidden');
+  }
+  const normRaw = _normalizeUrlRestLower(lowRaw);
+  const normDec = _normalizeUrlRestLower(lowDec);
+  const parsedRestLow = `${parsed.pathname || ''}${parsed.search || ''}${parsed.hash || ''}`.toLowerCase();
   for (const badTok of FORBIDDEN_CYBERSTRIKE_PATH_TOKENS) {
-    if (lowRaw.includes(badTok) || lowDec.includes(badTok)) {
+    if (
+      lowRaw.includes(badTok)
+      || lowDec.includes(badTok)
+      || normRaw.normalized.includes(badTok)
+      || normDec.normalized.includes(badTok)
+      || parsedRestLow.includes(badTok)
+    ) {
       throw new Error(`Rejected forbidden offensive CyberStrikeAI endpoint token '${badTok}' (strictly read-only defensive mode)`);
+    }
+  }
+  for (const seg of [...normRaw.segments, ...normDec.segments]) {
+    if (seg === 'c2' || seg === 'webshell' || seg === 'implant' || seg === 'beacon') {
+      throw new Error(`Rejected forbidden offensive CyberStrikeAI path segment '${seg}' (strictly read-only defensive mode)`);
     }
   }
   const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
   if (_isBlockedSsrfHost(rawHost) || _isBlockedSsrfHost(host)) {
     throw new Error(`Rejected private/metadata/SSRF CyberStrikeAI host '${rawHost || parsed.hostname}'`);
   }
-  const isLoopback = host === 'localhost' || host === '::1' || host === '127.0.0.1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  const hostCanon = host.replace(/\.+$/, '');
+  const isLoopback = hostCanon === 'localhost'
+    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+    || _isIpv6Loopback(host);
   if (!isLoopback && !authorized) {
     throw new Error(`Rejected non-loopback cyberstrike_url '${s}' without explicit --authorized`);
   }
@@ -2304,6 +2482,8 @@ async function runRfcHuntAutoProvisionAsync(options = {}) {
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`RFCHunt autoprovision.py not found at ${scriptPath}`);
   }
+  // Pre-check lock & clean up any stale dead-PID lock, then release BEFORE spawning autoprovision.py
+  // so autoprovision.py atomically acquires tools/.autoprovision.lock with its own child PID.
   const lockHandle = acquireAutoProvisionLock(rfchuntRoot, 'ide_async');
   if (!lockHandle.acquired) {
     const report = getRfcHuntProvisionReport(rfchuntRoot);
@@ -2315,66 +2495,74 @@ async function runRfcHuntAutoProvisionAsync(options = {}) {
       report_path: report.report_path,
       summary: report.summary,
       holder: lockHandle.holder,
+      cyberstrike_ai: inspectCyberStrikeInstallation(rfchuntRoot),
+      leangate_oracle_binary: findLeanOracleBinary(rfchuntRoot),
       stdout: '',
       stderr: '',
       markdown: `ℹ️ \`autoprovision.py\` is already running (PID \`${lockHandle.holder ? lockHandle.holder.pid : '?'}\`). View progress in the \`rfchunt Provisioning\` OutputChannel.`,
     };
   }
+  releaseAutoProvisionLock(lockHandle);
 
-  try {
-    const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
-    const argv = [scriptPath, '--json-stream', '--parent-pid', String(process.pid)];
-    if (options.force) argv.push('--force');
-    if (options.noModels !== false) argv.push('--no-models');
-    if (options.noDocker) argv.push('--no-docker');
+  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+  const argv = [scriptPath, '--json-stream', '--parent-pid', String(process.pid)];
+  if (options.force) argv.push('--force');
+  if (options.noModels !== false) argv.push('--no-models');
+  if (options.noDocker) argv.push('--no-docker');
 
-    const timeoutMs = (
-      options.timeoutMs !== undefined
-      && options.timeoutMs !== null
-      && Number.isFinite(Number(options.timeoutMs))
-      && Number(options.timeoutMs) > 0
-    )
-      ? Number(options.timeoutMs)
-      : 0;
-    const res = await spawnAsyncProcess(
-      pythonExe,
-      argv,
-      rfchuntRoot,
-      Object.assign({}, process.env, {
-        PYTHONPATH: rfchuntRoot,
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUNBUFFERED: '1',
-      }),
-      timeoutMs,
-      'provision',
-      'autoprovision'
-    );
+  const timeoutMs = (
+    options.timeoutMs !== undefined
+    && options.timeoutMs !== null
+    && Number.isFinite(Number(options.timeoutMs))
+    && Number(options.timeoutMs) > 0
+  )
+    ? Number(options.timeoutMs)
+    : 0;
+  const res = await spawnAsyncProcess(
+    pythonExe,
+    argv,
+    rfchuntRoot,
+    Object.assign({}, process.env, {
+      PYTHONPATH: rfchuntRoot,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUNBUFFERED: '1',
+    }),
+    timeoutMs,
+    'provision',
+    'autoprovision'
+  );
 
-    const report = getRfcHuntProvisionReport(rfchuntRoot);
-    const sum = report.summary || {};
-    const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
-    const markdown = [
-      '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
-      '',
-      `- **Exit Code:** \`${res.status}\``,
-      `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
-      `- **Report:** \`${report.report_path}\``,
-    ].join('\n');
+  const stdoutStr = String(res.stdout || '');
+  const stderrStr = String(res.stderr || '');
+  const alreadyRunningObj = _detectAutoprovisionAlreadyRunning(stdoutStr);
+  const report = getRfcHuntProvisionReport(rfchuntRoot);
+  const sum = report.summary || {};
+  const ready = sum.installed_count != null ? `${sum.installed_count}/${sum.total}` : 'unknown';
+  const statusVal = alreadyRunningObj ? 'already_running' : (res.status === 0 ? 'ok' : 'error');
+  const markdown = alreadyRunningObj
+    ? `ℹ️ \`autoprovision.py\` is already running (PID \`${(alreadyRunningObj.lock && alreadyRunningObj.lock.pid) || '?'}\`). View progress in the \`rfchunt Provisioning\` OutputChannel.`
+    : [
+        '### ⚡ HugOS IDE · RFCHunt Tool Auto-Provisioning (`autoprovision.py`)',
+        '',
+        `- **Exit Code:** \`${res.status}\``,
+        `- **Tools Ready:** \`${ready}\` (newly installed: \`${sum.newly_installed_count ?? 0}\`)`,
+        `- **Report:** \`${report.report_path}\``,
+      ].join('\n');
 
-    return {
-      status: res.status === 0 ? 'ok' : 'error',
-      exit_code: res.status,
-      rfchunt_root: rfchuntRoot,
-      script: scriptPath,
-      report_path: report.report_path,
-      summary: report.summary,
-      stdout: String(res.stdout || ''),
-      stderr: String(res.stderr || ''),
-      markdown,
-    };
-  } finally {
-    releaseAutoProvisionLock(lockHandle);
-  }
+  return {
+    status: statusVal,
+    exit_code: res.status,
+    rfchunt_root: rfchuntRoot,
+    script: scriptPath,
+    report_path: report.report_path,
+    summary: report.summary,
+    holder: alreadyRunningObj ? alreadyRunningObj.lock : undefined,
+    cyberstrike_ai: inspectCyberStrikeInstallation(rfchuntRoot),
+    leangate_oracle_binary: findLeanOracleBinary(rfchuntRoot),
+    stdout: stdoutStr,
+    stderr: stderrStr,
+    markdown,
+  };
 }
 
 function runRfcHuntAllEnsembleProxy(options = {}) {
@@ -2558,8 +2746,10 @@ async function runCyberStrikeAuditAsync(options = {}) {
   }, secretEnv);
 
   const res = await spawnAsyncProcess(pythonExe, ['-c', pyCode], rfchuntRoot, childEnv, 60000, 'rfchunt', 'cyberstrike_ai');
+  const safeStdout = redactSecretFromText(res.stdout || '', secretEnv.CYBERSTRIKE_API_TOKEN);
+  const safeStderr = redactSecretFromText(res.stderr || '', secretEnv.CYBERSTRIKE_API_TOKEN);
   let parsed = null;
-  const outLines = String(res.stdout || '').trim().split(/\r?\n/).reverse();
+  const outLines = safeStdout.trim().split(/\r?\n/).reverse();
   for (const line of outLines) {
     if (line.trim().startsWith('{')) {
       try { parsed = JSON.parse(line.trim()); break; } catch (_) {}
@@ -2568,13 +2758,20 @@ async function runCyberStrikeAuditAsync(options = {}) {
   const statusStr = res.status === 0 && parsed ? 'ok' : 'error';
   const findingsCount = parsed ? Number(parsed.total_findings || (Array.isArray(parsed.findings) ? parsed.findings.length : 0)) : 0;
   const lgSummary = parsed && parsed.leangate_path_accuracy ? parsed.leangate_path_accuracy : {};
-  const markdown = [
+  const refutedTotal = lgSummary.refuted_count != null
+    ? Number(lgSummary.refuted_count || 0)
+    : (
+        Number(lgSummary.hallucinated_refuted_count || 0)
+        + Number(lgSummary.mitigated_refuted_count || 0)
+        + Number(lgSummary.blocked_forbidden_count || 0)
+      );
+  const markdown = redactSecretFromText([
     '### 🛡️ HugOS IDE · CyberStrikeAI Defensive Read-Only Audit',
     '',
     `- **Status:** \`${parsed ? (parsed.status || statusStr) : statusStr}\` · **Mode:** \`${mode}\` · **Target:** \`${target}\``,
     `- **Findings:** \`${findingsCount}\` · **Dropped Count:** \`${parsed && parsed.dropped_count != null ? parsed.dropped_count : 0}\` · **Read-Only Enforced:** \`true\``,
-    `- **LeanGate Path Accuracy:** enabled=\`${enableLeanGate}\` · verified_accurate=\`${Number(lgSummary.verified_accurate_count || 0)}\` · refuted=\`${Number(lgSummary.refuted_count || 0)}\``,
-  ].join('\n');
+    `- **LeanGate Path Accuracy:** enabled=\`${enableLeanGate}\` · verified_accurate=\`${Number(lgSummary.verified_accurate_count || 0)}\` · refuted=\`${refutedTotal}\``,
+  ].join('\n'), secretEnv.CYBERSTRIKE_API_TOKEN);
 
   return {
     status: statusStr,
@@ -2582,28 +2779,37 @@ async function runCyberStrikeAuditAsync(options = {}) {
     rfchunt_root: rfchuntRoot,
     installation: install,
     result: parsed,
-    stderr_tail: String(res.stderr || '').slice(-800),
+    stderr_tail: safeStderr.slice(-800),
     markdown,
   };
 }
 
+function canonicalizeLeanGateStep(step) {
+  const clean = String(step || '').trim();
+  const low = clean.toLowerCase();
+  if (low === 'untrustedentry' || low === 'untrusted_entry') return 'untrustedEntry';
+  if (low === 'passthrough') return 'passthrough';
+  if (low === 'authguard' || low === 'auth_guard') return 'authGuard';
+  if (low === 'sanitizer') return 'sanitizer';
+  if (low === 'deadbranch' || low === 'dead_branch') return 'deadBranch';
+  if (low === 'sinkcall' || low === 'sink_call') return 'sinkCall';
+  throw new Error(`Unknown LeanGate PathStepKind '${step}'`);
+}
+
 function stepLeanGatePath(state, step) {
   if (state.deadSeen) return state;
-  switch (step) {
+  const canon = canonicalizeLeanGateStep(step);
+  switch (canon) {
     case 'untrustedEntry':
-    case 'untrusted_entry':
       return { ...state, entrySeen: true, tainted: true };
     case 'passthrough':
       return state;
     case 'authGuard':
-    case 'auth_guard':
     case 'sanitizer':
       return { ...state, tainted: false };
     case 'deadBranch':
-    case 'dead_branch':
       return { ...state, tainted: false, sinkReached: false, deadSeen: true };
     case 'sinkCall':
-    case 'sink_call':
       return (state.entrySeen && state.tainted) ? { ...state, sinkReached: true } : state;
     default:
       throw new Error(`Unknown LeanGate PathStepKind '${step}'`);
@@ -2721,12 +2927,16 @@ async function runLeanGateVerifyAsync(options = {}) {
     if (/[\s\x00-\x1f\x7f]/.test(rawSteps)) {
       throw new Error('Invalid LeanGate path steps: whitespace/control characters not allowed');
     }
-    const stepList = (!rawSteps || rawSteps.toLowerCase() === 'none') ? [] : rawSteps.split(',');
-    const jsExplorable = isPathStructurallyExplorable(stepList);
+    const rawList = (!rawSteps || rawSteps.toLowerCase() === 'none')
+      ? []
+      : rawSteps.split(',').filter((t) => t.trim() !== '');
+    const canonicalSteps = rawList.map(canonicalizeLeanGateStep);
+    const canonicalCsv = canonicalSteps.length ? canonicalSteps.join(',') : 'none';
+    const jsExplorable = isPathStructurallyExplorable(canonicalSteps);
     if (!oracleBin) {
       throw new Error(`Compiled rfchunt-lean-oracle binary not found under ${rfchuntRoot}`);
     }
-    const res = await spawnAsyncProcess(oracleBin, ['leangate-path', rawSteps || 'none'], rfchuntRoot, process.env, 15000, 'rfchunt', 'leangate');
+    const res = await spawnAsyncProcess(oracleBin, ['leangate-path', canonicalCsv], rfchuntRoot, process.env, 15000, 'rfchunt', 'leangate');
     const out = String(res.stdout || '').trim();
     const explorable = out === 'true';
     if (res.status === 0 && explorable !== jsExplorable) {
@@ -2735,7 +2945,7 @@ async function runLeanGateVerifyAsync(options = {}) {
     const markdown = [
       '### ⚖️ HugOS IDE · LeanGate Structural Path Explorability (`rfchunt-lean-oracle`)',
       '',
-      `- **Steps:** \`${rawSteps || 'none'}\``,
+      `- **Steps:** \`${canonicalCsv}\``,
       `- **Structurally Explorable:** \`${explorable}\``,
       `- **Oracle Binary:** \`${oracleBin}\``,
     ].join('\n');
@@ -2743,11 +2953,58 @@ async function runLeanGateVerifyAsync(options = {}) {
       status: res.status === 0 ? 'ok' : 'error',
       action: 'path',
       steps: rawSteps,
+      canonical_steps: canonicalCsv,
       structurally_explorable: explorable,
       parity_verified: res.status === 0,
       oracle_binary: oracleBin,
       markdown,
     };
+  }
+
+  if (action === 'evaluate' || action === 'eval' || action === 'gate') {
+    const inp = options.input;
+    if (!inp || typeof inp !== 'object' || Array.isArray(inp)) {
+      throw new Error("Missing 'input' JSON object for LeanGate evaluate action");
+    }
+    const jsVerdict = evaluateExplorablePathGate(inp);
+    const jsVerified = isVerifiedAccurateVerdict(jsVerdict);
+    const jsBounty = explorablePathBountyPermitted(inp);
+    if (!oracleBin) {
+      throw new Error(`Compiled rfchunt-lean-oracle binary not found under ${rfchuntRoot}`);
+    }
+    const fields = formatLeanGateInputFields(inp);
+    const res = await spawnAsyncProcess(oracleBin, ['leangate', ...fields], rfchuntRoot, process.env, 15000, 'rfchunt', 'leangate');
+    const parts = String(res.stdout || '').trim().split('|');
+    if (res.status !== 0 || parts.length !== 3) {
+      throw new Error(`rfchunt-lean-oracle leangate failed (rc=${res.status}): ${String(res.stderr || res.stdout || '').trim()}`);
+    }
+    const [leanVerdict, leanAccStr, leanBountyStr] = parts;
+    const leanAcc = leanAccStr === 'true';
+    const leanBounty = leanBountyStr === 'true';
+    if (leanVerdict !== jsVerdict || leanAcc !== jsVerified || leanBounty !== jsBounty) {
+      throw new Error(`LeanGate gate parity divergence: lean=${leanVerdict}/${leanAcc}/${leanBounty} != js=${jsVerdict}/${jsVerified}/${jsBounty}`);
+    }
+    const markdown = [
+      '### ⚖️ HugOS IDE · LeanGate Mathematical Gate Verdict (`rfchunt-lean-oracle`)',
+      '',
+      `- **Verdict:** \`${leanVerdict}\``,
+      `- **Verified Accurate:** \`${leanAcc}\` · **Bounty Permitted:** \`${leanBounty}\``,
+      `- **Oracle Parity Verified:** \`true\` (\`${oracleBin}\`)`,
+    ].join('\n');
+    return {
+      status: 'ok',
+      action: 'evaluate',
+      verdict: leanVerdict,
+      is_verified_accurate: leanAcc,
+      bounty_permitted: leanBounty,
+      parity_verified: true,
+      oracle_binary: oracleBin,
+      markdown,
+    };
+  }
+
+  if (action !== '' && action !== 'verify' && action !== 'parity') {
+    throw new Error(`Unsupported LeanGate action '${options.action}': expected 'verify', 'path', or 'evaluate'`);
   }
 
   // Default action='verify': execute all 822 LeanGate path + gate cases in ONE native leangate-batch invocation
@@ -5753,6 +6010,8 @@ const FALLBACK_H1_RFCHUNT_COMMANDS = Object.freeze([
   { name: 'api', description: 'Query HackerOne Hacker API v1 (balance, notifications, needs_action_reports, hacktivity, scope_exclusions, report_intents)' },
   { name: 'package-poc', description: 'Create a redacted offline .zip verification archive for a staged draft' },
   { name: 'save-portal-drafts', description: 'Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)' },
+  { name: 'cyberstrike', description: 'Run defensive read-only CyberStrikeAI config/recipe auditor or inspect full-clone status (zero C2/webshell)' },
+  { name: 'leangate', description: 'Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle (ExplorablePathAccuracyInvariants.lean)' },
 ]);
 
 const HUNT247_FLAGS = Object.freeze([
@@ -6288,8 +6547,10 @@ module.exports = {
   validateCyberStrikeMode,
   validateCyberStrikeToken,
   validateCyberStrikeUrl,
+  redactSecretFromText,
   inspectCyberStrikeInstallation,
   findLeanOracleBinary,
+  canonicalizeLeanGateStep,
   isPathStructurallyExplorable,
   evaluateExplorablePathGate,
   isVerifiedAccurateVerdict,

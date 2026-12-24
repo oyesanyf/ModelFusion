@@ -96,6 +96,57 @@ def validate_cyberstrike_mode(raw_mode: str) -> str:
     return clean
 
 
+def _percent_decode_iterative_lower(text: str) -> str:
+    cur = str(text or "").lower()
+    for _ in range(6):
+        nxt = urllib.parse.unquote(cur).lower()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _normalize_url_rest_lower(rest_lower: str) -> Tuple[str, List[str]]:
+    split_idx = len(rest_lower)
+    for sep in ("?", "#"):
+        idx = rest_lower.find(sep)
+        if idx != -1 and idx < split_idx:
+            split_idx = idx
+    path_part = rest_lower[:split_idx]
+    suffix_part = rest_lower[split_idx:]
+    stack: List[str] = []
+    for seg in path_part.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(seg)
+    norm_path = "/" + "/".join(stack) if stack else "/"
+    return f"{norm_path}{suffix_part}", stack
+
+
+def _is_obfuscated_numeric_ipv4(host: str) -> bool:
+    h = host.strip().rstrip(".").lower()
+    if not h:
+        return False
+    if h.isdigit() or h.startswith("0x"):
+        return True
+    parts = h.split(".")
+    if 2 <= len(parts) <= 4 and all(parts):
+        all_num = all(
+            (p.startswith("0x") and len(p) > 2 and all(c in "0123456789abcdef" for c in p[2:]))
+            or p.isdigit()
+            for p in parts
+        )
+        if all_num:
+            has_oct_or_hex = any(p.startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts)
+            if has_oct_or_hex or len(parts) < 4:
+                return True
+    return False
+
+
 def validate_cyberstrike_url(raw_url: str, *, authorized: bool = False) -> str:
     """Fail-closed validation for read-only CyberStrikeAI base URLs (zero C2/webshell/SSRF)."""
     raw_str = "" if raw_url is None else str(raw_url)
@@ -109,36 +160,107 @@ def validate_cyberstrike_url(raw_url: str, *, authorized: bool = False) -> str:
         raise ValueError(f"CyberStrikeAI URL must use http or https, got: {candidate!r}")
     if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
         raise ValueError("CyberStrikeAI URL must not embed userinfo credentials")
-    rest = f"{parsed.path or ''}?{parsed.query or ''}#{parsed.fragment or ''}"
+    # Validate explicit port range (1..65535; rejects :0 and invalid ports)
+    try:
+        port_val = parsed.port
+    except ValueError as port_err:
+        raise ValueError(f"Invalid port in CyberStrikeAI URL: {candidate!r}") from port_err
+    if port_val is not None and not (1 <= int(port_val) <= 65535):
+        raise ValueError(f"Invalid port {port_val} in CyberStrikeAI URL: {candidate!r}")
+    # Also detect raw ':0' when urlparse returns 0
+    if port_val == 0:
+        raise ValueError(f"Invalid port 0 in CyberStrikeAI URL: {candidate!r}")
+
+    rest = f"{parsed.path or ''}"
+    if parsed.query:
+        rest += f"?{parsed.query}"
+    if parsed.fragment:
+        rest += f"#{parsed.fragment}"
     rest_low = rest.lower()
-    rest_dec = urllib.parse.unquote(rest).lower()
+    rest_dec = _percent_decode_iterative_lower(rest)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in rest_dec) or "\\" in rest_dec:
+        raise ValueError("CyberStrikeAI URL percent-decoded control character or backslash forbidden")
+    norm_raw, raw_segs = _normalize_url_rest_lower(rest_low)
+    norm_dec, dec_segs = _normalize_url_rest_lower(rest_dec)
     for bad_tok in FORBIDDEN_CYBERSTRIKE_PATH_TOKENS:
-        if bad_tok in rest_low or bad_tok in rest_dec:
+        if bad_tok in rest_low or bad_tok in rest_dec or bad_tok in norm_raw or bad_tok in norm_dec:
             raise ValueError(f"Refusing forbidden offensive CyberStrikeAI endpoint token {bad_tok!r}")
-    host = (parsed.hostname or "").strip().lower().strip("[]")
-    if not host or host in ("metadata.google.internal", "metadata.goog", "metadata", "instance-data") or host.endswith(".internal"):
-        raise ValueError(f"Refusing blocked metadata/empty host in CyberStrikeAI URL: {candidate!r}")
+    for seg in raw_segs + dec_segs:
+        if seg in ("c2", "webshell", "implant", "beacon"):
+            raise ValueError(f"Refusing forbidden offensive CyberStrikeAI path segment {seg!r}")
+
+    raw_host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not raw_host or "%" in raw_host:
+        raise ValueError(f"Refusing empty/zone-ID host in CyberStrikeAI URL: {candidate!r}")
+    host_canon = raw_host.rstrip(".")
+    if (
+        not host_canon
+        or host_canon in ("metadata.google.internal", "metadata.goog", "metadata", "instance-data")
+        or host_canon.endswith(".internal")
+        or host_canon.endswith(".local")
+        or host_canon.startswith("metadata.")
+    ):
+        raise ValueError(f"Refusing blocked metadata/internal host in CyberStrikeAI URL: {candidate!r}")
+    if _is_obfuscated_numeric_ipv4(host_canon):
+        raise ValueError(f"Refusing obfuscated numeric host in CyberStrikeAI URL: {raw_host!r}")
+
     import ipaddress
 
     try:
-        ip_obj = ipaddress.ip_address(host)
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            raise ValueError(f"Refusing IPv4-mapped IPv6 CyberStrikeAI host: {host!r}")
-        if not ip_obj.is_loopback and (
-            ip_obj.is_private
-            or ip_obj.is_link_local
-            or ip_obj.is_unspecified
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-        ):
-            raise ValueError(f"Refusing private/metadata/SSRF CyberStrikeAI IP: {host!r}")
-        is_loopback = ip_obj.is_loopback
+        ip_obj = ipaddress.ip_address(raw_host)
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            if ip_obj.is_loopback:
+                is_loopback = True
+            else:
+                packed = ip_obj.packed
+                is_ipv4_compat = packed[:12] == b"\x00" * 12
+                is_nat64 = (
+                    (packed[:12] == b"\x00\x64\xff\x9b" + b"\x00" * 8)
+                    or (packed[:6] == b"\x00\x64\xff\x9b\x00\x01")
+                )
+                is_6to4 = packed[:2] == b"\x20\x02"
+                is_teredo = packed[:4] == b"\x20\x01\x00\x00"
+                is_discard = packed[:8] == b"\x01\x00" + b"\x00" * 6
+                is_doc = packed[:4] == b"\x20\x01\x0d\xb8"
+                is_site_local = (packed[0] == 0xfe) and ((packed[1] & 0xc0) == 0xc0)
+                if (
+                    ip_obj.ipv4_mapped is not None
+                    or is_ipv4_compat
+                    or is_nat64
+                    or is_6to4
+                    or is_teredo
+                    or is_discard
+                    or is_doc
+                    or is_site_local
+                    or ip_obj.is_private
+                    or ip_obj.is_link_local
+                    or ip_obj.is_unspecified
+                    or ip_obj.is_multicast
+                    or ip_obj.is_reserved
+                ):
+                    raise ValueError(f"Refusing private/metadata/SSRF CyberStrikeAI IPv6: {raw_host!r}")
+                is_loopback = False
+        else:
+            o = ip_obj.packed
+            is_cgnat = (o[0] == 100) and ((o[1] & 0xC0) == 64)
+            is_zero_net = o[0] == 0
+            is_benchmark = (o[0] == 198) and (o[1] in (18, 19))
+            if not ip_obj.is_loopback and (
+                ip_obj.is_private
+                or ip_obj.is_link_local
+                or ip_obj.is_unspecified
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or is_cgnat
+                or is_zero_net
+                or is_benchmark
+            ):
+                raise ValueError(f"Refusing private/metadata/SSRF CyberStrikeAI IP: {raw_host!r}")
+            is_loopback = ip_obj.is_loopback
     except ValueError as ip_err:
         if "Refusing" in str(ip_err):
             raise
-        if host.isdigit() or host.startswith("0x"):
-            raise ValueError(f"Refusing obfuscated numeric host in CyberStrikeAI URL: {host!r}") from ip_err
-        is_loopback = host in _LOOPBACK_HOSTS
+        is_loopback = host_canon in _LOOPBACK_HOSTS
     if not is_loopback and not authorized:
         raise ValueError(f"Refusing non-loopback CyberStrikeAI URL without --authorized: {candidate!r}")
     return candidate.rstrip("/")
