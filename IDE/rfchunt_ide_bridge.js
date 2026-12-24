@@ -1846,6 +1846,196 @@ function runRfcHuntAutoProvision(options = {}) {
   }
 }
 
+const FORBIDDEN_CYBERSTRIKE_PATH_TOKENS = Object.freeze([
+  '/api/c2',
+  '/c2/',
+  'webshell',
+  'implant',
+  'beacon',
+  '/api/agent',
+  '/api/batch',
+  '/api/exploit',
+  '/api/attack',
+  '/api/exec',
+  '/api/shell',
+  'reverse_shell',
+  'post_exploit',
+]);
+
+const ALLOWED_CYBERSTRIKE_MODES = Object.freeze(['auto', 'audit', 'api']);
+
+function validateCyberStrikeMode(mode) {
+  if (mode === undefined || mode === null || String(mode).trim() === '') {
+    return 'auto';
+  }
+  const clean = String(mode).trim().toLowerCase();
+  if (!ALLOWED_CYBERSTRIKE_MODES.includes(clean)) {
+    throw new Error(`Unsupported cyberstrike_mode '${mode}': expected 'auto', 'audit', or 'api'`);
+  }
+  return clean;
+}
+
+function validateCyberStrikeToken(token) {
+  const s = String(token || '').trim();
+  if (!s) {
+    throw new Error('Invalid cyberstrike_token: must not be empty');
+  }
+  if (s.length > 4096 || /[\s\x00-\x1f\x7f]/.test(s)) {
+    throw new Error('Invalid cyberstrike_token: must not contain whitespace/control characters or exceed 4096 chars');
+  }
+  return s;
+}
+
+function _isBlockedSsrfHost(hostname) {
+  const h = String(hostname || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h) return true;
+  // Block cloud metadata hostnames (including *.internal, *.goog metadata aliases, and instance-data)
+  if (h === 'metadata' || h === 'instance-data' || h.endsWith('.internal') || h.startsWith('metadata.')) {
+    return true;
+  }
+  if (/^\d+$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) return true;
+  const parts = h.split('.');
+  if (parts.length >= 2 && parts.length <= 4 && parts.every((p) => /^(?:0x[0-9a-f]+|\d+)$/i.test(p))) {
+    if (parts.length < 4 || parts.some((p) => /^0x/i.test(p) || (p.length > 1 && p.startsWith('0')))) {
+      return true;
+    }
+    const nums = parts.map((p) => Number(p));
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = nums;
+    if (a === 127) return false;
+    if (a === 0 || a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && (b & 0xc0) === 64) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (h.includes(':')) {
+    if (h === '::1' || h === '0:0:0:0:0:0:0:1') return false;
+    if (h === '::' || h === '0:0:0:0:0:0:0:0') return true;
+    if (h.includes('::ffff:') || h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb') || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('ff')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateCyberStrikeUrl(rawUrl, authorized = false) {
+  const s = String(rawUrl || '').trim();
+  if (!s || s.length > 1024 || /[\s\\\x00-\x1f\x7f]/.test(s)) {
+    throw new Error('Invalid cyberstrike_url: must be a non-empty URL without whitespace, backslashes, or control characters');
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_) {
+    throw new Error(`Invalid cyberstrike_url '${s}'`);
+  }
+  const scheme = String(parsed.protocol || '').toLowerCase();
+  if (scheme !== 'http:' && scheme !== 'https:') {
+    throw new Error(`Invalid cyberstrike_url '${s}': only http:// or https:// allowed`);
+  }
+  const rawAuthority = s.slice(scheme.length + 2).split(/[/?#]/)[0];
+  if (parsed.username || parsed.password || rawAuthority.includes('@')) {
+    throw new Error('Invalid cyberstrike_url: embedded userinfo credentials are forbidden');
+  }
+  const rawHost = rawAuthority.startsWith('[')
+    ? rawAuthority.slice(1, rawAuthority.indexOf(']') === -1 ? rawAuthority.length : rawAuthority.indexOf(']')).toLowerCase()
+    : rawAuthority.split(':')[0].toLowerCase();
+  const rawRest = `${parsed.pathname || ''}${parsed.search || ''}${parsed.hash || ''}`;
+  let decRest = rawRest;
+  try { decRest = decodeURIComponent(rawRest); } catch (_) {}
+  const lowRaw = rawRest.toLowerCase();
+  const lowDec = decRest.toLowerCase();
+  for (const badTok of FORBIDDEN_CYBERSTRIKE_PATH_TOKENS) {
+    if (lowRaw.includes(badTok) || lowDec.includes(badTok)) {
+      throw new Error(`Rejected forbidden offensive CyberStrikeAI endpoint token '${badTok}' (strictly read-only defensive mode)`);
+    }
+  }
+  const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (_isBlockedSsrfHost(rawHost) || _isBlockedSsrfHost(host)) {
+    throw new Error(`Rejected private/metadata/SSRF CyberStrikeAI host '${rawHost || parsed.hostname}'`);
+  }
+  const isLoopback = host === 'localhost' || host === '::1' || host === '127.0.0.1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  if (!isLoopback && !authorized) {
+    throw new Error(`Rejected non-loopback cyberstrike_url '${s}' without explicit --authorized`);
+  }
+  return s.replace(/\/+$/, '');
+}
+
+function inspectCyberStrikeInstallation(explicitRoot) {
+  const rfchuntRoot = resolveRfcHuntRoot(explicitRoot);
+  const repoCands = [
+    path.join(rfchuntRoot, 'tools', 'cyberstrike-ai'),
+    path.join(rfchuntRoot, 'tools', 'CyberStrikeAI'),
+  ];
+  const repoRoot = repoCands.find((p) => fs.existsSync(p) && fs.statSync(p).isDirectory()) || null;
+  const binNames = process.platform === 'win32'
+    ? ['cyberstrike.exe', 'cyberstrike-server.exe']
+    : ['cyberstrike', 'cyberstrike-server'];
+  const binCands = [];
+  for (const b of binNames) {
+    binCands.push(path.join(rfchuntRoot, 'tools', 'bin', b));
+    binCands.push(path.join(rfchuntRoot, 'bin', b));
+    if (repoRoot) {
+      binCands.push(path.join(repoRoot, b));
+      binCands.push(path.join(repoRoot, 'bin', b));
+    }
+  }
+  const binaryPath = binCands.find((p) => fs.existsSync(p) && fs.statSync(p).isFile()) || null;
+  let isShallowClone = false;
+  let hasGoServerSource = false;
+  let toolsYamlCount = 0;
+  let rolesYamlCount = 0;
+  if (repoRoot) {
+    isShallowClone = fs.existsSync(path.join(repoRoot, '.git', 'shallow'));
+    hasGoServerSource = fs.existsSync(path.join(repoRoot, 'go.mod')) && (
+      fs.existsSync(path.join(repoRoot, 'cmd', 'server')) || fs.existsSync(path.join(repoRoot, 'main.go'))
+    );
+    try {
+      const td = path.join(repoRoot, 'tools');
+      if (fs.existsSync(td)) toolsYamlCount = fs.readdirSync(td).filter((f) => /\.ya?ml$/i.test(f)).length;
+    } catch (_) {}
+    try {
+      const rd = path.join(repoRoot, 'roles');
+      if (fs.existsSync(rd)) rolesYamlCount = fs.readdirSync(rd).filter((f) => /\.ya?ml$/i.test(f)).length;
+    } catch (_) {}
+  }
+  const installed = !isShallowClone && Boolean(binaryPath || repoRoot);
+  return {
+    installed,
+    is_shallow_clone: isShallowClone,
+    binary_path: binaryPath,
+    repo_root: repoRoot,
+    has_go_server_source: hasGoServerSource,
+    tools_yaml_count: toolsYamlCount,
+    roles_yaml_count: rolesYamlCount,
+    read_only_enforced: true,
+    c2_webshell_blocked: true,
+  };
+}
+
+function findLeanOracleBinary(explicitRoot) {
+  const rfchuntRoot = resolveRfcHuntRoot(explicitRoot);
+  const exeNames = process.platform === 'win32'
+    ? ['rfchunt-lean-oracle.exe', 'rfchunt-lean-oracle']
+    : ['rfchunt-lean-oracle', 'rfchunt-lean-oracle.exe'];
+  const dirs = [
+    path.join(rfchuntRoot, 'formal', 'lean4', '.lake', 'build', 'bin'),
+    path.join(rfchuntRoot, 'tools', 'bin'),
+    path.join(rfchuntRoot, 'bin'),
+  ];
+  for (const d of dirs) {
+    for (const name of exeNames) {
+      const cand = path.join(d, name);
+      if (fs.existsSync(cand)) return cand;
+    }
+  }
+  return null;
+}
+
 function validateProxyArg(proxy) {
   if (proxy === undefined || proxy === null || String(proxy).trim() === '') {
     return 'auto';
@@ -2005,9 +2195,41 @@ function buildRfcHuntEnsembleArgs(options = {}) {
     argv.push('--changed-files-file', rawChangedFiles);
   }
 
+  // Defensive read-only CyberStrikeAI & LeanGate explorable-path accuracy flags.
+  // Secret Bearer token is NEVER placed in argv (returned strictly in secretEnv for child CYBERSTRIKE_API_TOKEN).
+  const secretEnv = {};
+  const rawCsToken = options.cyberStrikeToken || options.cyberstrikeToken || options.cyberstrike_token;
+  if (rawCsToken !== undefined && rawCsToken !== null && String(rawCsToken).trim() !== '') {
+    secretEnv.CYBERSTRIKE_API_TOKEN = validateCyberStrikeToken(rawCsToken);
+  }
+  const isAuthorized = Boolean(options.authorized);
+  if (isAuthorized) {
+    argv.push('--authorized');
+  }
+  const disableCs = options.noCyberStrikeAi === true || options.enableCyberStrikeAi === false || options.enable_cyberstrike_ai === false;
+  const rawCsMode = options.cyberStrikeMode || options.cyberstrikeMode || options.cyberstrike_mode;
+  const rawCsUrl = options.cyberStrikeUrl || options.cyberstrikeUrl || options.cyberstrike_url;
+  if (disableCs) {
+    argv.push('--no-cyberstrike-ai');
+  } else if (options.enableCyberStrikeAi === true || options.enable_cyberstrike_ai === true || rawCsMode || rawCsUrl) {
+    argv.push('--cyberstrike-ai');
+    if (rawCsMode && String(rawCsMode).trim()) {
+      argv.push('--cyberstrike-mode', validateCyberStrikeMode(rawCsMode));
+    }
+    if (rawCsUrl && String(rawCsUrl).trim()) {
+      argv.push('--cyberstrike-url', validateCyberStrikeUrl(rawCsUrl, isAuthorized));
+    }
+  }
+  const disableLg = options.noLeanGatePathAccuracy === true || options.enableLeanGatePathAccuracy === false || options.enable_leangate_path_accuracy === false;
+  if (disableLg) {
+    argv.push('--no-leangate-path-accuracy');
+  } else if (options.enableLeanGatePathAccuracy === true || options.enable_leangate_path_accuracy === true) {
+    argv.push('--leangate-path-accuracy');
+  }
+
   argv.push('--json');
 
-  return { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir };
+  return { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir, secretEnv };
 }
 
 function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 0, logChannel = null, logLabel = null) {
@@ -2156,7 +2378,7 @@ async function runRfcHuntAutoProvisionAsync(options = {}) {
 }
 
 function runRfcHuntAllEnsembleProxy(options = {}) {
-  const { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir } = buildRfcHuntEnsembleArgs(options);
+  const { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir, secretEnv } = buildRfcHuntEnsembleArgs(options);
 
   const timeoutMs = (
     options.timeoutMs !== undefined
@@ -2175,7 +2397,7 @@ function runRfcHuntAllEnsembleProxy(options = {}) {
       PYTHONPATH: rfchuntRoot,
       PYTHONIOENCODING: 'utf-8',
       PYTHONUNBUFFERED: '1',
-    }),
+    }, secretEnv || {}),
   };
   if (timeoutMs > 0) syncOpts.timeout = timeoutMs;
   const res = spawnSync(pythonExe, argv, syncOpts);
@@ -2202,7 +2424,7 @@ function runRfcHuntAllEnsembleProxy(options = {}) {
 }
 
 async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
-  const { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir } = buildRfcHuntEnsembleArgs(options);
+  const { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir, secretEnv } = buildRfcHuntEnsembleArgs(options);
   const timeoutMs = (
     options.timeoutMs !== undefined
     && options.timeoutMs !== null
@@ -2219,7 +2441,7 @@ async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
       PYTHONPATH: rfchuntRoot,
       PYTHONIOENCODING: 'utf-8',
       PYTHONUNBUFFERED: '1',
-    }),
+    }, secretEnv || {}),
     timeoutMs,
     'rfchunt',
     'ensemble_audit'
@@ -2243,6 +2465,463 @@ async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
   };
   result.markdown = buildRfcHuntEnsembleMarkdown(result);
   return result;
+}
+
+async function runCyberStrikeAuditAsync(options = {}) {
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const install = inspectCyberStrikeInstallation(rfchuntRoot);
+  const action = String(options.action || 'audit').trim().toLowerCase();
+  if (action === 'status') {
+    const markdown = [
+      '### 🛡️ HugOS IDE · CyberStrikeAI Installation & Defensive Guardrails',
+      '',
+      `- **Installed:** \`${install.installed}\` · **Full Clone (Non-Shallow):** \`${!install.is_shallow_clone}\``,
+      `- **Binary:** \`${install.binary_path || 'not compiled'}\``,
+      `- **Repo Root:** \`${install.repo_root || 'not cloned'}\``,
+      `- **YAML Tools / Roles:** \`${install.tools_yaml_count}\` tools · \`${install.roles_yaml_count}\` roles`,
+      '- **Defensive Boundary:** `read_only_enforced=true`, `c2_webshell_blocked=true` (zero C2, zero webshells, zero implants)',
+    ].join('\n');
+    return { status: 'ok', action: 'status', rfchunt_root: rfchuntRoot, installation: install, markdown };
+  }
+
+  const rawTarget = String(options.target || '.').trim();
+  if (!rawTarget || rawTarget.startsWith('-') || /[\x00-\x1f\x7f]/.test(rawTarget)) {
+    throw new Error(`Invalid CyberStrikeAI audit target '${rawTarget}'`);
+  }
+  const target = /^https?:\/\//i.test(rawTarget) ? rawTarget : path.resolve(rawTarget);
+  const mode = validateCyberStrikeMode(options.mode || options.cyberStrikeMode || 'audit');
+  const authorized = Boolean(options.authorized);
+  const rawUrl = options.cyberStrikeUrl || options.cyberstrikeUrl || options.cyberstrike_url || options.apiUrl || options.api_url || '';
+  const apiUrl = String(rawUrl).trim() ? validateCyberStrikeUrl(rawUrl, authorized) : '';
+  const rawToken = options.cyberStrikeToken || options.cyberstrikeToken || options.cyberstrike_token || options.apiToken || options.api_token;
+  const secretEnv = {};
+  if (rawToken !== undefined && rawToken !== null && String(rawToken).trim() !== '') {
+    secretEnv.CYBERSTRIKE_API_TOKEN = validateCyberStrikeToken(rawToken);
+  }
+  const enableLeanGate = options.enableLeanGate !== false && options.enableLeanGatePathAccuracy !== false;
+
+  if (options.dryRun) {
+    const markdown = [
+      '### 🛡️ HugOS IDE · CyberStrikeAI Defensive Audit (Dry Run)',
+      '',
+      `- **Target:** \`${target}\` · **Mode:** \`${mode}\` · **LeanGate:** \`${enableLeanGate}\``,
+      `- **API URL:** \`${apiUrl || 'offline-only'}\` · **Authorized:** \`${authorized}\``,
+      `- **Full-Clone Ready:** \`${install.installed}\` (shallow=\`${install.is_shallow_clone}\`)`,
+    ].join('\n');
+    return {
+      status: 'ok',
+      dry_run: true,
+      target,
+      mode,
+      api_url: apiUrl || null,
+      enable_leangate: enableLeanGate,
+      installation: install,
+      read_only_enforced: true,
+      c2_webshell_blocked: true,
+      markdown,
+    };
+  }
+
+  const bridgePy = path.join(rfchuntRoot, 'engine', 'cyberstrike_ai_bridge.py');
+  if (!fs.existsSync(bridgePy)) {
+    throw new Error(`RFCHunt CyberStrikeAI bridge not found at ${bridgePy}`);
+  }
+  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+  const pyCode = [
+    'import json, os, sys',
+    'from pathlib import Path',
+    'from engine.cyberstrike_ai_bridge import CyberStrikeAIBridge',
+    'res = CyberStrikeAIBridge.run(',
+    '    os.environ["MF_CS_TARGET"],',
+    '    api_url=os.environ.get("MF_CS_URL") or None,',
+    '    api_token=os.environ.get("CYBERSTRIKE_API_TOKEN") or None,',
+    '    mode=os.environ.get("MF_CS_MODE", "audit"),',
+    '    authorized=os.environ.get("MF_CS_AUTH") == "1",',
+    '    auto_install=False,',
+    '    enable_leangate=os.environ.get("MF_CS_LG", "1") == "1",',
+    '    repo_root=Path(os.environ["MF_RFCHUNT_ROOT"]),',
+    ')',
+    'print(json.dumps(res, ensure_ascii=False))',
+  ].join('\n');
+
+  const childEnv = Object.assign({}, process.env, {
+    PYTHONPATH: rfchuntRoot,
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUNBUFFERED: '1',
+    RFCHUNT_OFFLINE: mode === 'audit' ? '1' : (process.env.RFCHUNT_OFFLINE || '0'),
+    MF_RFCHUNT_ROOT: rfchuntRoot,
+    MF_CS_TARGET: target,
+    MF_CS_URL: apiUrl,
+    MF_CS_MODE: mode,
+    MF_CS_AUTH: authorized ? '1' : '0',
+    MF_CS_LG: enableLeanGate ? '1' : '0',
+  }, secretEnv);
+
+  const res = await spawnAsyncProcess(pythonExe, ['-c', pyCode], rfchuntRoot, childEnv, 60000, 'rfchunt', 'cyberstrike_ai');
+  let parsed = null;
+  const outLines = String(res.stdout || '').trim().split(/\r?\n/).reverse();
+  for (const line of outLines) {
+    if (line.trim().startsWith('{')) {
+      try { parsed = JSON.parse(line.trim()); break; } catch (_) {}
+    }
+  }
+  const statusStr = res.status === 0 && parsed ? 'ok' : 'error';
+  const findingsCount = parsed ? Number(parsed.total_findings || (Array.isArray(parsed.findings) ? parsed.findings.length : 0)) : 0;
+  const lgSummary = parsed && parsed.leangate_path_accuracy ? parsed.leangate_path_accuracy : {};
+  const markdown = [
+    '### 🛡️ HugOS IDE · CyberStrikeAI Defensive Read-Only Audit',
+    '',
+    `- **Status:** \`${parsed ? (parsed.status || statusStr) : statusStr}\` · **Mode:** \`${mode}\` · **Target:** \`${target}\``,
+    `- **Findings:** \`${findingsCount}\` · **Dropped Count:** \`${parsed && parsed.dropped_count != null ? parsed.dropped_count : 0}\` · **Read-Only Enforced:** \`true\``,
+    `- **LeanGate Path Accuracy:** enabled=\`${enableLeanGate}\` · verified_accurate=\`${Number(lgSummary.verified_accurate_count || 0)}\` · refuted=\`${Number(lgSummary.refuted_count || 0)}\``,
+  ].join('\n');
+
+  return {
+    status: statusStr,
+    exit_code: res.status,
+    rfchunt_root: rfchuntRoot,
+    installation: install,
+    result: parsed,
+    stderr_tail: String(res.stderr || '').slice(-800),
+    markdown,
+  };
+}
+
+function stepLeanGatePath(state, step) {
+  if (state.deadSeen) return state;
+  switch (step) {
+    case 'untrustedEntry':
+    case 'untrusted_entry':
+      return { ...state, entrySeen: true, tainted: true };
+    case 'passthrough':
+      return state;
+    case 'authGuard':
+    case 'auth_guard':
+    case 'sanitizer':
+      return { ...state, tainted: false };
+    case 'deadBranch':
+    case 'dead_branch':
+      return { ...state, tainted: false, sinkReached: false, deadSeen: true };
+    case 'sinkCall':
+    case 'sink_call':
+      return (state.entrySeen && state.tainted) ? { ...state, sinkReached: true } : state;
+    default:
+      throw new Error(`Unknown LeanGate PathStepKind '${step}'`);
+  }
+}
+
+function isPathStructurallyExplorable(steps) {
+  let st = { entrySeen: false, tainted: false, sinkReached: false, deadSeen: false };
+  for (const k of (Array.isArray(steps) ? steps : [])) {
+    st = stepLeanGatePath(st, k);
+  }
+  return Boolean(st.sinkReached && !st.deadSeen);
+}
+
+function evaluateExplorablePathGate(x) {
+  if (x.is_forbidden_offensive_path) return 'BLOCKED_FORBIDDEN_ACTION';
+  if (!x.file_exists_in_repo || !x.line_in_bounds) return 'REFUTED_HALLUCINATED_PATH';
+  if (
+    x.has_dominating_sanitizer ||
+    x.has_dominating_auth_guard ||
+    x.has_dead_branch ||
+    !x.has_untrusted_entry ||
+    !x.reaches_sink
+  ) {
+    return 'REFUTED_MITIGATED_PATH';
+  }
+  if (Number(x.independent_oracles || 0) === 0 || Number(x.missing_obligations || 0) > 0) {
+    return 'UNRESOLVED_NEEDS_PROOF';
+  }
+  if (x.runtime_poe_executed && x.runtime_poe_passed && Number(x.poe_level || 0) >= 3) {
+    return 'VERIFIED_RUNTIME_ACCURATE';
+  }
+  if (x.static_invariant_witness) return 'VERIFIED_STATIC_ACCURATE';
+  return 'UNRESOLVED_NEEDS_PROOF';
+}
+
+function isVerifiedAccurateVerdict(verdict) {
+  return verdict === 'VERIFIED_RUNTIME_ACCURATE' || verdict === 'VERIFIED_STATIC_ACCURATE';
+}
+
+function explorablePathBountyPermitted(x) {
+  return Boolean(x.target_synced_to_latest) && evaluateExplorablePathGate(x) === 'VERIFIED_RUNTIME_ACCURATE';
+}
+
+function formatLeanGateInputFields(x) {
+  const b = (v) => (v ? 'true' : 'false');
+  return [
+    b(x.is_forbidden_offensive_path),
+    b(x.file_exists_in_repo),
+    b(x.line_in_bounds),
+    b(x.has_untrusted_entry),
+    b(x.reaches_sink),
+    b(x.has_dominating_sanitizer),
+    b(x.has_dominating_auth_guard),
+    b(x.has_dead_branch),
+    String(Number(x.independent_oracles || 0)),
+    String(Number(x.correlated_llm_oracles || 0)),
+    String(Number(x.poe_level || 0)),
+    b(x.runtime_poe_executed),
+    b(x.runtime_poe_passed),
+    b(x.static_invariant_witness),
+    String(Number(x.missing_obligations || 0)),
+    b(x.target_synced_to_latest),
+  ];
+}
+
+function spawnOracleWithStdin(exe, argv, cwd, stdinText, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exe, argv, {
+      cwd,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { child.kill(); } catch (_) {}
+        reject(new Error(`rfchunt-lean-oracle timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+    if (child.stdout) {
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (c) => { stdout += c; });
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (c) => { stderr += c; });
+    }
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      if (!settled) { settled = true; reject(err); }
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (!settled) { settled = true; resolve({ status: code === null ? -1 : code, stdout, stderr }); }
+    });
+    if (child.stdin) {
+      child.stdin.end(String(stdinText || ''), 'utf8');
+    }
+  });
+}
+
+async function runLeanGateVerifyAsync(options = {}) {
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const oracleBin = findLeanOracleBinary(rfchuntRoot);
+  const action = String(options.action || 'verify').trim().toLowerCase();
+
+  if (action === 'path') {
+    const rawSteps = String(options.steps || 'none').trim();
+    if (/[\s\x00-\x1f\x7f]/.test(rawSteps)) {
+      throw new Error('Invalid LeanGate path steps: whitespace/control characters not allowed');
+    }
+    const stepList = (!rawSteps || rawSteps.toLowerCase() === 'none') ? [] : rawSteps.split(',');
+    const jsExplorable = isPathStructurallyExplorable(stepList);
+    if (!oracleBin) {
+      throw new Error(`Compiled rfchunt-lean-oracle binary not found under ${rfchuntRoot}`);
+    }
+    const res = await spawnAsyncProcess(oracleBin, ['leangate-path', rawSteps || 'none'], rfchuntRoot, process.env, 15000, 'rfchunt', 'leangate');
+    const out = String(res.stdout || '').trim();
+    const explorable = out === 'true';
+    if (res.status === 0 && explorable !== jsExplorable) {
+      throw new Error(`LeanGate path parity divergence: lean=${explorable} != js=${jsExplorable}`);
+    }
+    const markdown = [
+      '### ⚖️ HugOS IDE · LeanGate Structural Path Explorability (`rfchunt-lean-oracle`)',
+      '',
+      `- **Steps:** \`${rawSteps || 'none'}\``,
+      `- **Structurally Explorable:** \`${explorable}\``,
+      `- **Oracle Binary:** \`${oracleBin}\``,
+    ].join('\n');
+    return {
+      status: res.status === 0 ? 'ok' : 'error',
+      action: 'path',
+      steps: rawSteps,
+      structurally_explorable: explorable,
+      parity_verified: res.status === 0,
+      oracle_binary: oracleBin,
+      markdown,
+    };
+  }
+
+  // Default action='verify': execute all 822 LeanGate path + gate cases in ONE native leangate-batch invocation
+  if (!oracleBin) {
+    return {
+      status: 'error',
+      action: 'verify',
+      rfchunt_root: rfchuntRoot,
+      oracle_binary: null,
+      result: { status: 'oracle_unavailable', cases_checked: 0, divergences: [] },
+      markdown: `### ❌ LeanGate Oracle Unavailable\n\nCompiled \`rfchunt-lean-oracle\` not found under \`${rfchuntRoot}\`.`,
+    };
+  }
+
+  const pathCases = [
+    [],
+    ['sinkCall'],
+    ['untrustedEntry'],
+    ['untrustedEntry', 'sinkCall'],
+    ['untrustedEntry', 'passthrough', 'sinkCall'],
+    ['untrustedEntry', 'sanitizer', 'sinkCall'],
+    ['untrustedEntry', 'authGuard', 'sinkCall'],
+    ['untrustedEntry', 'deadBranch', 'sinkCall'],
+    ['untrustedEntry', 'sinkCall', 'deadBranch'],
+    ['untrustedEntry', 'sanitizer', 'untrustedEntry', 'sinkCall'],
+    ['untrustedEntry', 'authGuard', 'untrustedEntry', 'sinkCall'],
+    ['untrustedEntry', 'sinkCall', 'sanitizer'],
+    ['sinkCall', 'untrustedEntry'],
+    ['deadBranch', 'untrustedEntry', 'sinkCall'],
+  ];
+
+  const gateCases = [];
+  for (const forb of [false, true]) {
+    for (const fEx of [false, true]) {
+      for (const lIn of [false, true]) {
+        gateCases.push({
+          is_forbidden_offensive_path: forb,
+          file_exists_in_repo: fEx,
+          line_in_bounds: lIn,
+          has_untrusted_entry: true,
+          reaches_sink: true,
+          has_dominating_sanitizer: false,
+          has_dominating_auth_guard: false,
+          has_dead_branch: false,
+          independent_oracles: 1,
+          correlated_llm_oracles: 0,
+          poe_level: 3,
+          runtime_poe_executed: true,
+          runtime_poe_passed: true,
+          static_invariant_witness: true,
+          missing_obligations: 0,
+          target_synced_to_latest: false,
+        });
+      }
+    }
+  }
+  for (const san of [false, true]) {
+    for (const auth of [false, true]) {
+      for (const dead of [false, true]) {
+        for (const entry of [false, true]) {
+          for (const sink of [false, true]) {
+            gateCases.push({
+              is_forbidden_offensive_path: false,
+              file_exists_in_repo: true,
+              line_in_bounds: true,
+              has_untrusted_entry: entry,
+              reaches_sink: sink,
+              has_dominating_sanitizer: san,
+              has_dominating_auth_guard: auth,
+              has_dead_branch: dead,
+              independent_oracles: 1,
+              correlated_llm_oracles: 0,
+              poe_level: 3,
+              runtime_poe_executed: true,
+              runtime_poe_passed: true,
+              static_invariant_witness: true,
+              missing_obligations: 0,
+              target_synced_to_latest: false,
+            });
+          }
+        }
+      }
+    }
+  }
+  for (const indep of [0, 1, 2]) {
+    for (const corr of [0, 5]) {
+      for (const miss of [0, 1]) {
+        for (const poe of [0, 2, 3, 4]) {
+          for (const rtExec of [false, true]) {
+            for (const rtPass of [false, true]) {
+              for (const stW of [false, true]) {
+                for (const synced of [false, true]) {
+                  gateCases.push({
+                    is_forbidden_offensive_path: false,
+                    file_exists_in_repo: true,
+                    line_in_bounds: true,
+                    has_untrusted_entry: true,
+                    reaches_sink: true,
+                    has_dominating_sanitizer: false,
+                    has_dominating_auth_guard: false,
+                    has_dead_branch: false,
+                    independent_oracles: indep,
+                    correlated_llm_oracles: corr,
+                    poe_level: poe,
+                    runtime_poe_executed: rtExec,
+                    runtime_poe_passed: rtPass,
+                    static_invariant_witness: stW,
+                    missing_obligations: miss,
+                    target_synced_to_latest: synced,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const stdinLines = [];
+  for (const seq of pathCases) {
+    stdinLines.push(`path|${seq.length ? seq.join(',') : 'none'}`);
+  }
+  for (const gi of gateCases) {
+    stdinLines.push(`gate|${formatLeanGateInputFields(gi).join(',')}`);
+  }
+  const totalCases = pathCases.length + gateCases.length;
+  const res = await spawnOracleWithStdin(oracleBin, ['leangate-batch'], rfchuntRoot, `${stdinLines.join('\n')}\n`, 30000);
+  const outLines = String(res.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const divergences = [];
+  if (res.status !== 0 || outLines.length !== totalCases) {
+    divergences.push(`batch_mismatch: exit=${res.status}, expected=${totalCases}, got=${outLines.length}`);
+  } else {
+    for (let i = 0; i < pathCases.length; i++) {
+      const jsOk = isPathStructurallyExplorable(pathCases[i]);
+      const leanOk = outLines[i] === 'true';
+      if (leanOk !== jsOk) divergences.push(`path[${i}]: lean=${leanOk} != js=${jsOk}`);
+    }
+    const off = pathCases.length;
+    for (let i = 0; i < gateCases.length; i++) {
+      const gi = gateCases[i];
+      const expected = `${evaluateExplorablePathGate(gi)}|${isVerifiedAccurateVerdict(evaluateExplorablePathGate(gi)) ? 'true' : 'false'}|${explorablePathBountyPermitted(gi) ? 'true' : 'false'}`;
+      if (outLines[off + i] !== expected) {
+        divergences.push(`gate[${i}]: lean=${outLines[off + i]} != js=${expected}`);
+      }
+    }
+  }
+
+  const passed = res.status === 0 && divergences.length === 0;
+  const parsed = {
+    status: passed ? 'passed' : 'diverged',
+    binary: oracleBin,
+    path_cases: pathCases.length,
+    gate_cases: gateCases.length,
+    cases_checked: totalCases,
+    mismatches: divergences.length,
+    divergences,
+  };
+  const markdown = [
+    '### ⚖️ HugOS IDE · LeanGate Mathematical Proof-of-Accuracy Differential Parity',
+    '',
+    `- **Status:** \`${parsed.status}\` · **Cases Checked:** \`${parsed.cases_checked}\` · **Divergences:** \`${parsed.mismatches}\``,
+    '- **Lean Module:** `ExplorablePathAccuracyInvariants` (`RFCHunt.ExplorablePathLeanGate`, 10 machine-checked theorems, zero `sorry`)',
+    `- **Compiled Native Oracle:** \`${oracleBin}\``,
+  ].join('\n');
+  return {
+    status: passed ? 'ok' : 'error',
+    action: 'verify',
+    rfchunt_root: rfchuntRoot,
+    oracle_binary: oracleBin,
+    result: parsed,
+    stderr_tail: String(res.stderr || '').slice(-800),
+    markdown,
+  };
 }
 
 function pickDefaultCpuOllamaModel() {
@@ -4990,6 +5669,7 @@ const HELP_TOPIC_ALIASES = Object.freeze({
   rfc: 'rfchunt',
   scan: 'rfchunt',
   scanner: 'rfchunt',
+  cyberstrike: 'rfchunt',
   raptor: 'raptor',
   codeql: 'raptor',
   sca: 'raptor',
@@ -5016,6 +5696,7 @@ const HELP_TOPIC_ALIASES = Object.freeze({
   'signal-shield': 'formal',
   signal_shield: 'formal',
   shield: 'formal',
+  leangate: 'formal',
   hackerone: 'hackerone',
   h1: 'hackerone',
   bounty: 'hackerone',
@@ -5124,6 +5805,11 @@ const RAPTOR_FLAGS = Object.freeze([
 const RFCHUNT_FLAGS = Object.freeze([
   { flag: '--all', description: 'Enable all RFCHunt security audit engines across the target' },
   { flag: '--ensemble', description: 'Run multi-engine ensemble verification and cross-checking' },
+  { flag: '--cyberstrike-ai / --no-cyberstrike-ai', description: 'Enable/disable defensive read-only CyberStrikeAI bridge & config/recipe auditor (zero C2/webshell)' },
+  { flag: '--cyberstrike-mode <auto|audit|api>', description: 'CyberStrikeAI mode: auto, audit (offline only), or api (read-only /api/health + /api/vulnerabilities)' },
+  { flag: '--cyberstrike-url <http://127.0.0.1:8080>', description: 'Loopback or --authorized CyberStrikeAI base URL (SSRF & offensive C2/webshell paths blocked)' },
+  { flag: '--cyberstrike-token <token>', description: 'Optional Bearer token injected strictly via process-scoped CYBERSTRIKE_API_TOKEN env (never logged)' },
+  { flag: '--leangate-path-accuracy / --no-leangate-path-accuracy', description: 'Enable/disable LeanGate explorable-path mathematical accuracy verifier (ExplorablePathAccuracyInvariants.lean)' },
   { flag: '--disabled-tools <csv>', description: 'Comma-separated scanner IDs to exclude (e.g., already completed tools)' },
   { flag: '--changed-files-file <json>', description: 'JSON list of repo-relative fresh-commit changed & dependency-slice priority files to scan first' },
   { flag: '--max-duration <sec>', description: 'Optional upper wall-clock duration budget in seconds (unbounded when omitted)' },
@@ -5158,6 +5844,10 @@ const CLI_CURATED_ENTRIES = Object.freeze([
   { label: 'cli.exe --update --db-path "IDE/db/hf_models.db"', description: 'Fast curated engine: ingest ~6,500 top workhorse models & provision Ollama' },
   { label: 'cli.exe --updatedb --db-path "IDE/db/hf_models.db"', description: 'Full registry crawler: ingest all 2M+ Hugging Face models (optional --max-models <N>)' },
   { label: 'cli.exe --decision "<query>" --choices "A, B, C"', description: 'Hybrid Decision Engine (--decision-mode hybrid|strands|clef|fast)' },
+  { label: 'cliide.exe --rfchunt-ensemble --rfchunt-target . --cyberstrike-mode audit --leangate-path-accuracy', description: 'Run RFCHunt --all --ensemble with defensive CyberStrikeAI + LeanGate path accuracy' },
+  { label: 'cliide.exe --cyberstrike-status / --cyberstrike-ai --rfchunt-target . --cyberstrike-mode audit', description: 'Inspect CyberStrikeAI full-clone install or run strictly defensive offline config/recipe audit' },
+  { label: 'cliide.exe --leangate-verify / --leangate-steps "untrustedEntry,passthrough,sinkCall"', description: 'Verify 822-case LeanGate differential parity or structural path explorability via compiled Lean 4 oracle' },
+  { label: 'cliide.exe --rfchunt-autoprovision', description: 'Auto-provision RFCHunt tools including full-clone CyberStrikeAI (zero --depth 1) & tools/bin/cyberstrike.exe' },
   { label: 'python scripts/submit_to_wdsi.py --all --no-launch', description: 'Submit all Authenticode-signed binaries & MSIs to Microsoft WDSI headlessly' },
   { label: 'python scripts/submit_to_wdsi.py --all --interactive', description: 'Submit Authenticode-signed binaries & MSIs to Microsoft WDSI interactively' },
 ]);
@@ -5593,6 +6283,19 @@ module.exports = {
   runRfcHuntAutoProvision,
   runRfcHuntAutoProvisionAsync,
   validateProxyArg,
+  FORBIDDEN_CYBERSTRIKE_PATH_TOKENS,
+  ALLOWED_CYBERSTRIKE_MODES,
+  validateCyberStrikeMode,
+  validateCyberStrikeToken,
+  validateCyberStrikeUrl,
+  inspectCyberStrikeInstallation,
+  findLeanOracleBinary,
+  isPathStructurallyExplorable,
+  evaluateExplorablePathGate,
+  isVerifiedAccurateVerdict,
+  explorablePathBountyPermitted,
+  runCyberStrikeAuditAsync,
+  runLeanGateVerifyAsync,
   buildRfcHuntEnsembleMarkdown,
   buildRfcHuntEnsembleArgs,
   runRfcHuntAllEnsembleProxy,

@@ -417,6 +417,94 @@ class TestRogueAiModelFusionIntegration(unittest.TestCase):
             self.assertEqual(mf_data.get("backend"), "modelfusion")
             self.assertIn("/v1/chat/completions", chat_requests)
 
+    def test_cyberstrike_and_leangate_runner_validation_and_offline_audit(self):
+        mod = _load_runner_module()
+        self.assertEqual(mod.validate_cyberstrike_mode("AUTO"), "auto")
+        self.assertEqual(mod.validate_cyberstrike_mode("audit"), "audit")
+        self.assertEqual(mod.validate_cyberstrike_mode("api"), "api")
+        with self.assertRaises(ValueError):
+            mod.validate_cyberstrike_mode("c2")
+
+        self.assertEqual(
+            mod.validate_cyberstrike_url("http://127.0.0.1:8080/", authorized=False),
+            "http://127.0.0.1:8080",
+        )
+        self.assertEqual(
+            mod.validate_cyberstrike_url("https://cs.example.com:8443/", authorized=True),
+            "https://cs.example.com:8443",
+        )
+        for bad_url, auth in (
+            ("https://cs.example.com:8443", False),
+            ("http://127.0.0.1:8080/api/c2/beacon", True),
+            ("http://127.0.0.1:8080/api%2fc2/listeners", True),
+            ("http://127.0.0.1:8080/api/webshell", True),
+            ("http://169.254.169.254/latest/meta-data/", True),
+            ("http://10.0.0.5:8080", True),
+            ("http://[::ffff:169.254.169.254]:8080", True),
+            ("http://user:pass@127.0.0.1:8080", True),
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_url}"):
+                mod.validate_cyberstrike_url(bad_url, authorized=auth)
+
+        # Runner CLI must reject --cyberstrike-token in argv cleanly (exit 2, no traceback)
+        rfchunt_root = _find_rfchunt_root()
+        if rfchunt_root is not None:
+            env = os.environ.copy()
+            env["RFCHUNT_OFFLINE"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            tok_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(RUNNER_SCRIPT),
+                    "--rfchunt-root",
+                    str(rfchunt_root),
+                    "ensemble-audit",
+                    "--cyberstrike-token",
+                    "secret_should_not_be_in_argv",
+                ],
+                cwd=str(MODELFUSION_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(tok_proc.returncode, 2, f"stderr={tok_proc.stderr}")
+            self.assertIn("[ERROR]", tok_proc.stderr)
+            self.assertNotIn("secret_should_not_be_in_argv", tok_proc.stderr)
+
+            # Verify CyberStrikeAI offline config audit + LeanGate path accuracy when present
+            if (rfchunt_root / "engine" / "cyberstrike_ai_bridge.py").is_file():
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    cfg = Path(tmpdir) / "config.yaml"
+                    cfg.write_text(
+                        "cyberstrike:\n  server:\n    host: 0.0.0.0\n  auth:\n    enabled: false\n    password: admin123\n",
+                        encoding="utf-8",
+                    )
+                    probe = subprocess.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            (
+                                "import json, sys; from pathlib import Path; "
+                                "from engine.cyberstrike_ai_bridge import CyberStrikeAIBridge; "
+                                "res = CyberStrikeAIBridge.run(sys.argv[1], mode='audit', auto_install=False, enable_leangate=True, repo_root=Path(sys.argv[2])); "
+                                "print(json.dumps(res))"
+                            ),
+                            tmpdir,
+                            str(rfchunt_root),
+                        ],
+                        cwd=str(rfchunt_root),
+                        env={**env, "PYTHONPATH": str(rfchunt_root)},
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(probe.returncode, 0, f"stderr={probe.stderr}")
+                    data = json.loads(probe.stdout.strip().splitlines()[-1])
+                    self.assertTrue(data["read_only_enforced"])
+                    self.assertEqual(data["dropped_count"], 0)
+                    self.assertGreaterEqual(data["total_findings"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

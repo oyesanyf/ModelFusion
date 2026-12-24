@@ -6223,6 +6223,136 @@ print(json.dumps({
     }
   });
 
+  await runTest('P7.7: CyberStrikeAI read-only guardrails, full-clone fail-closed check, secret redaction, Stage 6 wiring & LeanGate compiled oracle parity', async () => {
+    const { redactSecrets } = require(path.join(REPO_ROOT, 'IDE', 'director_log_router.js'));
+    const orch = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
+
+    // 1. CyberStrikeAI URL / mode / token fail-closed validation
+    assert.strictEqual(bridge.validateCyberStrikeMode('AUTO'), 'auto');
+    assert.strictEqual(bridge.validateCyberStrikeMode('audit'), 'audit');
+    assert.strictEqual(bridge.validateCyberStrikeMode('api'), 'api');
+    assert.throws(() => bridge.validateCyberStrikeMode('c2'), /Unsupported cyberstrike_mode/);
+    assert.strictEqual(bridge.validateCyberStrikeUrl('http://127.0.0.1:8080/', false), 'http://127.0.0.1:8080');
+    assert.strictEqual(bridge.validateCyberStrikeUrl('https://cs.example.com:8443/', true), 'https://cs.example.com:8443');
+    assert.throws(() => bridge.validateCyberStrikeUrl('https://cs.example.com:8443', false), /without explicit --authorized/);
+    for (const badUrl of [
+      'http://127.0.0.1:8080/api/c2/listeners',
+      'http://127.0.0.1:8080/api%2fc2/beacon',
+      'http://127.0.0.1:8080/api/webshell',
+      'http://127.0.0.1:8080/api/agent/exec',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://10.0.0.5:8080',
+      'http://192.168.1.10:8080',
+      'http://[::ffff:169.254.169.254]:8080',
+      'http://user:pass@127.0.0.1:8080',
+      'http://2130706433:8080',
+    ]) {
+      assert.throws(() => bridge.validateCyberStrikeUrl(badUrl, true), `Must block unsafe CyberStrike URL: ${badUrl}`);
+    }
+
+    // 2. buildRfcHuntEnsembleArgs emits CyberStrikeAI + LeanGate flags and NEVER places secret token in argv
+    const tmpDir = makeTempDir('director-p77-cs-lg-');
+    try {
+      const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
+      const secretTok = 'cs_live_IDE_SECRET_TOKEN_999888777';
+      const built = bridge.buildRfcHuntEnsembleArgs({
+        rfchuntRoot: tmpRfc,
+        target: tmpDir,
+        proxy: 'none',
+        enableCyberStrikeAi: true,
+        cyberStrikeMode: 'audit',
+        cyberStrikeUrl: 'http://127.0.0.1:8080',
+        cyberStrikeToken: secretTok,
+        enableLeanGatePathAccuracy: true,
+      });
+      assert.ok(built.argv.includes('--cyberstrike-ai'));
+      assert.ok(built.argv.includes('--cyberstrike-mode') && built.argv[built.argv.indexOf('--cyberstrike-mode') + 1] === 'audit');
+      assert.ok(built.argv.includes('--cyberstrike-url') && built.argv[built.argv.indexOf('--cyberstrike-url') + 1] === 'http://127.0.0.1:8080');
+      assert.ok(built.argv.includes('--leangate-path-accuracy'));
+      assert.ok(!built.argv.some((a) => a.includes(secretTok) || a.includes('--cyberstrike-token')), 'Token must NEVER appear in argv');
+      assert.strictEqual(built.secretEnv.CYBERSTRIKE_API_TOKEN, secretTok);
+
+      // Log router redacts CYBERSTRIKE_API_TOKEN and --cyberstrike-token
+      const scrubbed = redactSecrets(`cmd --cyberstrike-token ${secretTok} CYBERSTRIKE_API_TOKEN=${secretTok}`, { CYBERSTRIKE_API_TOKEN: secretTok });
+      assert.ok(!scrubbed.includes(secretTok), `Log router must redact token, got: ${scrubbed}`);
+
+      // Opt-out flags
+      const builtOff = bridge.buildRfcHuntEnsembleArgs({
+        rfchuntRoot: tmpRfc,
+        target: tmpDir,
+        enableCyberStrikeAi: false,
+        enableLeanGatePathAccuracy: false,
+      });
+      assert.ok(builtOff.argv.includes('--no-cyberstrike-ai'));
+      assert.ok(builtOff.argv.includes('--no-leangate-path-accuracy'));
+
+      // 3. Full-clone inspection fails closed on .git/shallow
+      const csRepo = path.join(tmpRfc, 'tools', 'cyberstrike-ai');
+      fs.mkdirSync(path.join(csRepo, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(csRepo, 'go.mod'), 'module cyberstrike\n', 'utf8');
+      fs.writeFileSync(path.join(csRepo, 'main.go'), 'package main\n', 'utf8');
+      const fullSt = bridge.inspectCyberStrikeInstallation(tmpRfc);
+      assert.strictEqual(fullSt.installed, true);
+      assert.strictEqual(fullSt.is_shallow_clone, false);
+      fs.writeFileSync(path.join(csRepo, '.git', 'shallow'), 'abc123\n', 'utf8');
+      const shallowSt = bridge.inspectCyberStrikeInstallation(tmpRfc);
+      assert.strictEqual(shallowSt.is_shallow_clone, true);
+      assert.strictEqual(shallowSt.installed, false, 'Shallow clone must fail closed');
+
+      // 4. Stage 6 run_ensemble_scan enables CyberStrikeAI (audit) & LeanGate path accuracy
+      const sel = orch.selectToolsForProgramAndSurface(
+        { handle: 'common_codes', rfchuntRoot: tmpRfc },
+        tmpDir,
+        {}
+      );
+      const ensTool = sel.orderedTools.find((t) => t.tool === 'run_ensemble_scan');
+      assert.ok(ensTool && ensTool.args.enable_cyberstrike_ai === true);
+      assert.strictEqual(ensTool.args.cyberstrike_mode, 'audit');
+      assert.strictEqual(ensTool.args.enable_leangate_path_accuracy, true);
+
+      // 5. Live end-to-end LeanGate compiled Lean 4 oracle + CyberStrikeAI offline config audit (when bundled mcp/rfchunt present)
+      const liveRfcRoot = bridge.resolveRfcHuntRoot();
+      const liveOracle = bridge.findLeanOracleBinary(liveRfcRoot);
+      if (liveOracle) {
+        const lgPathTrue = await bridge.runLeanGateVerifyAsync({ rfchuntRoot: liveRfcRoot, action: 'path', steps: 'untrustedEntry,passthrough,sinkCall' });
+        assert.strictEqual(lgPathTrue.status, 'ok');
+        assert.strictEqual(lgPathTrue.structurally_explorable, true);
+
+        const lgPathSan = await bridge.runLeanGateVerifyAsync({ rfchuntRoot: liveRfcRoot, action: 'path', steps: 'untrustedEntry,sanitizer,sinkCall' });
+        assert.strictEqual(lgPathSan.status, 'ok');
+        assert.strictEqual(lgPathSan.structurally_explorable, false);
+
+        const lgParity = await bridge.runLeanGateVerifyAsync({ rfchuntRoot: liveRfcRoot, action: 'verify' });
+        assert.strictEqual(lgParity.status, 'ok', `LeanGate parity failed: ${JSON.stringify(lgParity)}`);
+        assert.strictEqual(lgParity.result.status, 'passed');
+        assert.strictEqual(lgParity.result.cases_checked, 822);
+        assert.strictEqual(lgParity.result.mismatches, 0);
+      }
+      if (fs.existsSync(path.join(liveRfcRoot, 'engine', 'cyberstrike_ai_bridge.py'))) {
+        const vulnDir = path.join(tmpDir, 'cs_audit_target');
+        fs.mkdirSync(vulnDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(vulnDir, 'config.yaml'),
+          'cyberstrike:\n  server:\n    host: 0.0.0.0\n    port: 8080\n  auth:\n    enabled: false\n    password: admin123\n  mcp:\n    host: 0.0.0.0\n    auth_enabled: false\n',
+          'utf8'
+        );
+        const csAudit = await bridge.runCyberStrikeAuditAsync({
+          rfchuntRoot: liveRfcRoot,
+          action: 'audit',
+          target: vulnDir,
+          mode: 'audit',
+          enableLeanGate: true,
+        });
+        assert.strictEqual(csAudit.status, 'ok', `CyberStrikeAI offline audit failed: ${csAudit.stderr_tail}`);
+        assert.ok(csAudit.result && csAudit.result.read_only_enforced === true);
+        assert.strictEqual(csAudit.result.dropped_count, 0);
+        assert.ok(csAudit.result.total_findings >= 2, `Expected >=2 findings on vulnerable config.yaml, got ${csAudit.result.total_findings}`);
+      }
+    } finally {
+      removeDirSafe(tmpDir);
+    }
+  });
+
   // -------------------------------------------------------------------------
   // R5: Static Safety Gate Across All Touched ModelFusion Production Files
   // -------------------------------------------------------------------------

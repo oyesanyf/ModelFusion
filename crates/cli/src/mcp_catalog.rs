@@ -1711,7 +1711,7 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "icon": "🔬",
             "category": "security",
             "label": "RFCHunt All-Engine Ensemble Proxy Audit",
-            "description": "Execute RFCHunt `rfc_hunt_swarm.py --all --ensemble --proxy` (`shell=false`, process-scoped env, strict anti-injection validation) across a target repository or authorized scope",
+            "description": "Execute RFCHunt `rfc_hunt_swarm.py --all --ensemble --proxy` (`shell=false`, process-scoped env, strict anti-injection validation) with defensive read-only CyberStrikeAI bridge and LeanGate explorable-path mathematical accuracy verifier",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1724,7 +1724,13 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
                     "model": {"type": "string", "description": "Optional LLM model override"},
                     "no_llm": {"type": "boolean", "default": false, "description": "Disable optional LLM semantic verification layer"},
                     "stride": {"type": "boolean", "default": false, "description": "Include STRIDE threat model synthesis"},
-                    "quorum": {"type": "integer", "description": "Minimum independent engine quorum for corroboration"}
+                    "quorum": {"type": "integer", "description": "Minimum independent engine quorum for corroboration"},
+                    "enable_cyberstrike_ai": {"type": "boolean", "default": true, "description": "Enable defensive read-only CyberStrikeAI bridge & config/recipe auditor (zero C2/webshell)"},
+                    "cyberstrike_url": {"type": "string", "description": "Optional loopback or authorized CyberStrikeAI base URL for strictly read-only GET /api/health + /api/vulnerabilities ingestion"},
+                    "cyberstrike_token": {"type": "string", "description": "Optional Bearer token passed strictly via process-scoped CYBERSTRIKE_API_TOKEN env (never logged or persisted)"},
+                    "cyberstrike_mode": {"type": "string", "enum": ["auto", "audit", "api"], "default": "auto", "description": "CyberStrikeAI execution mode: auto, audit (offline only), or api (read-only API only)"},
+                    "enable_leangate_path_accuracy": {"type": "boolean", "default": true, "description": "Enable LeanGate explorable-path mathematical accuracy verifier (ExplorablePathAccuracyInvariants.lean)"},
+                    "authorized": {"type": "boolean", "default": false, "description": "Explicit authorization flag for non-loopback read-only targets (never permits C2/webshell or IMDS/RFC1918)"}
                 },
                 "required": ["target"]
             }
@@ -1735,13 +1741,50 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "icon": "⚡",
             "category": "security",
             "label": "RFCHunt Tool Auto-Provisioner",
-            "description": "Execute C:\\harfile\\rfchunt\\autoprovision.py (`shell=false`, process-scoped env) to auto-provision all RFCHunt security tools and isolated Cisco MCP/Skill scanners for HugOS IDE",
+            "description": "Execute RFCHunt `autoprovision.py` (`shell=false`, process-scoped env) to auto-provision all RFCHunt security tools, full-clone CyberStrikeAI (zero --depth 1 shallow clones + tools/bin/cyberstrike.exe), and isolated Cisco MCP/Skill scanners for HugOS IDE",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "force": {"type": "boolean", "default": false, "description": "Force re-provisioning of already installed tools"},
                     "no_models": {"type": "boolean", "default": true, "description": "Skip Ollama model downloads during tool provisioning"},
                     "no_docker": {"type": "boolean", "default": false, "description": "Skip Docker health/autofix checks"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "rfchunt_cyberstrike_audit",
+            "cmd": "@agent cyberstrike ",
+            "icon": "🛡️",
+            "category": "security",
+            "label": "RFCHunt Defensive CyberStrikeAI Auditor",
+            "description": "Run strictly defensive, read-only CyberStrikeAI (Sycun/CyberStrikeAI) offline config/YAML/JSON/.env/recipe auditing, full-clone installation status inspection, or loopback/authorized read-only /api/health + /api/vulnerabilities ingestion with LeanGate path accuracy (zero C2/webshell/implants, lossless dropped_count==0)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["audit", "status"], "default": "audit", "description": "Run defensive audit or inspect local full-clone installation status"},
+                    "target": {"type": "string", "description": "Target local directory or file to audit (default: '.')"},
+                    "mode": {"type": "string", "enum": ["auto", "audit", "api"], "default": "audit", "description": "CyberStrikeAI bridge mode (auto, audit, or api)"},
+                    "cyberstrike_url": {"type": "string", "description": "Optional loopback or authorized CyberStrikeAI base URL (SSRF/C2/webshell blocked fail-closed)"},
+                    "cyberstrike_token": {"type": "string", "description": "Optional Bearer token passed strictly via process-scoped CYBERSTRIKE_API_TOKEN env (never logged)"},
+                    "enable_leangate": {"type": "boolean", "default": true, "description": "Apply LeanGate explorable-path mathematical accuracy gate losslessly"},
+                    "authorized": {"type": "boolean", "default": false, "description": "Explicit authorization for remote read-only CyberStrikeAI API endpoints"},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Validate arguments and installation status without executing scans"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "rfchunt_leangate_verify",
+            "cmd": "@agent leangate ",
+            "icon": "⚖️",
+            "category": "security",
+            "label": "RFCHunt LeanGate Explorable Path Accuracy Verifier",
+            "description": "Invoke RFCHunt LeanGate mathematical proof-of-accuracy oracle (`ExplorablePathAccuracyInvariants.lean` + compiled native `rfchunt-lean-oracle.exe`): verify exhaustive 822-case differential parity, evaluate structural path explorability (`leangate-path`), or evaluate 16-field `ExplorablePathInput` verdicts and bounty eligibility",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["verify", "path", "evaluate"], "default": "verify", "description": "LeanGate action: verify (822-case differential parity), path (structural explorability), or evaluate (16-field verdict)"},
+                    "steps": {"type": "string", "description": "Comma-separated PathStepKind trace for action='path' (e.g. 'untrustedEntry,passthrough,sinkCall')"},
+                    "input": {"type": "object", "description": "16-field ExplorablePathInput JSON object for action='evaluate'"}
                 }
             }
         }),
