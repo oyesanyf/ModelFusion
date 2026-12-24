@@ -9,11 +9,15 @@
 //! - Filters strictly by `@hackerone.com` and `@github.com` senders.
 //! - Scrubs secrets and PII from snippets/subjects before returning `DirectorInboxDelta` records.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 pub const GMAIL_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 
@@ -42,8 +46,28 @@ pub struct RfchuntTestingFreezeEntry {
     pub freeze_start_utc: String,
     #[serde(default)]
     pub freeze_end_utc: String,
+    #[serde(default, alias = "reason")]
+    pub summary: String,
     #[serde(default)]
-    pub reason: String,
+    pub received_at: String,
+    #[serde(default)]
+    pub internal_date_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RfchuntRoeOverride {
+    #[serde(default)]
+    pub program_handle: String,
+    #[serde(default)]
+    pub required_headers: Vec<String>,
+    #[serde(default)]
+    pub requires_wearehackerone_email: bool,
+    #[serde(default)]
+    pub no_third_party_vendors: bool,
+    #[serde(default)]
+    pub stop_at_security_boundary: bool,
+    #[serde(default)]
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -53,39 +77,99 @@ pub struct RfchuntEmailRulesSnapshot {
     #[serde(default)]
     pub updated_at_utc: String,
     #[serde(default)]
-    pub active_rule_flags: std::collections::BTreeMap<String, bool>,
+    pub active_rule_flags: BTreeMap<String, bool>,
     #[serde(default)]
-    pub failure_tag_counts: std::collections::BTreeMap<String, u64>,
+    pub failure_tag_counts: BTreeMap<String, u64>,
     #[serde(default)]
     pub testing_freezes: Vec<RfchuntTestingFreezeEntry>,
+    #[serde(default)]
+    pub program_roe_overrides: BTreeMap<String, RfchuntRoeOverride>,
     #[serde(default)]
     pub deprecated_components: Vec<String>,
 }
 
+fn parse_freeze_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    None
+}
+
+impl RfchuntTestingFreezeEntry {
+    /// Returns true if this freeze entry is active at `now` (fail-closed on open/dateless bounds).
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        let start = parse_freeze_timestamp(&self.freeze_start_utc);
+        let end = parse_freeze_timestamp(&self.freeze_end_utc);
+        match (start, end) {
+            (Some(s), Some(e)) => now >= s && now <= e,
+            (None, Some(e)) => now <= e,
+            (Some(s), None) => now >= s,
+            (None, None) => {
+                let recv = if self.internal_date_ms > 0 {
+                    DateTime::from_timestamp_millis(self.internal_date_ms)
+                } else {
+                    parse_freeze_timestamp(&self.received_at)
+                };
+                match recv {
+                    Some(dt) => {
+                        now >= (dt - ChronoDuration::days(1))
+                            && now <= (dt + ChronoDuration::days(14))
+                    }
+                    None => true,
+                }
+            }
+        }
+    }
+}
+
 impl RfchuntEmailRulesSnapshot {
-    /// Returns true if `program_handle` is inside an active email-announced testing freeze at `now`.
+    /// Returns true if `program_handle` (or a `handle_*` / `handle-*` variant) is inside an
+    /// active email-announced testing freeze at `now`.
     pub fn is_program_frozen_at(&self, program_handle: &str, now: DateTime<Utc>) -> bool {
         let needle = program_handle.trim().to_ascii_lowercase();
         if needle.is_empty() {
             return false;
         }
         for frz in &self.testing_freezes {
-            if frz.program_handle.trim().to_ascii_lowercase() != needle {
+            let fh = frz.program_handle.trim().to_ascii_lowercase();
+            if fh.is_empty() {
                 continue;
             }
-            let start = DateTime::parse_from_rfc3339(frz.freeze_start_utc.trim())
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc));
-            let end = DateTime::parse_from_rfc3339(frz.freeze_end_utc.trim())
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc));
-            if let (Some(s), Some(e)) = (start, end) {
-                if now >= s && now <= e {
-                    return true;
-                }
+            let handle_matches = fh == needle
+                || needle.starts_with(&format!("{}_", fh))
+                || needle.starts_with(&format!("{}-", fh));
+            if handle_matches && frz.is_active_at(now) {
+                return true;
             }
         }
         false
+    }
+
+    /// Returns deduplicated lowercase handles of all programs currently in an active testing freeze.
+    pub fn active_frozen_programs_at(&self, now: DateTime<Utc>) -> Vec<String> {
+        let mut out = Vec::new();
+        for frz in &self.testing_freezes {
+            let fh = frz.program_handle.trim().to_ascii_lowercase();
+            if !fh.is_empty() && frz.is_active_at(now) && !out.contains(&fh) {
+                out.push(fh);
+            }
+        }
+        out
+    }
+
+    /// Returns sorted names of all currently active boolean rule flags in the snapshot.
+    pub fn active_rule_names(&self) -> Vec<String> {
+        self.active_rule_flags
+            .iter()
+            .filter_map(|(k, v)| if *v { Some(k.clone()) } else { None })
+            .collect()
     }
 }
 
@@ -108,6 +192,71 @@ pub fn load_rfchunt_email_rules_snapshot(
     Ok(Some(parsed))
 }
 
+/// Fail-closed director preflight check: blocks launching/running a HackerOne target program
+/// when RFCHunt's email rules snapshot records an active testing freeze for any requested handle
+/// (supports single handles or comma-separated lists such as `"ibm,manulife"`).
+pub fn check_program_testing_freeze_in_root(
+    rfchunt_root: &Path,
+    program_spec: &str,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let Some(snap) = load_rfchunt_email_rules_snapshot(rfchunt_root).ok().flatten() else {
+        return Ok(());
+    };
+    let mut blocked: Vec<String> = Vec::new();
+    for raw_part in program_spec.split([',', ';', ' ']) {
+        let handle = raw_part.trim().to_ascii_lowercase();
+        if handle.is_empty() || handle == "all" || handle == "*" {
+            continue;
+        }
+        if snap.is_program_frozen_at(&handle, now) && !blocked.contains(&handle) {
+            blocked.push(handle);
+        }
+    }
+    if blocked.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Program testing freeze active (fail-closed from HackerOne email rules): blocked target(s) [{}]. Pause all testing until the announced freeze window ends.",
+            blocked.join(", ")
+        ))
+    }
+}
+
+/// Builds a compact JSON summary of RFCHunt's discovered HackerOne email rules for the
+/// ModelFusion CLI IDE Threat Hunt Director status endpoint.
+pub fn build_email_rules_status_summary(
+    rfchunt_root: &Path,
+    now: DateTime<Utc>,
+) -> serde_json::Value {
+    match load_rfchunt_email_rules_snapshot(rfchunt_root) {
+        Ok(Some(snap)) => serde_json::json!({
+            "loaded": true,
+            "schema": snap.schema,
+            "updated_at_utc": snap.updated_at_utc,
+            "active_rules": snap.active_rule_names(),
+            "frozen_programs": snap.active_frozen_programs_at(now),
+            "deprecated_components": snap.deprecated_components,
+            "program_roe_overrides": snap.program_roe_overrides,
+            "failure_tag_counts": snap.failure_tag_counts,
+        }),
+        Ok(None) => serde_json::json!({
+            "loaded": false,
+            "active_rules": [],
+            "frozen_programs": [],
+            "deprecated_components": [],
+            "program_roe_overrides": {},
+            "failure_tag_counts": {},
+        }),
+        Err(err) => serde_json::json!({
+            "loaded": false,
+            "error": err,
+            "active_rules": [],
+            "frozen_programs": [],
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GmailSyncResult {
     pub ok: bool,
@@ -122,6 +271,8 @@ pub struct GmailSyncResult {
     pub frozen_programs: Vec<String>,
     #[serde(default)]
     pub discovered_rules: Vec<String>,
+    #[serde(default)]
+    pub program_roe_overrides: BTreeMap<String, RfchuntRoeOverride>,
     pub note: Option<String>,
 }
 
@@ -331,8 +482,98 @@ pub fn extract_discovered_email_rules(combined_lower: &str) -> Vec<String> {
     if combined_lower.contains("x-hackerone-handle") || combined_lower.contains("@wearehackerone.com") {
         push_unique("roe_header_attribution_required");
     }
+    if combined_lower.contains("change the outbound api path")
+        || combined_lower.contains("request still uses the connected credential")
+        || combined_lower.contains("api accepted an unauthorized read or write")
+        || combined_lower.contains("through another user's session")
+        || combined_lower.contains("through another user\u{2019}s session")
+        || combined_lower.contains("does not demonstrate the claimed authorization bypass")
+    {
+        push_unique("offline_outbound_url_rewrite_no_live_authz_impact");
+    }
 
     rules
+}
+
+/// Self-contained RFC 4648 base64url decoder for Gmail REST v1 `format=full` message payloads.
+pub fn decode_base64url_utf8(input: &str) -> String {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return String::new(),
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut chunks = vals.chunks_exact(4);
+    for ch in &mut chunks {
+        out.push((ch[0] << 2) | (ch[1] >> 4));
+        out.push((ch[1] << 4) | (ch[2] >> 2));
+        out.push((ch[2] << 6) | ch[3]);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 2 {
+        out.push((rem[0] << 2) | (rem[1] >> 4));
+    } else if rem.len() == 3 {
+        out.push((rem[0] << 2) | (rem[1] >> 4));
+        out.push((rem[1] << 4) | (rem[2] >> 2));
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extracts plain-text (falling back to stripped HTML) body text from a Gmail REST v1 `payload`.
+pub fn extract_plain_body_from_gmail_payload(payload: &serde_json::Value) -> String {
+    fn walk(part: &serde_json::Value, plain: &mut Vec<String>, html: &mut Vec<String>) {
+        let mime = part
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if let Some(data) = part
+            .get("body")
+            .and_then(|b| b.get("data"))
+            .and_then(|d| d.as_str())
+        {
+            if !data.is_empty() {
+                let decoded = decode_base64url_utf8(data);
+                if !decoded.trim().is_empty() {
+                    if mime == "text/plain" || mime.is_empty() {
+                        plain.push(decoded);
+                    } else if mime == "text/html" {
+                        html.push(decoded);
+                    }
+                }
+            }
+        }
+        if let Some(parts) = part.get("parts").and_then(|p| p.as_array()) {
+            for sub in parts {
+                walk(sub, plain, html);
+            }
+        }
+    }
+
+    let mut plain_chunks = Vec::new();
+    let mut html_chunks = Vec::new();
+    walk(payload, &mut plain_chunks, &mut html_chunks);
+    if !plain_chunks.is_empty() {
+        return plain_chunks.join("\n").trim().to_string();
+    }
+    if html_chunks.is_empty() {
+        return String::new();
+    }
+    let raw_html = html_chunks.join("\n");
+    if let Ok(tag_re) = Regex::new(r"<[^>]+>") {
+        let stripped = tag_re.replace_all(&raw_html, " ");
+        stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        raw_html
+    }
 }
 
 /// Parses a single filtered `@hackerone.com` / `@github.com` Gmail message into a scrubbed `DirectorInboxDelta`.
@@ -343,8 +584,24 @@ pub fn parse_message_into_delta(
     received_at: &str,
     snippet: &str,
 ) -> Option<DirectorInboxDelta> {
+    parse_message_into_delta_with_body(message_id, from_header, subject, received_at, snippet, "")
+}
+
+/// Parses a single filtered `@hackerone.com` / `@github.com` Gmail message using both snippet and decoded full body.
+pub fn parse_message_into_delta_with_body(
+    message_id: &str,
+    from_header: &str,
+    subject: &str,
+    received_at: &str,
+    snippet: &str,
+    body_text: &str,
+) -> Option<DirectorInboxDelta> {
     let sender = extract_allowed_sender_email(from_header)?;
-    let combined_text = format!("{} {}", subject, snippet);
+    let combined_text = if body_text.trim().is_empty() {
+        format!("{} {}", subject, snippet)
+    } else {
+        format!("{} {} {}", subject, snippet, body_text)
+    };
     let combined_lower = combined_text.to_ascii_lowercase();
     let discovered_rules = if sender.ends_with("@hackerone.com") {
         extract_discovered_email_rules(&combined_lower)
@@ -355,6 +612,15 @@ pub fn parse_message_into_delta(
         && discovered_rules
             .iter()
             .any(|r| r == "program_testing_freeze_active");
+
+    let has_h1_report_id = sender.ends_with("@hackerone.com")
+        && Regex::new(r"#\d{5,9}\b")
+            .map(|re| re.is_match(&combined_text))
+            .unwrap_or(false);
+    let has_triage_rule = sender.ends_with("@hackerone.com")
+        && discovered_rules.iter().any(|r| {
+            r != "program_testing_freeze_active" && r != "roe_header_attribution_required"
+        });
 
     let (kind, priority_score) = if testing_freeze_active {
         ("testing_freeze".to_string(), 0.95)
@@ -381,7 +647,9 @@ pub fn parse_message_into_delta(
             || combined_lower.contains("informative")
             || combined_lower.contains("not applicable")
             || combined_lower.contains("report #")
-            || combined_lower.contains("state changed"))
+            || combined_lower.contains("state changed")
+            || has_h1_report_id
+            || has_triage_rule)
     {
         ("triage_update".to_string(), 0.80)
     } else if sender.ends_with("@hackerone.com")
@@ -573,6 +841,22 @@ pub async fn run_gmail_readonly_sync(
     extra_query: Option<&str>,
 ) -> std::result::Result<GmailSyncResult, (u16, String)> {
     let capped_max = max_results.clamp(1, 100);
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let rules_snapshot = load_rfchunt_email_rules_snapshot(&rfchunt_root).ok().flatten();
+    let now_utc = Utc::now();
+    let snap_frozen: Vec<String> = rules_snapshot
+        .as_ref()
+        .map(|s| s.active_frozen_programs_at(now_utc))
+        .unwrap_or_default();
+    let snap_rules: Vec<String> = rules_snapshot
+        .as_ref()
+        .map(|s| s.active_rule_names())
+        .unwrap_or_default();
+    let snap_roe: BTreeMap<String, RfchuntRoeOverride> = rules_snapshot
+        .as_ref()
+        .map(|s| s.program_roe_overrides.clone())
+        .unwrap_or_default();
+
     let token_source = discover_token_source().map_err(|e| (403, e))?;
 
     let Some(src) = token_source else {
@@ -586,10 +870,11 @@ pub async fn run_gmail_readonly_sync(
                 matched_count: 0,
                 deltas: Vec::new(),
                 queued_targets: Vec::new(),
-                frozen_programs: Vec::new(),
-                discovered_rules: Vec::new(),
+                frozen_programs: snap_frozen,
+                discovered_rules: snap_rules,
+                program_roe_overrides: snap_roe,
                 note: Some(
-                    "dry_run: RFCHUNT_GMAIL_ACCESS_TOKEN and gmail_token.json are not configured; zero mutations performed".to_string(),
+                    "dry_run: RFCHUNT_GMAIL_ACCESS_TOKEN and gmail_token.json are not configured; loaded RFCHunt email rules snapshot read-only with zero mutations".to_string(),
                 ),
             });
         }
@@ -634,10 +919,11 @@ pub async fn run_gmail_readonly_sync(
             matched_count: 0,
             deltas: Vec::new(),
             queued_targets: Vec::new(),
-            frozen_programs: Vec::new(),
-            discovered_rules: Vec::new(),
+            frozen_programs: snap_frozen,
+            discovered_rules: snap_rules,
+            program_roe_overrides: snap_roe,
             note: Some(
-                "dry_run: verified strict https://www.googleapis.com/auth/gmail.readonly scope; skipped live Gmail inbox fetch and state persistence".to_string(),
+                "dry_run: verified strict https://www.googleapis.com/auth/gmail.readonly scope and loaded RFCHunt email rules snapshot read-only; skipped live Gmail inbox fetch and state persistence".to_string(),
             ),
         });
     }
@@ -686,99 +972,113 @@ pub async fn run_gmail_readonly_sync(
 
     let mut deltas = Vec::new();
     let mut queued_targets: Vec<String> = Vec::new();
-    let mut frozen_programs: Vec<String> = Vec::new();
-    let mut discovered_rules: Vec<String> = Vec::new();
-    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
-    let rules_snapshot = load_rfchunt_email_rules_snapshot(&rfchunt_root).ok().flatten();
-    let now_utc = Utc::now();
+    let mut frozen_programs: Vec<String> = snap_frozen;
+    let mut discovered_rules: Vec<String> = snap_rules;
     let messages_scanned = msg_ids.len();
 
-    for msg_id in msg_ids {
-        if !msg_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    // Semaphore-bounded concurrent GET-only fetch with format=full so full HackerOne email bodies
+    // (not just 160-char snippets) are evaluated for triage/policy rule discovery.
+    let sem = Arc::new(Semaphore::new(6));
+    let mut join_set: JoinSet<(usize, Option<DirectorInboxDelta>)> = JoinSet::new();
+    for (idx, msg_id) in msg_ids.into_iter().enumerate() {
+        if !msg_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
             continue;
         }
-        let msg_url = format!(
-            "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}",
-            msg_id
-        );
-        let msg_resp = match client
-            .get(&msg_url)
-            .bearer_auth(&access_token)
-            .query(&[
-                ("format", "metadata"),
-                ("metadataHeaders", "From"),
-                ("metadataHeaders", "Subject"),
-                ("metadataHeaders", "Date"),
-            ])
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => continue,
-        };
-
-        let msg_json: serde_json::Value = match msg_resp.json().await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let headers = msg_json
-            .get("payload")
-            .and_then(|p| p.get("headers"))
-            .and_then(|h| h.as_array());
-        let mut from_hdr = String::new();
-        let mut subject_hdr = String::new();
-        let mut date_hdr = String::new();
-
-        if let Some(hdrs) = headers {
-            for h in hdrs {
-                let name = h.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let val = h.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                if name.eq_ignore_ascii_case("From") {
-                    from_hdr = val.to_string();
-                } else if name.eq_ignore_ascii_case("Subject") {
-                    subject_hdr = val.to_string();
-                } else if name.eq_ignore_ascii_case("Date") {
-                    date_hdr = val.to_string();
-                }
-            }
-        }
-        let snippet = msg_json
-            .get("snippet")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        if let Some(delta) = parse_message_into_delta(
-            &msg_id,
-            &from_hdr,
-            &subject_hdr,
-            &date_hdr,
-            snippet,
-        ) {
-            for rule_tag in &delta.discovered_rules {
-                if !discovered_rules.contains(rule_tag) {
-                    discovered_rules.push(rule_tag.clone());
-                }
-            }
-            if let Some(ref handle) = delta.program_handle {
-                let is_snap_frozen = rules_snapshot
-                    .as_ref()
-                    .map(|snap| snap.is_program_frozen_at(handle, now_utc))
-                    .unwrap_or(false);
-                if delta.testing_freeze_active || is_snap_frozen {
-                    let norm_h = handle.to_ascii_lowercase();
-                    if !frozen_programs.contains(&norm_h) {
-                        frozen_programs.push(norm_h.clone());
+        let sem_c = Arc::clone(&sem);
+        let client_c = client.clone();
+        let token_c = access_token.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (idx, None);
+            };
+            let msg_url = format!(
+                "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}",
+                msg_id
+            );
+            let msg_resp = match client_c
+                .get(&msg_url)
+                .bearer_auth(&token_c)
+                .query(&[("format", "full")])
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                _ => return (idx, None),
+            };
+            let msg_json: serde_json::Value = match msg_resp.json().await {
+                Ok(v) => v,
+                Err(_) => return (idx, None),
+            };
+            let payload_val = msg_json.get("payload").unwrap_or(&serde_json::Value::Null);
+            let headers = payload_val.get("headers").and_then(|h| h.as_array());
+            let mut from_hdr = String::new();
+            let mut subject_hdr = String::new();
+            let mut date_hdr = String::new();
+            if let Some(hdrs) = headers {
+                for h in hdrs {
+                    let name = h.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let val = h.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.eq_ignore_ascii_case("From") {
+                        from_hdr = val.to_string();
+                    } else if name.eq_ignore_ascii_case("Subject") {
+                        subject_hdr = val.to_string();
+                    } else if name.eq_ignore_ascii_case("Date") {
+                        date_hdr = val.to_string();
                     }
-                    queued_targets.retain(|t| !t.eq_ignore_ascii_case(&norm_h));
-                } else if !frozen_programs.iter().any(|f| f.eq_ignore_ascii_case(handle))
-                    && !queued_targets.iter().any(|t| t.eq_ignore_ascii_case(handle))
-                {
-                    queued_targets.push(handle.clone());
                 }
             }
-            deltas.push(delta);
+            let snippet = msg_json
+                .get("snippet")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let body_text = extract_plain_body_from_gmail_payload(payload_val);
+            let parsed = parse_message_into_delta_with_body(
+                &msg_id,
+                &from_hdr,
+                &subject_hdr,
+                &date_hdr,
+                snippet,
+                &body_text,
+            );
+            (idx, parsed)
+        });
+    }
+
+    let mut ordered_deltas: Vec<(usize, DirectorInboxDelta)> = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, Some(delta))) = res {
+            ordered_deltas.push((idx, delta));
         }
+    }
+    ordered_deltas.sort_by_key(|(idx, _)| *idx);
+
+    for (_idx, delta) in ordered_deltas {
+        for rule_tag in &delta.discovered_rules {
+            if !discovered_rules.contains(rule_tag) {
+                discovered_rules.push(rule_tag.clone());
+            }
+        }
+        if let Some(ref handle) = delta.program_handle {
+            let is_snap_frozen = rules_snapshot
+                .as_ref()
+                .map(|snap| snap.is_program_frozen_at(handle, now_utc))
+                .unwrap_or(false);
+            if delta.testing_freeze_active || is_snap_frozen {
+                let norm_h = handle.to_ascii_lowercase();
+                if !frozen_programs.contains(&norm_h) {
+                    frozen_programs.push(norm_h.clone());
+                }
+                queued_targets.retain(|t| !t.eq_ignore_ascii_case(&norm_h));
+            } else if !frozen_programs.iter().any(|f| f.eq_ignore_ascii_case(handle))
+                && !queued_targets.iter().any(|t| t.eq_ignore_ascii_case(handle))
+            {
+                queued_targets.push(handle.clone());
+            }
+        }
+        deltas.push(delta);
     }
 
     let matched_count = deltas.len();
@@ -804,6 +1104,7 @@ pub async fn run_gmail_readonly_sync(
         queued_targets,
         frozen_programs,
         discovered_rules,
+        program_roe_overrides: snap_roe,
         note: None,
     })
 }
@@ -1032,8 +1333,127 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert!(snap.is_program_frozen_at("manulife", during_freeze));
+        assert!(snap.is_program_frozen_at("manulife_vdp", during_freeze));
+        assert!(snap.is_program_frozen_at("manulife-ca", during_freeze));
         assert!(!snap.is_program_frozen_at("manulife", after_freeze));
         assert!(!snap.is_program_frozen_at("ibm", during_freeze));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_cloudflare_4337681_full_body_decode_roe_overrides_and_dateless_freeze() {
+        // 1. Real RFCHunt JSON uses `"summary"` (not `"reason"`) + `program_roe_overrides` + dateless freeze
+        let tmp_root = std::env::temp_dir().join(format!(
+            "mf_h1_rules_snap_v2_{}",
+            std::process::id()
+        ));
+        let rules_dir = tmp_root.join("reports").join("rl_calibration");
+        std::fs::create_dir_all(&rules_dir).expect("create temp rules dir");
+        let rules_json = serde_json::json!({
+            "schema": "rfchunt_hackerone_email_rules_v1",
+            "updated_at_utc": "2026-12-24T17:55:00+00:00",
+            "active_rule_flags": {
+                "enforce_live_api_authz_impact_proof": true,
+                "enforce_program_testing_freeze": true
+            },
+            "testing_freezes": [
+                {
+                    "program_handle": "manulife",
+                    "freeze_start_utc": "2026-12-23T00:00:00+00:00",
+                    "freeze_end_utc": "2027-01-08T00:00:00+00:00",
+                    "summary": "Manulife Year-End Testing Freeze"
+                },
+                {
+                    "program_handle": "acme_dateless",
+                    "freeze_start_utc": "",
+                    "freeze_end_utc": "",
+                    "received_at": "Tue, 22 Dec 2026 12:00:00 +0000",
+                    "internal_date_ms": 0,
+                    "summary": "Holiday Freeze"
+                }
+            ],
+            "program_roe_overrides": {
+                "anthropic": {
+                    "program_handle": "anthropic",
+                    "required_headers": ["X-HackerOne-Handle"],
+                    "requires_wearehackerone_email": true,
+                    "no_third_party_vendors": true,
+                    "stop_at_security_boundary": true,
+                    "summary": "Anthropic Holiday Reminder!"
+                }
+            }
+        });
+        std::fs::write(
+            rules_dir.join("hackerone_email_rules.json"),
+            serde_json::to_string_pretty(&rules_json).unwrap(),
+        )
+        .expect("write rules snapshot");
+
+        let snap = load_rfchunt_email_rules_snapshot(&tmp_root)
+            .expect("load must succeed")
+            .expect("snapshot must exist");
+        assert_eq!(snap.testing_freezes[0].summary, "Manulife Year-End Testing Freeze");
+        assert!(snap.program_roe_overrides.contains_key("anthropic"));
+        assert_eq!(
+            snap.program_roe_overrides["anthropic"].required_headers,
+            vec!["X-HackerOne-Handle".to_string()]
+        );
+
+        let dec25 = DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let jan20 = DateTime::parse_from_rfc3339("2027-01-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(snap.is_program_frozen_at("acme_dateless", dec25));
+        assert!(!snap.is_program_frozen_at("acme_dateless", jan20));
+
+        // 2. Full-body base64url extraction catches Cloudflare #4337681 even when snippet is truncated
+        // Base64url of: "We confirmed a tool argument can change the outbound API path. The request still uses the connected credential. The evidence does not show that the API accepted an unauthorized read or write."
+        let b64_body = "V2UgY29uZmlybWVkIGEgdG9vbCBhcmd1bWVudCBjYW4gY2hhbmdlIHRoZSBvdXRib3VuZCBBUEkgcGF0aC4gVGhlIHJlcXVlc3Qgc3RpbGwgdXNlcyB0aGUgY29ubmVjdGVkIGNyZWRlbnRpYWwuIFRoZSBldmlkZW5jZSBkb2VzIG5vdCBzaG93IHRoYXQgdGhlIEFQSSBhY2NlcHRlZCBhbiB1bmF1dGhvcml6ZWQgcmVhZCBvciB3cml0ZS4";
+        let payload = serde_json::json!({
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {
+                    "mimeType": "text/plain",
+                    "body": { "data": b64_body }
+                }
+            ]
+        });
+        let extracted = extract_plain_body_from_gmail_payload(&payload);
+        assert!(extracted.contains("connected credential"));
+
+        let cf_delta = parse_message_into_delta_with_body(
+            "1a2a8fe1764e89c4",
+            "\"cloudflare_security (via HackerOne)\" <no-reply@hackerone.com>",
+            "[cloudflare] #4337681: Path Traversal in mcp-server-cloudflare",
+            "Thu, 24 Dec 2026 16:59:13 +0000",
+            "Thank you for the detailed report and offline tests.",
+            &extracted,
+        )
+        .expect("cloudflare N/A email must parse");
+        assert_eq!(cf_delta.kind, "triage_update");
+        assert_eq!(cf_delta.program_handle.as_deref(), Some("cloudflare"));
+        assert!(cf_delta
+            .discovered_rules
+            .iter()
+            .any(|r| r == "offline_outbound_url_rewrite_no_live_authz_impact"));
+
+        // 3. Director freeze guard + status summary helpers
+        assert!(check_program_testing_freeze_in_root(&tmp_root, "manulife", dec25).is_err());
+        assert!(check_program_testing_freeze_in_root(&tmp_root, "ibm,manulife_vdp", dec25).is_err());
+        assert!(check_program_testing_freeze_in_root(&tmp_root, "ibm,rails", dec25).is_ok());
+        assert!(check_program_testing_freeze_in_root(&tmp_root, "manulife", jan20).is_ok());
+
+        let status = build_email_rules_status_summary(&tmp_root, dec25);
+        assert_eq!(status.get("loaded").and_then(|v| v.as_bool()), Some(true));
+        let frozen_list = status
+            .get("frozen_programs")
+            .and_then(|v| v.as_array())
+            .expect("frozen_programs array");
+        assert!(frozen_list.iter().any(|v| v.as_str() == Some("manulife")));
+        assert!(frozen_list.iter().any(|v| v.as_str() == Some("acme_dateless")));
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
