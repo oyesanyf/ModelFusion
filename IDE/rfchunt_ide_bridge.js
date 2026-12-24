@@ -1889,7 +1889,8 @@ function validateCyberStrikeToken(token) {
 function _isBlockedSsrfHost(hostname) {
   const h = String(hostname || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
   if (!h) return true;
-  if (h === 'metadata.google.internal' || h === 'metadata.goog' || h === 'metadata' || h === 'instance-data' || h.endsWith('.internal')) {
+  // Block cloud metadata hostnames (including *.internal, *.goog metadata aliases, and instance-data)
+  if (h === 'metadata' || h === 'instance-data' || h.endsWith('.internal') || h.startsWith('metadata.')) {
     return true;
   }
   if (/^\d+$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) return true;
