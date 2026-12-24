@@ -195,6 +195,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'runFormalChatCommandAsync' in content
         and 'runCyberStrikeAuditAsync' in content
         and 'runLeanGateVerifyAsync' in content
+        and 'leangateEvalM' in content
         and 'monorepoDiffFirst' in content
         and 'monorepoFullTreeFallback' in content
         and 'director_log_router.js' in content
@@ -536,23 +537,25 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  if (_logRouter) _logRouter.showChannel(\"rfchunt\", true);\n"
         f"                  const wsFolders = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
         f"                  const defaultTarget = (wsFolders[0] && wsFolders[0].uri && wsFolders[0].uri.fsPath) || process.cwd();\n"
-        f"                  const csAction = /\\bstatus\\b/i.test(prompt) ? \"status\" : \"audit\";\n"
+        f"                  const stripCsQ = (v) => (v ? String(v).replace(/^[\"']|[\"']$/g, \"\") : undefined);\n"
+        f"                  const csAfterCmd = prompt.replace(/^\\/?cyberstrike\\b\\s*/i, \"\").trim();\n"
+        f"                  const csAction = /^(?:\\/?status|--status)(?:\\s|$)/i.test(csAfterCmd) ? \"status\" : \"audit\";\n"
         f"                  const csModeM = prompt.match(/--(?:cyberstrike-mode|mode)(?:=|\\s+)([a-zA-Z]+)/i);\n"
-        f"                  const csUrlM = prompt.match(/--(?:cyberstrike-url|url)(?:=|\\s+)([^\\s]+)/i);\n"
-        f"                  const csTokM = prompt.match(/--(?:cyberstrike-token|token)(?:=|\\s+)([^\\s]+)/i);\n"
-        f"                  const cleanedCs = prompt\n"
-        f"                    .replace(/^\\/?cyberstrike\\b/i, \"\")\n"
-        f"                    .replace(/--(?:cyberstrike-mode|mode|cyberstrike-url|url|cyberstrike-token|token)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
+        f"                  const csUrlM = prompt.match(/--(?:cyberstrike-url|url)(?:=|\\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\\s]+))/i);\n"
+        f"                  const csTokM = prompt.match(/--(?:cyberstrike-token|token)(?:=|\\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\\s]+))/i);\n"
+        f"                  const csTgtM = prompt.match(/--(?:target|folder|repo|dir)(?:=|\\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\\s]+))/i);\n"
+        f"                  const cleanedCs = csAfterCmd\n"
+        f"                    .replace(/--(?:cyberstrike-mode|mode|cyberstrike-url|url|cyberstrike-token|token|target|folder|repo|dir)(?:=|\\s+)(?:\"[^\"]+\"|'[^']+'|[^\\s]+)/gi, \"\")\n"
         f"                    .replace(/--(?:dry-run|authorized|no-leangate-path-accuracy|leangate-path-accuracy|status)\\b/gi, \"\")\n"
         f"                    .trim();\n"
-        f"                  const csTarget = cleanedCs.split(/\\s+/).find((t) => t && !t.startsWith(\"-\") && t.toLowerCase() !== \"status\") || defaultTarget;\n"
+        f"                  const csTarget = stripCsQ(csTgtM && (csTgtM[1] || csTgtM[2] || csTgtM[3])) || cleanedCs.split(/\\s+/).find((t) => t && !t.startsWith(\"-\") && t.toLowerCase() !== \"audit\") || defaultTarget;\n"
         f"                  stream.progress(csAction === \"status\" ? \"Checking CyberStrikeAI full-clone status...\" : `Running defensive read-only CyberStrikeAI audit on ${{csTarget}}...`);\n"
         f"                  const res = await _bridge.runCyberStrikeAuditAsync({{\n"
         f"                    action: csAction,\n"
         f"                    target: csTarget,\n"
         f"                    mode: csModeM ? csModeM[1] : \"audit\",\n"
-        f"                    cyberStrikeUrl: csUrlM ? csUrlM[1] : undefined,\n"
-        f"                    cyberStrikeToken: csTokM ? csTokM[1] : undefined,\n"
+        f"                    cyberStrikeUrl: stripCsQ(csUrlM && (csUrlM[1] || csUrlM[2] || csUrlM[3])),\n"
+        f"                    cyberStrikeToken: stripCsQ(csTokM && (csTokM[1] || csTokM[2] || csTokM[3])),\n"
         f"                    authorized: /--authorized\\b/i.test(prompt),\n"
         f"                    enableLeanGate: !/--no-leangate-path-accuracy\\b/i.test(prompt),\n"
         f"                    dryRun: /--dry-run\\b/i.test(prompt),\n"
@@ -563,11 +566,14 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                if (cmd === \"leangate\" || (participantRole === \"rfchunt\" && /^\\/?leangate\\b/i.test(prompt))) {{\n"
         f"                  if (_logRouter) _logRouter.showChannel(\"rfchunt\", true);\n"
         f"                  const stepsM = prompt.match(/--steps(?:=|\\s+)([^\\s]+)/i) || prompt.match(/\\bpath\\s+([^\\s]+)/i);\n"
-        f"                  const lgAction = stepsM ? \"path\" : \"verify\";\n"
-        f"                  stream.progress(lgAction === \"path\" ? \"Checking LeanGate path explorability via compiled Lean 4 oracle...\" : \"Running LeanGate differential parity verification...\");\n"
+        f"                  const leangateEvalM = prompt.match(/(?:--eval(?:=|\\s+)|\\b(?:eval|evaluate)\\s+)(\\{{[\\s\\S]*\\}})\\s*$/i);\n"
+        f"                  const lgAction = leangateEvalM ? \"evaluate\" : (stepsM ? \"path\" : \"verify\");\n"
+        f"                  const lgInput = leangateEvalM ? JSON.parse(leangateEvalM[1]) : undefined;\n"
+        f"                  stream.progress(lgAction === \"evaluate\" ? \"Evaluating LeanGate gate verdict via compiled Lean 4 oracle...\" : (lgAction === \"path\" ? \"Checking LeanGate path explorability via compiled Lean 4 oracle...\" : \"Running LeanGate differential parity verification...\"));\n"
         f"                  const res = await _bridge.runLeanGateVerifyAsync({{\n"
         f"                    action: lgAction,\n"
         f"                    steps: stepsM ? stepsM[1] : undefined,\n"
+        f"                    input: lgInput,\n"
         f"                  }});\n"
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: \"leangate\", status: res.status }} }};\n"
@@ -700,6 +706,14 @@ def _build_autoprovision_block_js() -> str:
         '                  } catch (_lkErr) { _apLock = { acquired: false }; }\n'
         '                }\n'
         '                if (_apLock && _apLock.acquired) {\n'
+        '                  // Release parent pre-check lock BEFORE spawning autoprovision.py so the child\n'
+        '                  // owns tools/.autoprovision.lock with its own PID instead of self-deadlocking.\n'
+        '                  try {\n'
+        '                    const _brMod = require(_pathAp.join(__dirname, "rfchunt_ide_bridge.js"));\n'
+        '                    _brMod.releaseAutoProvisionLock(_apLock);\n'
+        '                  } catch (_) {\n'
+        '                    try { if (_fsRf.existsSync(_apLockPath)) _fsRf.unlinkSync(_apLockPath); } catch (_) {}\n'
+        '                  }\n'
         '                  const _apChild = _cpRf.spawn(_rfPy, [_apScript, "--no-models", "--json-stream", "--parent-pid", String(process.pid)], {\n'
         '                    cwd: _rfRoot,\n'
         '                    env: Object.assign({}, process.env, _rfEnv),\n'
@@ -711,16 +725,6 @@ def _build_autoprovision_block_js() -> str:
         '                  if (_apRouter && typeof _apRouter.attachChildProcess === "function") {\n'
         '                    _apRouter.attachChildProcess("provision", _apChild, "autoprovision");\n'
         '                  }\n'
-        '                  const _releaseApLock = () => {\n'
-        '                    try {\n'
-        '                      const _brMod = require(_pathAp.join(__dirname, "rfchunt_ide_bridge.js"));\n'
-        '                      _brMod.releaseAutoProvisionLock(_apLock);\n'
-        '                    } catch (_) {\n'
-        '                      try { if (_fsRf.existsSync(_apLockPath)) _fsRf.unlinkSync(_apLockPath); } catch (_) {}\n'
-        '                    }\n'
-        '                  };\n'
-        '                  _apChild.once("close", _releaseApLock);\n'
-        '                  _apChild.once("error", _releaseApLock);\n'
         '                  if (_apChild && typeof _apChild.unref === "function") _apChild.unref();\n'
         '                  if (this.logService) this.logService.info("ModelFusionMcpDefinitionProvider: Started background RFCHunt autoprovision.py (provision OutputChannel) from " + _rfRoot);\n'
         '                } else if (this.logService) {\n'
@@ -841,9 +845,13 @@ def patch_extension_mcp_provider_content(content: str, rfchunt_root: Path | None
             content, count = pattern.subn(_repl, content, count=1)
             if count > 0:
                 any_changed = True
-    elif ".autoprovision.lock" not in content or "--json-stream" not in content:
+    elif (
+        ".autoprovision.lock" not in content
+        or "--json-stream" not in content
+        or "Release parent pre-check lock BEFORE spawning autoprovision.py" not in content
+    ):
         old_ap_pat = re.compile(
-            r'            const _apScript = _rfRoot \+ "\\\\autoprovision\.py";[\s\S]*?catch \(_apErr\) \{\}\n            \}',
+            r'            const _apScript = (?:_rfRoot \+ "\\\\autoprovision\.py"|_pathRfMod\.join\(_rfRoot, "autoprovision\.py"\));[\s\S]*?catch \(_apErr\) \{\}\n            \}',
             re.MULTILINE,
         )
         if old_ap_pat.search(content):
@@ -947,10 +955,10 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @raptor, @formal, @hackerone, @agent, @vscode, @terminal)"},
         {"name": "hunt247", "description": "Show @hunt247 24/7 autonomous hunter commands, flags, CDP :9222 reuse, and log tips"},
         {"name": "director", "description": "Show @director 7-stage Threat Hunt Director commands, local_only=true note, and log tips"},
-        {"name": "rfchunt", "description": "Show @rfchunt 15 security scanner commands and CLI/ensemble flags"},
+        {"name": "rfchunt", "description": "Show @rfchunt 17 security scanner commands (incl. /cyberstrike, /leangate) and CLI/ensemble flags"},
         {"name": "raptor", "description": "Show @raptor 16 RAPTOR audit commands, auto-routing, and --authorized/--no-exploits safety notes"},
         {"name": "formal", "description": "Show @formal 14 multi-prover formal verification, diff-fuzzer, and Signal Shield commands"},
-        {"name": "hackerone", "description": "Show @hackerone 15 HackerOne HITL workflow commands, /api, /package-poc, and /save-portal-drafts"},
+        {"name": "hackerone", "description": "Show @hackerone 17 HackerOne HITL workflow commands, /cyberstrike, /leangate, /api, /package-poc, and /save-portal-drafts"},
         {"name": "agent", "description": "Show @agent Computer Use, UI-TARS, Exam Solver, Decision Engine, and update slash commands"},
         {"name": "cli", "description": "Show Master CLI binaries (cli.exe/cliide.exe/clibrowser.exe/climcp.exe), flags, and WDSI commands"},
         {"name": "shortcuts", "description": "Cheat sheet of common HugOS IDE & bug bounty workflows"},
@@ -1055,11 +1063,15 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
                     if len(filtered_cmds) != len(cmds):
                         cmds[:] = filtered_cmds
                         modified = True
-                    have_c = {c.get("name") for c in cmds if isinstance(c, dict)}
+                    by_name = {c.get("name"): c for c in cmds if isinstance(c, dict) and c.get("name")}
                     for nc in np["commands"]:
-                        if nc["name"] not in have_c:
+                        existing_c = by_name.get(nc["name"])
+                        if existing_c is None:
                             cmds.append(nc)
-                            have_c.add(nc["name"])
+                            by_name[nc["name"]] = nc
+                            modified = True
+                        elif nc.get("description") and existing_c.get("description") != nc["description"]:
+                            existing_c["description"] = nc["description"]
                             modified = True
 
     slash_additions = [

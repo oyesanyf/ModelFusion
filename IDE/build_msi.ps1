@@ -957,6 +957,16 @@ foreach ($vDir in $versionedDirs) {
             Write-Host "[ERROR] Failed to sync mcp\rfchunt to $vRfcHuntDir (robocopy exit=$LASTEXITCODE): $rcVLog" -ForegroundColor Red
             Exit 1
         }
+        # Re-stage compiled native Lean 4 LeanGate oracle into versioned runtime dir (robocopy /XD .lake omits .lake/build/bin)
+        $srcVOracle = Join-Path $srcBundledRfcHunt "formal\lean4\.lake\build\bin\rfchunt-lean-oracle.exe"
+        if (-not (Test-Path $srcVOracle)) {
+            $srcVOracle = Join-Path $srcBundledRfcHunt "tools\bin\rfchunt-lean-oracle.exe"
+        }
+        if (Test-Path $srcVOracle) {
+            $vLakeBinDir = Join-Path $vRfcHuntDir "formal\lean4\.lake\build\bin"
+            New-Item -ItemType Directory -Force -Path $vLakeBinDir | Out-Null
+            Copy-Item -Path $srcVOracle -Destination (Join-Path $vLakeBinDir "rfchunt-lean-oracle.exe") -Force
+        }
     }
     Write-Host "[OK] Fully synchronized versioned runtime directory: $($vDir.Name)" -ForegroundColor Green
 }

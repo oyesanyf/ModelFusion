@@ -147,7 +147,7 @@ pub fn resolve_rfchunt_entrypoint(root: &Path) -> PathBuf {
     swarm
 }
 
-/// Resolves the Python executable (`RFCHUNT_PYTHON` env -> `root/.venv` -> `"python"`).
+/// Resolves the Python executable (`RFCHUNT_PYTHON` env -> `root/.venv` -> `C:\Python314\python.exe` -> `"python"`).
 pub fn resolve_rfchunt_python(root: &Path) -> String {
     if let Ok(py) = std::env::var("RFCHUNT_PYTHON") {
         let trimmed = py.trim();
@@ -162,6 +162,13 @@ pub fn resolve_rfchunt_python(root: &Path) -> String {
     let unix_venv = root.join(".venv").join("bin").join("python");
     if unix_venv.is_file() {
         return unix_venv.to_string_lossy().into_owned();
+    }
+    #[cfg(windows)]
+    {
+        let py314 = Path::new(r"C:\Python314\python.exe");
+        if py314.is_file() {
+            return py314.to_string_lossy().into_owned();
+        }
     }
     "python".to_string()
 }
@@ -1341,7 +1348,7 @@ pub fn validate_cyberstrike_token(token: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn percent_decode_ascii_lower(input: &str) -> String {
+fn percent_decode_once_ascii_lower(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
@@ -1361,8 +1368,48 @@ fn percent_decode_ascii_lower(input: &str) -> String {
     out
 }
 
+/// Iteratively percent-decodes up to 6 rounds until fixpoint so double/multi-encoded
+/// C2/webshell paths (e.g. `/api%252fc2`) and mixed malformed `%ZZ` sequences cannot bypass checks.
+fn percent_decode_iterative_ascii_lower(input: &str) -> String {
+    let mut cur = input.to_ascii_lowercase();
+    for _ in 0..6 {
+        let next = percent_decode_once_ascii_lower(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Normalizes a URL path (collapsing repeated `/` and resolving `.` / `..` dot segments)
+/// while preserving any `?query` or `#fragment` suffix for forbidden-token inspection.
+fn normalize_url_rest_lower(rest_lower: &str) -> (String, Vec<String>) {
+    let split_idx = rest_lower.find(['?', '#']).unwrap_or(rest_lower.len());
+    let path_part = &rest_lower[..split_idx];
+    let suffix_part = &rest_lower[split_idx..];
+
+    let mut stack: Vec<String> = Vec::new();
+    for seg in path_part.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(seg.to_string());
+    }
+    let norm_path = if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    };
+    (format!("{}{}", norm_path, suffix_part), stack)
+}
+
 fn is_obfuscated_numeric_ipv4(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
         return false;
     }
@@ -1392,20 +1439,27 @@ fn is_obfuscated_numeric_ipv4(host: &str) -> bool {
 }
 
 /// Returns `true` if `host` is a non-loopback private, RFC1918, link-local/IMDS, CGNAT,
-/// unspecified, ULA, multicast, or IPv4-mapped IPv6 literal that must ALWAYS be blocked.
+/// unspecified, ULA, multicast, IPv4-mapped, IPv4-compatible, NAT64, or metadata host
+/// that must ALWAYS be blocked.
 fn is_blocked_ssrf_ip_or_metadata_host(host: &str) -> bool {
-    let lower = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let raw_trimmed = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if raw_trimmed.is_empty() || raw_trimmed.contains('%') {
+        return true;
+    }
+    let lower = raw_trimmed.trim_end_matches('.');
     if lower.is_empty() {
         return true;
     }
     if matches!(
-        lower.as_str(),
+        lower,
         "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
     ) || lower.ends_with(".internal")
+        || lower.ends_with(".local")
+        || lower.starts_with("metadata.")
     {
         return true;
     }
-    if is_obfuscated_numeric_ipv4(&lower) {
+    if is_obfuscated_numeric_ipv4(lower) {
         return true;
     }
     if let Ok(v4) = lower.parse::<std::net::Ipv4Addr>() {
@@ -1426,7 +1480,7 @@ fn is_blocked_ssrf_ip_or_metadata_host(host: &str) -> bool {
             || is_zero_net
             || is_benchmark;
     }
-    if let Ok(v6) = lower.parse::<std::net::Ipv6Addr>() {
+    if let Ok(v6) = raw_trimmed.parse::<std::net::Ipv6Addr>() {
         if v6.is_loopback() {
             return false;
         }
@@ -1435,11 +1489,27 @@ fn is_blocked_ssrf_ip_or_metadata_host(host: &str) -> bool {
             return true;
         }
         let segs = v6.segments();
+        // Block deprecated IPv4-compatible IPv6 (::/96, e.g., ::a9fe:a9fe, ::10.0.0.1)
+        let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
+        // Block NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+        let is_nat64 = (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+            || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001);
+        // Block 6to4 (2002::/16), Teredo (2001:0::/32), discard (100::/64), doc (2001:db8::/32)
+        let is_6to4 = segs[0] == 0x2002;
+        let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+        let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+        let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
         let is_ula = (segs[0] & 0xfe00) == 0xfc00;
         let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
         let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
         return v6.is_unspecified()
             || v6.is_multicast()
+            || is_ipv4_compat
+            || is_nat64
+            || is_6to4
+            || is_teredo
+            || is_discard
+            || is_doc
             || is_ula
             || is_link_local
             || is_site_local;
@@ -1449,8 +1519,10 @@ fn is_blocked_ssrf_ip_or_metadata_host(host: &str) -> bool {
 
 /// Fail-closed validation for read-only CyberStrikeAI API base URLs.
 /// - Permits only `http://` or `https://` with zero control chars, whitespace, backslashes, or userinfo (`@`).
-/// - Unconditionally rejects any C2 / webshell / implant / offensive path token (even when `authorized = true`).
-/// - Unconditionally rejects RFC1918, IMDS/link-local (`169.254.0.0/16`), CGNAT, ULA, unspecified, and IPv4-mapped IPv6.
+/// - Unconditionally rejects any C2 / webshell / implant / offensive path token (including multi-percent-encoded,
+///   collapsed-slash, and dot-segment forms, even when `authorized = true`).
+/// - Unconditionally rejects RFC1918, IMDS/link-local (`169.254.0.0/16`), CGNAT, ULA, unspecified,
+///   IPv4-mapped/IPv4-compatible/NAT64 IPv6, and trailing-dot metadata/internal hostnames.
 /// - Requires strictly loopback hosts (`127.0.0.0/8`, `localhost`, `[::1]`) unless `authorized = true`.
 pub fn validate_cyberstrike_url(url: &str, authorized: bool) -> Result<String> {
     let trimmed = url.trim();
@@ -1515,14 +1587,31 @@ pub fn validate_cyberstrike_url(url: &str, authorized: bool) -> Result<String> {
         bail!("Missing host in cyberstrike_url '{}'", trimmed);
     }
 
-    // Check both raw lowercase and percent-decoded path+query+fragment for forbidden C2/webshell tokens
+    // Check raw, iteratively percent-decoded, and slash/dot-segment-normalized path+query+fragment
     let path_raw_low = path_and_rest.to_ascii_lowercase();
-    let path_dec_low = percent_decode_ascii_lower(path_and_rest);
+    let path_dec_low = percent_decode_iterative_ascii_lower(path_and_rest);
+    if path_dec_low.chars().any(|c| c.is_control() || c == '\\') {
+        bail!("Invalid cyberstrike_url: percent-decoded control character or backslash forbidden");
+    }
+    let (norm_raw, raw_segs) = normalize_url_rest_lower(&path_raw_low);
+    let (norm_dec, dec_segs) = normalize_url_rest_lower(&path_dec_low);
     for bad_tok in FORBIDDEN_CYBERSTRIKE_PATH_TOKENS {
-        if path_raw_low.contains(bad_tok) || path_dec_low.contains(bad_tok) {
+        if path_raw_low.contains(bad_tok)
+            || path_dec_low.contains(bad_tok)
+            || norm_raw.contains(bad_tok)
+            || norm_dec.contains(bad_tok)
+        {
             bail!(
                 "Refusing forbidden offensive CyberStrikeAI endpoint token '{}' in URL (read-only defensive mode only)",
                 bad_tok
+            );
+        }
+    }
+    for seg in raw_segs.iter().chain(dec_segs.iter()) {
+        if matches!(seg.as_str(), "c2" | "webshell" | "implant" | "beacon") {
+            bail!(
+                "Refusing forbidden offensive CyberStrikeAI path segment '{}' in URL (read-only defensive mode only)",
+                seg
             );
         }
     }
@@ -1534,10 +1623,14 @@ pub fn validate_cyberstrike_url(url: &str, authorized: bool) -> Result<String> {
         );
     }
 
-    let is_loopback = host_low == "localhost"
-        || host_low == "::1"
+    let host_canon = host_low.trim_end_matches('.');
+    let is_loopback = host_canon == "localhost"
         || host_low
             .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+        || host_low
+            .parse::<std::net::Ipv6Addr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false);
 
@@ -1594,6 +1687,14 @@ impl std::fmt::Debug for CyberStrikeLeanGateOptions {
             )
             .field("authorized", &self.authorized)
             .finish()
+    }
+}
+
+/// Scrubs an optional secret token from subprocess stdout/stderr/log tails (defense-in-depth).
+pub fn redact_secret_from_text(text: &str, secret: Option<&str>) -> String {
+    match secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) if text.contains(tok) => text.replace(tok, "[REDACTED]"),
+        _ => text.to_string(),
     }
 }
 
@@ -2930,6 +3031,43 @@ mod tests {
         assert!(!redacted.iter().any(|s| s.contains(secret)));
         assert_eq!(redacted[2], "[REDACTED]");
         assert_eq!(redacted[3], "--cyberstrike-token=[REDACTED]");
+
+        // Secret scrubbing from subprocess text
+        let scrubbed = redact_secret_from_text(&format!("Authorization: Bearer {} failed", secret), Some(secret));
+        assert!(!scrubbed.contains(secret));
+        assert!(scrubbed.contains("[REDACTED]"));
+
+        // Hardened SSRF & offensive C2 bypass regressions
+        for bypass in [
+            "http://127.0.0.1:8080/api%252fc2/listeners",
+            "http://127.0.0.1:8080/%ZZ/api%2fc2/listeners",
+            "http://127.0.0.1:8080/api//c2/listeners",
+            "http://127.0.0.1:8080/api/./c2/listeners",
+            "http://127.0.0.1:8080/api/health/../c2",
+            "http://127.0.0.1:8080/api//agent",
+            "http://127.0.0.1:8080/api/./exec",
+            "http://127.0.0.1:8080/api%2f%00health",
+            "http://metadata.google.internal./",
+            "http://svc.internal./",
+            "http://[::a9fe:a9fe]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[fe80::1%25eth0]:8080",
+            "http://[fec0::1]:8080",
+            "http://0251.0376.0251.0376/",
+            "http://169.254.43518/",
+            "http://127.0.0.1:0/",
+        ] {
+            assert!(
+                validate_cyberstrike_url(bypass, true).is_err(),
+                "Hardened SSRF/C2 bypass MUST be blocked even with authorized=true: {}",
+                bypass
+            );
+        }
+        // Expanded IPv6 loopback MUST be recognized as loopback without authorized=true
+        assert!(
+            validate_cyberstrike_url("http://[0:0:0:0:0:0:0:1]:8080", false).is_ok(),
+            "Expanded IPv6 loopback should be accepted as loopback"
+        );
     }
 
     #[test]

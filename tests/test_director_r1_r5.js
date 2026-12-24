@@ -6249,6 +6249,30 @@ print(json.dumps({
     ]) {
       assert.throws(() => bridge.validateCyberStrikeUrl(badUrl, true), `Must block unsafe CyberStrike URL: ${badUrl}`);
     }
+    // Hardened SSRF & multi-encoded/dot-segment C2 bypass regressions
+    for (const bypassUrl of [
+      'http://127.0.0.1:8080/api%252fc2/listeners',
+      'http://127.0.0.1:8080/%ZZ/api%2fc2/listeners',
+      'http://127.0.0.1:8080/api//c2/listeners',
+      'http://127.0.0.1:8080/api/./c2/listeners',
+      'http://127.0.0.1:8080/api/health/../c2',
+      'http://127.0.0.1:8080/api//agent',
+      'http://127.0.0.1:8080/api%2f%00health',
+      'http://metadata.google.internal./',
+      'http://svc.internal./',
+      'http://[::a9fe:a9fe]/',
+      'http://[64:ff9b::169.254.169.254]/',
+      'http://[fec0::1]:8080',
+      'http://[fe80::1%25eth0]:8080',
+      'http://127.0.0.1:0/',
+    ]) {
+      assert.throws(() => bridge.validateCyberStrikeUrl(bypassUrl, true), `Must block hardened SSRF/C2 bypass: ${bypassUrl}`);
+    }
+    assert.strictEqual(
+      bridge.validateCyberStrikeUrl('http://[0:0:0:0:0:0:0:1]:8080/', false),
+      'http://[0:0:0:0:0:0:0:1]:8080',
+      'Expanded IPv6 loopback must be accepted without authorized=true'
+    );
 
     // 2. buildRfcHuntEnsembleArgs emits CyberStrikeAI + LeanGate flags and NEVER places secret token in argv
     const tmpDir = makeTempDir('director-p77-cs-lg-');
@@ -6322,6 +6346,44 @@ print(json.dumps({
         assert.strictEqual(lgPathSan.status, 'ok');
         assert.strictEqual(lgPathSan.structurally_explorable, false);
 
+        // Snake-case canonicalization parity with compiled Lean 4 oracle
+        const lgPathSnake = await bridge.runLeanGateVerifyAsync({ rfchuntRoot: liveRfcRoot, action: 'path', steps: 'untrusted_entry,passthrough,sink_call' });
+        assert.strictEqual(lgPathSnake.status, 'ok');
+        assert.strictEqual(lgPathSnake.canonical_steps, 'untrustedEntry,passthrough,sinkCall');
+        assert.strictEqual(lgPathSnake.structurally_explorable, true);
+        assert.strictEqual(lgPathSnake.parity_verified, true);
+
+        // Evaluate action parity with compiled Lean 4 oracle
+        const lgEval = await bridge.runLeanGateVerifyAsync({
+          rfchuntRoot: liveRfcRoot,
+          action: 'evaluate',
+          input: {
+            is_forbidden_offensive_path: false,
+            file_exists_in_repo: true,
+            line_in_bounds: true,
+            has_untrusted_entry: true,
+            reaches_sink: true,
+            independent_oracles: 0,
+            correlated_llm_oracles: 6,
+            poe_level: 4,
+            runtime_poe_executed: true,
+            runtime_poe_passed: true,
+            static_invariant_witness: true,
+            target_synced_to_latest: true,
+          },
+        });
+        assert.strictEqual(lgEval.status, 'ok');
+        assert.strictEqual(lgEval.verdict, 'UNRESOLVED_NEEDS_PROOF');
+        assert.strictEqual(lgEval.is_verified_accurate, false);
+        assert.strictEqual(lgEval.bounty_permitted, false);
+        assert.strictEqual(lgEval.parity_verified, true);
+
+        // Unknown action must fail closed
+        await assert.rejects(
+          () => bridge.runLeanGateVerifyAsync({ rfchuntRoot: liveRfcRoot, action: 'bogus_action_xyz' }),
+          /Unsupported LeanGate action/
+        );
+
         const lgParity = await bridge.runLeanGateVerifyAsync({ rfchuntRoot: liveRfcRoot, action: 'verify' });
         assert.strictEqual(lgParity.status, 'ok', `LeanGate parity failed: ${JSON.stringify(lgParity)}`);
         assert.strictEqual(lgParity.result.status, 'passed');
@@ -6348,6 +6410,39 @@ print(json.dumps({
         assert.strictEqual(csAudit.result.dropped_count, 0);
         assert.ok(csAudit.result.total_findings >= 2, `Expected >=2 findings on vulnerable config.yaml, got ${csAudit.result.total_findings}`);
       }
+
+      // 6. Autoprovision self-lock deadlock regression: parent must release pre-check lock BEFORE spawning autoprovision.py
+      const lockTestRoot = path.join(tmpDir, 'ap_non_deadlock');
+      fs.mkdirSync(path.join(lockTestRoot, 'tools'), { recursive: true });
+      fs.writeFileSync(
+        path.join(lockTestRoot, 'autoprovision.py'),
+        [
+          'import json, os, sys',
+          'from pathlib import Path',
+          'lp = Path(__file__).resolve().parent / "tools" / ".autoprovision.lock"',
+          'if lp.exists():',
+          '    print(json.dumps({"status": "already_running", "lock": json.loads(lp.read_text(encoding="utf-8"))}))',
+          '    sys.exit(0)',
+          'fd = os.open(str(lp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)',
+          'os.write(fd, json.dumps({"pid": os.getpid(), "owner": "child"}).encode("utf-8"))',
+          'os.close(fd)',
+          'try:',
+          '    (lp.parent / "provision_report.json").write_text(json.dumps({"installed_count": 1, "total": 1}), encoding="utf-8")',
+          '    print(json.dumps({"event": "done", "status": "ok"}))',
+          'finally:',
+          '    lp.unlink(missing_ok=True)',
+        ].join('\n'),
+        'utf8'
+      );
+      const apRes = await bridge.runRfcHuntAutoProvisionAsync({
+        rfchuntRoot: lockTestRoot,
+        noModels: true,
+        noDocker: true,
+        timeoutMs: 20000,
+      });
+      assert.strictEqual(apRes.status, 'ok', `autoprovision must NOT self-deadlock on parent lock: ${JSON.stringify(apRes)}`);
+      assert.ok(!apRes.stdout.includes('"already_running"'), `Child saw parent lock! stdout=${apRes.stdout}`);
+      assert.ok(apRes.summary && apRes.summary.installed_count === 1, 'Child autoprovision.py must have actually executed');
     } finally {
       removeDirSafe(tmpDir);
     }
