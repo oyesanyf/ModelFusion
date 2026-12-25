@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Mapping, Optional
 
 HANDLE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
 REPO_ROOT = Path(__file__).resolve().parent.parent
+MAX_STDIN_CHUNKS = 4096
+MAX_STDIN_BYTES = 16 * 1024 * 1024
 
 
 def _configure_stdio_utf8() -> None:
@@ -114,9 +116,10 @@ def _read_optional_stdin_json(
                 wait_budget = 0.05 if has_explicit_argv else 0.25
                 deadline = time.monotonic() + wait_budget
                 chunks: List[bytes] = []
+                total_bytes = 0
                 saw_data = False
 
-                while True:
+                for _step in range(MAX_STDIN_CHUNKS):
                     avail.value = 0
                     ok = PeekNamedPipe(
                         wintypes.HANDLE(handle),
@@ -135,6 +138,9 @@ def _read_optional_stdin_json(
                         chunk = os.read(fd, min(65536, int(avail.value)))
                         if not chunk:
                             break
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_STDIN_BYTES:
+                            raise ValueError("Stdin JSON payload exceeds 16 MiB safety limit.")
                         chunks.append(chunk)
                         saw_data = True
                         # Reset short wait in case larger JSON arrives in multiple writes
@@ -168,10 +174,14 @@ def _read_optional_stdin_json(
             if not ready:
                 return {}
             chunks_posix: List[bytes] = []
-            while True:
+            total_posix = 0
+            for _step in range(MAX_STDIN_CHUNKS):
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
+                total_posix += len(chunk)
+                if total_posix > MAX_STDIN_BYTES:
+                    raise ValueError("Stdin JSON payload exceeds 16 MiB safety limit.")
                 chunks_posix.append(chunk)
                 r2, _, _ = select.select([fd], [], [], 0.01)
                 if not r2:

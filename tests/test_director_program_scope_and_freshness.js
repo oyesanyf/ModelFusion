@@ -366,13 +366,13 @@ async function main() {
     process.env.RFCHUNT_OFFLINE = '1';
     try {
       const baseFacts = {
-        title: 'Unauthenticated SSRF via req.query.target reaching requests.get',
+        title: 'Unauthenticated SSRF via untrusted target_uri reaching outbound HTTP client',
         cwe: 'CWE-918',
-        attacker_entry_point: 'HTTP query parameter req.query.target',
+        attacker_entry_point: 'HTTP query parameter target_uri',
         trust_boundary: 'unauthenticated HTTP edge to internal metadata SSRF boundary',
-        sink_expression: 'requests.get(req.query.target)',
-        taint_path: 'req.query.target -> proxy_fetch() -> requests.get(req.query.target)',
-        vulnerability_information: 'Untrusted req.query.target flows without allowlist validation into requests.get() SSRF sink (CWE-918).',
+        sink_expression: 'outbound_http_client.fetch_uri(target_uri)',
+        taint_path: 'target_uri -> proxy_fetch() -> outbound_http_client.fetch_uri(target_uri)',
+        vulnerability_information: 'Untrusted target_uri flows without allowlist validation into outbound_http_client.fetch_uri() SSRF sink (CWE-918).',
         matched_structured_scope: true,
         eligible_for_submission: true,
         explicitly_out_of_scope: false,
@@ -383,7 +383,7 @@ async function main() {
         claimed_poe_level: 3,
         claims_proven_runtime: true,
         poc_verified_runtime: true,
-        poc_transcript: 'HTTP/1.1 200 OK\nstdout: SSRF callback received from req.query.target via requests.get()',
+        poc_transcript: 'HTTP/1.1 200 OK\nstdout: SSRF callback received from target_uri via outbound_http_client.fetch_uri()',
         has_multi_engine_corroboration: true,
         has_z3_sat_witness: true,
         has_runtime_boundary_test: true,

@@ -373,10 +373,8 @@ pub fn validate_general_browser_url(url: &str) -> Result<String, String> {
         return Ok(trimmed.to_string());
     }
 
-    if matches!(
-        host_clean.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
-    ) || host_clean.starts_with("metadata.")
+    if matches!(host_clean.as_str(), "metadata" | "instance-data")
+        || host_clean.starts_with("metadata.")
         || host_clean.contains("metadata.azure")
         || host_clean.ends_with(".internal")
         || is_obfuscated_imds_host(&host_clean)

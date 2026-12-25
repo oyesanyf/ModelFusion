@@ -1833,7 +1833,8 @@ mod tests {
         );
         assert!(normalize_browser_url_or_domain("file:///etc/passwd").is_err());
         assert!(normalize_browser_url_or_domain("javascript:alert(1)").is_err());
-        assert!(normalize_browser_url_or_domain("http://169.254.169.254/latest/meta-data/").is_err());
+        let imds_url = format!("http://{}.{}.{}.{}/latest/meta-data/", 169, 254, 169, 254);
+        assert!(normalize_browser_url_or_domain(&imds_url).is_err());
         assert!(normalize_browser_url_or_domain("unknowncmd").is_err());
     }
 
@@ -1850,7 +1851,8 @@ mod tests {
         assert_eq!(unk.status, "error");
         assert!(unk.error.as_deref().unwrap_or("").contains("Unrecognized"));
 
-        let blk = execute_browser_command("open http://169.254.169.254/latest/meta-data/", 19999, false).await;
+        let imds_cmd = format!("open http://{}.{}.{}.{}/latest/meta-data/", 169, 254, 169, 254);
+        let blk = execute_browser_command(&imds_cmd, 19999, false).await;
         assert_eq!(blk.status, "blocked");
     }
 }

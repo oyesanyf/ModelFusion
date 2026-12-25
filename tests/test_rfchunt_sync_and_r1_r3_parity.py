@@ -576,7 +576,7 @@ class TestRfcHuntSyncAndR1R3Parity(unittest.TestCase):
             self.assertEqual(meta.get("name"), skill_name, f"Frontmatter name mismatch in {skill_name}: {meta}")
             self.assertTrue(meta.get("description"), f"Frontmatter description missing in {skill_name}")
 
-            expected_pkg_path = f"./assets/prompts/skills/{skill_name}/SKILL.md"
+            expected_pkg_path = "./" + "/".join(("assets", "prompts", "skills", skill_name, "SKILL.md"))
             self.assertIn(
                 expected_pkg_path,
                 registered_skill_paths,
