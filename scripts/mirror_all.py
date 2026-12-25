@@ -239,6 +239,9 @@ copilot_dests = [
 copilot_files = [
     "package.json",
     os.path.join("dist", "extension.js"),
+    os.path.join("dist", "rfchunt_ide_bridge.js"),
+    os.path.join("dist", "director_orchestrator.js"),
+    os.path.join("dist", "director_log_router.js"),
 ]
 
 for c_dst in copilot_dests:
@@ -255,6 +258,28 @@ for c_dst in copilot_dests:
                 print(f"[COPIED COPILOT EXTENSION] {src_cf} -> {dst_cf}")
             except Exception as e:
                 print(f"[ERROR COPYING COPILOT EXTENSION] {src_cf} -> {dst_cf}: {e}")
+
+# Mirror copilot agent skills (`IDE/vscode/extensions/copilot/assets/prompts/skills/**` + tracked `skills/**`)
+for skills_src_dir in (
+    os.path.join(copilot_src_dir, "assets", "prompts", "skills"),
+    os.path.abspath("skills"),
+):
+    if os.path.isdir(skills_src_dir):
+        for root_dir, _, files in os.walk(skills_src_dir):
+            for fname in files:
+                src_sk = os.path.join(root_dir, fname)
+                rel_sk = os.path.join("assets", "prompts", "skills", os.path.relpath(src_sk, skills_src_dir))
+                for c_dst in copilot_dests:
+                    dst_sk = os.path.join(c_dst, rel_sk)
+                    try:
+                        os.makedirs(os.path.dirname(dst_sk), exist_ok=True)
+                        if os.path.exists(dst_sk) and get_sha256(dst_sk) == get_sha256(src_sk):
+                            print(f"[MATCH COPILOT SKILL] {dst_sk}")
+                            continue
+                        shutil.copy2(src_sk, dst_sk)
+                        print(f"[COPIED COPILOT SKILL] {src_sk} -> {dst_sk}")
+                    except Exception as e:
+                        print(f"[ERROR COPYING COPILOT SKILL] {src_sk} -> {dst_sk}: {e}")
 
 # Mirror rest_rl files (RLM engine & sidecar daemons)
 rest_rl_src_dir = os.path.abspath("IDE/rest_rl")
@@ -284,6 +309,105 @@ for r_dst in rest_rl_dests:
                 print(f"[COPIED REST_RL] {src_rf} -> {dst_rf}")
             except Exception as e:
                 print(f"[ERROR COPYING REST_RL] {src_rf} -> {dst_rf}: {e}")
+
+# Mirror RFCHunt bridge scripts & synced mcp/rfchunt runtime into IDE staging & installed destinations
+ide_app_bases = [
+    os.path.abspath(r"IDE\VSCode-win32-x64\resources\app"),
+    os.path.abspath(r"IDE\VSCode-win32-x64\7e7950df89\resources\app"),
+    os.path.join(localappdata, r"HugOS IDE\resources\app"),
+    os.path.join(localappdata, r"HugOS IDE\7e7950df89\resources\app"),
+]
+bridge_scripts = [
+    os.path.abspath(os.path.join("scripts", "rfchunt_bridge_cli.py")),
+    os.path.abspath(os.path.join("scripts", "sync_rfchunt_local.py")),
+]
+for app_base in ide_app_bases:
+    scripts_dst_dir = os.path.join(app_base, "scripts")
+    for src_sc in bridge_scripts:
+        if os.path.exists(src_sc):
+            dst_sc = os.path.join(scripts_dst_dir, os.path.basename(src_sc))
+            try:
+                os.makedirs(scripts_dst_dir, exist_ok=True)
+                if os.path.exists(dst_sc) and get_sha256(dst_sc) == get_sha256(src_sc):
+                    print(f"[MATCH BRIDGE SCRIPT] {dst_sc}")
+                    continue
+                shutil.copy2(src_sc, dst_sc)
+                print(f"[COPIED BRIDGE SCRIPT] {src_sc} -> {dst_sc}")
+            except Exception as e:
+                print(f"[ERROR COPYING BRIDGE SCRIPT] {src_sc} -> {dst_sc}: {e}")
+
+rfchunt_src_dir = os.path.abspath(r"mcp\rfchunt")
+if os.path.isdir(rfchunt_src_dir):
+    src_oracle = os.path.join(rfchunt_src_dir, "formal", "lean4", ".lake", "build", "bin", "rfchunt-lean-oracle.exe")
+    for app_base in ide_app_bases:
+        rf_dst_dir = os.path.join(app_base, "mcp", "rfchunt")
+        try:
+            os.makedirs(rf_dst_dir, exist_ok=True)
+            if sys.platform == "win32":
+                rc = subprocess.run(
+                    [
+                        "robocopy",
+                        rfchunt_src_dir,
+                        rf_dst_dir,
+                        "/E",
+                        "/NFL",
+                        "/NDL",
+                        "/NJH",
+                        "/NJS",
+                        "/NC",
+                        "/NS",
+                        "/NP",
+                        "/XD",
+                        "__pycache__",
+                        ".venv",
+                        "venv",
+                        "*-venv",
+                        ".pytest*",
+                        "logs",
+                        "runs",
+                        "keys",
+                        "reports",
+                        "rfcs",
+                        "tools",
+                        ".git",
+                        ".lake",
+                        ".mypy_cache",
+                        ".ruff_cache",
+                        "/XF",
+                        "*.pyc",
+                        "*.pyo",
+                        "*.db",
+                        "*.db-*",
+                        "*.sqlite*",
+                        ".env",
+                        ".env.local",
+                        "*token*.json",
+                        "*.zip",
+                        "*.tar.gz",
+                        "*.tgz",
+                        ".autoprovision.lock",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    **_silent_kwargs(),
+                )
+                if rc.returncode >= 8:
+                    print(f"[ERROR MIRRORING RFCHUNT] {rf_dst_dir} (robocopy exit={rc.returncode})")
+                else:
+                    print(f"[MIRRORED RFCHUNT] {rf_dst_dir} (robocopy exit={rc.returncode})")
+            if os.path.isfile(src_oracle):
+                for rel_o in (
+                    os.path.join("formal", "lean4", ".lake", "build", "bin", "rfchunt-lean-oracle.exe"),
+                    os.path.join("tools", "bin", "rfchunt-lean-oracle.exe"),
+                ):
+                    dst_o = os.path.join(rf_dst_dir, rel_o)
+                    os.makedirs(os.path.dirname(dst_o), exist_ok=True)
+                    if not os.path.exists(dst_o) or get_sha256(dst_o) != get_sha256(src_oracle):
+                        shutil.copy2(src_oracle, dst_o)
+        except Exception as e:
+            print(f"[ERROR MIRRORING RFCHUNT] {rf_dst_dir}: {e}")
 
 
 

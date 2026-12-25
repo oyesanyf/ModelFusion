@@ -61,6 +61,422 @@ const MIN_INTERVAL_MINUTES = 5;
 const DEFAULT_INTERVAL_MINUTES = 60;
 const PROVISION_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 
+const DEC_2026_EMAIL_RULES_BASELINE = Object.freeze([
+  Object.freeze({
+    id: 'shopify_4337770',
+    program: 'shopify',
+    report_id: '4337770',
+    summary: 'Deprecated Shopify PHP SDK; helper returns URL string with no deployed HTTP sink; unchained open redirect ineligible',
+    flag: 'enforce_unchained_open_redirect_block',
+  }),
+  Object.freeze({
+    id: 'automattic_4340692',
+    program: 'automattic',
+    report_id: '4340692',
+    summary: 'Stale checkout already fixed upstream in trunk; require git pull --ff-only latest upstream sync',
+    flag: 'enforce_latest_upstream_freshness',
+  }),
+  Object.freeze({
+    id: 'manulife_testing_freeze',
+    program: 'manulife',
+    window: 'Dec 22, 2026 7:00PM EST -> Jan 7, 2027 7:00PM EST',
+    summary: 'Manulife year-end testing freeze blocks all testing during active window',
+    flag: 'enforce_program_testing_freeze',
+  }),
+  Object.freeze({
+    id: 'anthropic_4317190_roe',
+    program: 'anthropic',
+    report_id: '4317190',
+    summary: 'Hardcoded-constant exclusion (require untrusted taint) + Holiday RoE header X-HackerOne-Handle & @wearehackerone.com',
+    flag: 'enforce_untrusted_taint_and_poc',
+  }),
+  Object.freeze({
+    id: 'cloudflare_4337681',
+    program: 'cloudflare',
+    report_id: '4337681',
+    summary: 'Offline outbound API path rewrite using caller credential without live server authz impact ineligible',
+    flag: 'enforce_live_api_authz_impact_proof',
+  }),
+]);
+
+function _readJsonFileSafe(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function isProgramTestingFreezeActive(programHandle, emailRulesSummary = null, nowDate = new Date()) {
+  const handle = String(programHandle || '').trim().toLowerCase();
+  if (!handle || handle === 'generic') return null;
+  const nowMs = (nowDate instanceof Date ? nowDate.getTime() : Date.parse(String(nowDate || ''))) || Date.now();
+  const freezes = Array.isArray(emailRulesSummary && emailRulesSummary.testing_freezes)
+    ? emailRulesSummary.testing_freezes
+    : [];
+  for (const frz of freezes) {
+    if (!frz || typeof frz !== 'object') continue;
+    const fHandle = String(frz.program_handle || frz.handle || '').trim().toLowerCase();
+    if (!fHandle || fHandle !== handle) continue;
+    const startMs = Date.parse(String(frz.freeze_start_utc || frz.start_utc || ''));
+    const endMs = Date.parse(String(frz.freeze_end_utc || frz.end_utc || ''));
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      if (nowMs >= startMs && nowMs <= endMs) {
+        return frz;
+      }
+    } else if (frz.active === true) {
+      return frz;
+    }
+  }
+  return null;
+}
+
+function loadAndSummarizeEmailRules(rfchuntRoot, inlineSyncResults = null, nowDate = new Date()) {
+  const root = rfchuntRoot ? String(rfchuntRoot) : '';
+  const rulesPath = root ? path.join(root, 'reports', 'rl_calibration', 'hackerone_email_rules.json') : '';
+  const rlStatePath = root ? path.join(root, 'reports', 'rl_calibration', 'gmail_h1_rl_state.json') : '';
+  const rulesDisk = _readJsonFileSafe(rulesPath) || {};
+  const rlStateDisk = _readJsonFileSafe(rlStatePath) || {};
+
+  const inlineList = Array.isArray(inlineSyncResults)
+    ? inlineSyncResults.filter((x) => x && typeof x === 'object')
+    : (inlineSyncResults && typeof inlineSyncResults === 'object' ? [inlineSyncResults] : []);
+
+  const testingFreezes = [];
+  const freezeSeen = new Set();
+  const pushFreeze = (frz) => {
+    if (!frz || typeof frz !== 'object') return;
+    const key = `${String(frz.program_handle || frz.handle || '').toLowerCase()}::${frz.freeze_start_utc || ''}::${frz.freeze_end_utc || ''}`;
+    if (key === '::::' || freezeSeen.has(key)) return;
+    freezeSeen.add(key);
+    testingFreezes.push(frz);
+  };
+
+  const roeOverrides = {};
+  const deprecatedSet = new Set();
+  const activeRuleFlags = {};
+  const mergeObj = (src) => {
+    if (!src || typeof src !== 'object') return;
+    if (Array.isArray(src.testing_freezes)) src.testing_freezes.forEach(pushFreeze);
+    if (src.program_roe_overrides && typeof src.program_roe_overrides === 'object') {
+      for (const [k, v] of Object.entries(src.program_roe_overrides)) {
+        if (v && typeof v === 'object') roeOverrides[String(k).toLowerCase()] = v;
+      }
+    }
+    if (Array.isArray(src.deprecated_components)) {
+      for (const d of src.deprecated_components) {
+        if (d && String(d).trim()) deprecatedSet.add(String(d).trim());
+      }
+    }
+    if (src.active_rule_flags && typeof src.active_rule_flags === 'object') {
+      for (const [k, v] of Object.entries(src.active_rule_flags)) {
+        if (typeof v === 'boolean') activeRuleFlags[k] = activeRuleFlags[k] || v;
+      }
+    }
+  };
+
+  mergeObj(rlStateDisk);
+  mergeObj(rulesDisk);
+  for (const inl of inlineList) mergeObj(inl);
+
+  const nowMs = (nowDate instanceof Date ? nowDate.getTime() : Date.parse(String(nowDate || ''))) || Date.now();
+  const activeFreezes = testingFreezes.filter((frz) => {
+    const startMs = Date.parse(String(frz.freeze_start_utc || frz.start_utc || ''));
+    const endMs = Date.parse(String(frz.freeze_end_utc || frz.end_utc || ''));
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      return nowMs >= startMs && nowMs <= endMs;
+    }
+    return Boolean(frz.active === true);
+  });
+
+  const advisories = DEC_2026_EMAIL_RULES_BASELINE.map((b) => ({
+    id: b.id,
+    program: b.program,
+    report_id: b.report_id || null,
+    window: b.window || null,
+    summary: b.summary,
+    enforced: activeRuleFlags[b.flag] !== undefined ? Boolean(activeRuleFlags[b.flag]) : true,
+  }));
+
+  return {
+    schema: rulesDisk.schema || 'rfchunt_hackerone_email_rules_v1',
+    rules_path: rulesPath || null,
+    rules_file_present: Boolean(rulesPath && fs.existsSync(rulesPath)),
+    testing_freezes: testingFreezes,
+    active_freezes: activeFreezes,
+    program_roe_overrides: roeOverrides,
+    deprecated_components: Array.from(deprecatedSet),
+    active_rule_flags: activeRuleFlags,
+    dec_2026_advisories: advisories,
+    raw: Object.assign({}, rulesDisk, {
+      testing_freezes: testingFreezes,
+      program_roe_overrides: roeOverrides,
+      deprecated_components: Array.from(deprecatedSet),
+      active_rule_flags: activeRuleFlags,
+    }),
+  };
+}
+
+function _runGitCommandWithTimeout(repoDir, gitArgs, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    const gitEnv = Object.assign({}, process.env, {
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_OPTIONAL_LOCKS: '0',
+    });
+    const child = spawn('git', ['-c', 'core.fsmonitor=false', ...gitArgs], {
+      cwd: repoDir,
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: gitEnv,
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+
+    const timer = (timeoutMs && Number(timeoutMs) > 0)
+      ? setTimeout(() => {
+        if (!settled) {
+          timedOut = true;
+          settled = true;
+          killChildTree(child);
+          resolve({ status: -1, stdout, stderr, timedOut: true });
+        }
+      }, Number(timeoutMs))
+      : null;
+
+    if (child.stdout) {
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (c) => { stdout += c; });
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (c) => { stderr += c; });
+    }
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        resolve({ status: -1, stdout, stderr: (err && err.message) || String(err), timedOut: false });
+      }
+    });
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        resolve({ status: code === null ? -1 : code, stdout, stderr, timedOut });
+      }
+    });
+  });
+}
+
+function _probeLiveHttpFreshness(targetUrl, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (_) {
+      resolve({ ok: false, statusCode: 0, reason: 'invalid_url' });
+      return;
+    }
+    const mod = parsed.protocol === 'https:' ? require('https') : http;
+    const req = mod.request(
+      targetUrl,
+      {
+        method: 'HEAD',
+        timeout: Number(timeoutMs || 5000),
+        headers: { 'User-Agent': 'RFCHunt-FreshnessProbe/1.0' },
+      },
+      (res) => {
+        res.resume();
+        const code = Number(res.statusCode || 0);
+        const ok = code >= 200 && code < 500;
+        resolve({ ok, statusCode: code, reason: ok ? `http_${code}` : `http_${code}` });
+      }
+    );
+    req.on('error', (err) => resolve({ ok: false, statusCode: 0, reason: err.message || String(err) }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, statusCode: 0, reason: 'http_timeout' });
+    });
+    req.end();
+  });
+}
+
+async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) {
+  const raw = String(targetPath || '').trim();
+  const dryRun = Boolean(options.dryRun);
+  const isOffline = String(process.env.RFCHUNT_OFFLINE || '').trim().toLowerCase() === '1'
+    || String(process.env.RFCHUNT_OFFLINE || '').trim().toLowerCase() === 'true';
+
+  if (/^https?:\/\//i.test(raw)) {
+    if (dryRun || isOffline) {
+      return {
+        target_kind: 'live_web_api',
+        target: raw,
+        targetSyncedToLatestUpstream: true,
+        status: dryRun ? 'dry_run_web_api' : 'offline_skipped_web_api',
+        is_git_repo: false,
+        git_pull_attempted: false,
+      };
+    }
+    const probeRes = typeof options.liveFreshnessProbeHook === 'function'
+      ? await options.liveFreshnessProbeHook(raw)
+      : await _probeLiveHttpFreshness(raw, Number(options.httpTimeoutMs || 5000));
+    const ok = Boolean(probeRes && probeRes.ok);
+    return {
+      target_kind: 'live_web_api',
+      target: raw,
+      targetSyncedToLatestUpstream: ok,
+      status: ok ? 'live_web_api_fresh' : `live_web_api_unreachable:${(probeRes && probeRes.reason) || 'unreachable'}`,
+      http_status: (probeRes && probeRes.statusCode) || 0,
+      is_git_repo: false,
+      git_pull_attempted: false,
+    };
+  }
+
+  const resolved = raw ? path.resolve(raw) : '';
+  const dotGitPath = resolved ? path.join(resolved, '.git') : '';
+  if (!resolved || !fs.existsSync(dotGitPath)) {
+    const exists = Boolean(resolved && fs.existsSync(resolved));
+    return {
+      target_kind: 'local_non_git',
+      target: resolved || raw,
+      targetSyncedToLatestUpstream: exists,
+      status: exists ? 'local_non_git_present' : 'local_path_missing',
+      is_git_repo: false,
+      git_pull_attempted: false,
+    };
+  }
+
+  const gitTimeoutMs = Number(options.gitTimeoutMs || 30000);
+  const shallowFileExists = fs.existsSync(path.join(dotGitPath, 'shallow'));
+  const shallowCmd = shallowFileExists
+    ? { status: 0, stdout: 'true' }
+    : await _runGitCommandWithTimeout(resolved, ['rev-parse', '--is-shallow-repository'], Math.min(gitTimeoutMs, 10000));
+  const isShallow = shallowFileExists || String(shallowCmd.stdout || '').trim().toLowerCase() === 'true';
+
+  const headRefRes = await _runGitCommandWithTimeout(resolved, ['symbolic-ref', '-q', 'HEAD'], Math.min(gitTimeoutMs, 10000));
+  const isDetachedHead = headRefRes.timedOut ? true : headRefRes.status !== 0;
+
+  const statusRes = await _runGitCommandWithTimeout(resolved, ['status', '--porcelain'], Math.min(gitTimeoutMs, 10000));
+  const isDirtyTree = statusRes.timedOut ? true : Boolean(String(statusRes.stdout || '').trim());
+
+  const shaBeforeRes = await _runGitCommandWithTimeout(resolved, ['rev-parse', 'HEAD'], Math.min(gitTimeoutMs, 10000));
+  const headShaBefore = shaBeforeRes.status === 0 ? String(shaBeforeRes.stdout || '').trim() : '';
+
+  if (isShallow) {
+    return {
+      target_kind: 'git_repo',
+      target: resolved,
+      targetSyncedToLatestUpstream: false,
+      status: 'shallow_clone',
+      is_git_repo: true,
+      is_shallow_clone: true,
+      is_detached_head: isDetachedHead,
+      is_dirty_tree: isDirtyTree,
+      head_sha: headShaBefore,
+      git_pull_attempted: false,
+    };
+  }
+  if (isDetachedHead) {
+    return {
+      target_kind: 'git_repo',
+      target: resolved,
+      targetSyncedToLatestUpstream: false,
+      status: 'detached_head',
+      is_git_repo: true,
+      is_shallow_clone: false,
+      is_detached_head: true,
+      is_dirty_tree: isDirtyTree,
+      head_sha: headShaBefore,
+      git_pull_attempted: false,
+    };
+  }
+  if (isDirtyTree) {
+    return {
+      target_kind: 'git_repo',
+      target: resolved,
+      targetSyncedToLatestUpstream: false,
+      status: 'dirty_working_tree',
+      is_git_repo: true,
+      is_shallow_clone: false,
+      is_detached_head: false,
+      is_dirty_tree: true,
+      head_sha: headShaBefore,
+      git_pull_attempted: false,
+    };
+  }
+
+  if (isOffline || dryRun) {
+    return {
+      target_kind: 'git_repo',
+      target: resolved,
+      targetSyncedToLatestUpstream: true,
+      status: dryRun ? 'dry_run_clean_local_git' : 'offline_skipped',
+      is_git_repo: true,
+      is_shallow_clone: false,
+      is_detached_head: false,
+      is_dirty_tree: false,
+      head_sha: headShaBefore,
+      git_pull_attempted: false,
+    };
+  }
+
+  const pullRes = await _runGitCommandWithTimeout(resolved, ['pull', '--ff-only', '--quiet'], gitTimeoutMs);
+  if (pullRes.timedOut) {
+    return {
+      target_kind: 'git_repo',
+      target: resolved,
+      targetSyncedToLatestUpstream: false,
+      status: 'git_timeout',
+      timed_out: true,
+      is_git_repo: true,
+      is_shallow_clone: false,
+      is_detached_head: false,
+      is_dirty_tree: false,
+      head_sha: headShaBefore,
+      git_pull_attempted: true,
+    };
+  }
+  if (pullRes.status !== 0) {
+    return {
+      target_kind: 'git_repo',
+      target: resolved,
+      targetSyncedToLatestUpstream: false,
+      status: 'pull_failed_non_ff_or_error',
+      stderr: String(pullRes.stderr || '').trim().slice(0, 400),
+      is_git_repo: true,
+      is_shallow_clone: false,
+      is_detached_head: false,
+      is_dirty_tree: false,
+      head_sha: headShaBefore,
+      git_pull_attempted: true,
+    };
+  }
+
+  const shaAfterRes = await _runGitCommandWithTimeout(resolved, ['rev-parse', 'HEAD'], Math.min(gitTimeoutMs, 10000));
+  const headShaAfter = shaAfterRes.status === 0 ? String(shaAfterRes.stdout || '').trim() : headShaBefore;
+  const updated = Boolean(headShaAfter && headShaBefore && headShaAfter !== headShaBefore);
+  return {
+    target_kind: 'git_repo',
+    target: resolved,
+    targetSyncedToLatestUpstream: true,
+    status: updated ? 'pulled' : 'up_to_date',
+    updated,
+    is_git_repo: true,
+    is_shallow_clone: false,
+    is_detached_head: false,
+    is_dirty_tree: false,
+    head_sha: headShaAfter,
+    git_pull_attempted: true,
+  };
+}
+
 function isProcessAlive(pid) {
   const num = Number(pid);
   if (!Number.isInteger(num) || num <= 0) return false;
@@ -3032,6 +3448,14 @@ class DirectorDaemon {
       formal_diff_fuzzer_patch_delta_certified: 0,
       signal_shield_suppressed_fp: 0,
       formal_handoff_promoted: 0,
+      gmail_sync_interval_minutes: this.intervalMinutes,
+      last_gmail_rl_sync_at: null,
+      email_rules_summary: null,
+      programSchemaParsed: false,
+      violatesProgramSchemaRule: false,
+      targetSyncedToLatestUpstream: true,
+      program_schema_sha256: '',
+      program_schema_path: null,
       submission_allowed: false,
       auto_submit_forbidden: true,
       auto_accept_forbidden: true,
@@ -4048,6 +4472,13 @@ class DirectorDaemon {
       formal_diff_fuzzer_patch_delta_certified: 0,
       signal_shield_suppressed_fp: 0,
       formal_handoff_promoted: 0,
+      gmail_sync_interval_minutes: normalizeIntervalMinutes(cycleOptions.gmailSyncIntervalMinutes ?? this.intervalMinutes),
+      email_rules_summary: null,
+      programSchemaParsed: false,
+      violatesProgramSchemaRule: false,
+      targetSyncedToLatestUpstream: true,
+      program_schema_sha256: '',
+      program_schema_path: null,
       qa_passed_count: 0,
       staged_count: 0,
       filtered_noise_count: 0,
@@ -4068,8 +4499,13 @@ class DirectorDaemon {
     let oodaOutput = null;
     let ensembleOutput = null;
     let activeProgramMeta = { handle: activeProgram };
+    let stage2EmailRules = loadAndSummarizeEmailRules(rfchuntRoot);
     let stage4ScopeExclusions = [];
     let stage4FreshnessCandidates = [];
+    let stage4SchemaResult = null;
+    let stage4TargetCheck = null;
+    let stage4FreshnessCheck = null;
+    let stage4BlockedReason = null;
     let liveSignalScore = this.state.signal_score != null ? Number(this.state.signal_score) : null;
     let liveSignalEstablished = Boolean(this.state.signal_established);
     let liveReputationScore = this.state.reputation_score != null ? Number(this.state.reputation_score) : null;
@@ -4709,6 +5145,24 @@ class DirectorDaemon {
           summary.expired_pruned_count = expiredPrunedCount;
           summary.auto_accept_forbidden = true;
 
+          stage2EmailRules = loadAndSummarizeEmailRules(rfchuntRoot, [sr, lbData]);
+          const syncIntervalMin = normalizeIntervalMinutes(cycleOptions.gmailSyncIntervalMinutes ?? this.intervalMinutes);
+          const syncedAtIso = new Date().toISOString();
+          summary.gmail_sync_interval_minutes = syncIntervalMin;
+          summary.last_gmail_rl_sync_at = syncedAtIso;
+          summary.email_rules_summary = stage2EmailRules;
+          this.state.gmail_sync_interval_minutes = syncIntervalMin;
+          this.state.last_gmail_rl_sync_at = syncedAtIso;
+          this.state.email_rules_summary = stage2EmailRules;
+
+          const activeFreezeHit = isProgramTestingFreezeActive(activeProgram, stage2EmailRules);
+          const advisoryIds = (stage2EmailRules.dec_2026_advisories || []).map((a) => `${a.id}:${a.enforced ? 'on' : 'off'}`).join(', ');
+          this._logVerbose(
+            'gmail_rl_sync',
+            `Hourly Gmail RL cadence=${syncIntervalMin}m | Dec 2026 email rules: [${advisoryIds}] | active_freezes=${(stage2EmailRules.active_freezes || []).length}${activeFreezeHit ? ` (FROZEN: ${activeProgram})` : ''}`,
+            cycleOptions
+          );
+
           this._logVerbose(
             'gmail_rl_sync',
             `Gmail MCP sync: source=${gmailSyncSource}, parsed=${events}, invites=${invites}, ingested=${ingested}${liveInvitesReconciled ? `, live_reconciled=true, reconciled_absent=${reconciledAbsentCount}, expired_pruned=${expiredPrunedCount}` : ''}`,
@@ -4754,6 +5208,8 @@ class DirectorDaemon {
             signal_dropped: liveSignalDropped,
             signal_clobber_prevented: resolvedSignal.zero_clobber_prevented,
             roe_warning: roeWarningReason,
+            gmail_sync_interval_minutes: summary.gmail_sync_interval_minutes,
+            email_rules_summary: stage2EmailRules,
           };
 
           if (roeWarningReason && !dryRun) {
@@ -5064,7 +5520,12 @@ class DirectorDaemon {
                 };
 
             const rawRanked = Array.isArray(rankRes && rankRes.ranked_programs) ? rankRes.ranked_programs : [];
-            const ranked = rawRanked.filter((p) => p && p.roe_automated_prohibited !== true && p.automated_prohibited !== true);
+            const ranked = rawRanked.filter((p) => {
+              if (!p || p.roe_automated_prohibited === true || p.automated_prohibited === true) return false;
+              const pHandle = p.handle || p.program_handle || p.name || '';
+              if (isProgramTestingFreezeActive(pHandle, stage2EmailRules)) return false;
+              return true;
+            });
             stage4FreshnessCandidates = Array.isArray(freshnessRes && freshnessRes.candidates) ? freshnessRes.candidates : [];
             const freshHandles = stage4FreshnessCandidates.map((c) => c && (c.program || c.program_handle || c.handle)).filter(Boolean);
             const freshRepoSlugs = stage4FreshnessCandidates.map((c) => c && (c.repo || c.repo_slug)).filter(Boolean);
@@ -5331,13 +5792,164 @@ class DirectorDaemon {
             const selectedBountyTier = chosenCand
               ? chosenCand.bountyTier
               : (explicitTarget ? 'explicit' : classifyProgramBountyTier(activeProgram, ranked));
+
+            // Mandatory Pre-Testing ProgramScopeSchema + "Forever Test Latest" Freshness & Lean 4 DraftQualityGate
+            const hasSchemaEngine = fs.existsSync(path.join(rfchuntRoot, 'engine', 'program_scope_schema.py'))
+              || typeof cycleOptions.invokeBridgeCliOverride === 'function'
+              || Boolean(cycleOptions.requireProgramScopeSchema);
+            const canBuildSchema = typeof bridge.buildOrLoadProgramScopeSchemaAsync === 'function' && hasSchemaEngine;
+            const canEvalSchema = typeof bridge.evaluateTargetAgainstProgramSchemaAsync === 'function' && hasSchemaEngine;
+
+            const isTargetHttpUrl = /^https?:\/\//i.test(String(activeTarget || ''));
+            stage4FreshnessCheck = await verifyTargetFreshnessAndLatestUpstream(activeTarget, {
+              dryRun,
+              gitTimeoutMs: Number(cycleOptions.gitTimeoutMs || 30000),
+              httpTimeoutMs: Number(cycleOptions.httpTimeoutMs || 5000),
+              liveFreshnessProbeHook: cycleOptions.liveFreshnessProbeHook,
+            });
+            summary.targetSyncedToLatestUpstream = Boolean(stage4FreshnessCheck && stage4FreshnessCheck.targetSyncedToLatestUpstream);
+            this.state.targetSyncedToLatestUpstream = summary.targetSyncedToLatestUpstream;
+
+            let freshnessLeanGate = null;
+            if (
+              typeof bridge.verifyDraftQualityWithLean4Async === 'function' &&
+              (hasSchemaEngine || cycleOptions.verifyFreshnessWithLean4 === true) &&
+              stage4FreshnessCheck &&
+              stage4FreshnessCheck.target_kind === 'git_repo'
+            ) {
+              freshnessLeanGate = await bridge.verifyDraftQualityWithLean4Async({
+                rfchuntRoot,
+                pythonExecutable: pythonExe,
+                bridgeCliPath: cycleOptions.bridgeCliPath,
+                invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                candidateFacts: {
+                  matched_structured_scope: true,
+                  eligible_for_submission: true,
+                  explicitly_out_of_scope: false,
+                  verification_kind: 'runtimeExploit',
+                  claimed_poe_level: 3,
+                  claims_proven_runtime: true,
+                  has_runtime_boundary_test: true,
+                  has_untrusted_taint_reachability: true,
+                  has_reproduced_runtime_poc: true,
+                  target_synced_to_latest_upstream: summary.targetSyncedToLatestUpstream,
+                  program_schema_parsed: true,
+                  violates_program_schema_rule: false,
+                  is_program_testing_freeze_active: Boolean(isProgramTestingFreezeActive(activeProgram, stage2EmailRules)),
+                  auto_submit_forbidden: true,
+                  submission_allowed: false,
+                  requires_archive: false,
+                },
+              });
+              if (freshnessLeanGate && freshnessLeanGate.passed === false && Array.isArray(freshnessLeanGate.reasons) && freshnessLeanGate.reasons.includes('stale_checkout_not_synced_to_latest')) {
+                summary.targetSyncedToLatestUpstream = false;
+                this.state.targetSyncedToLatestUpstream = false;
+              }
+            }
+
+            if (canBuildSchema && (activeProgram !== 'generic' || cycleOptions.requireProgramScopeSchema)) {
+              const extCriteriaUrls = [];
+              const addExtUrl = (u) => {
+                const s = String(u || '').trim();
+                if (!s || !/^https:\/\//i.test(s)) return;
+                if (!/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !extCriteriaUrls.includes(s)) {
+                  extCriteriaUrls.push(s);
+                }
+              };
+              if (Array.isArray(cycleOptions.externalPolicyUrls)) cycleOptions.externalPolicyUrls.forEach(addExtUrl);
+              if (Array.isArray(activeProgramMeta.external_policy_urls)) activeProgramMeta.external_policy_urls.forEach(addExtUrl);
+              const textUrls = String(activeProgramMeta.policy_text || '').match(/https:\/\/[^\s"'<>)\]]+/gi) || [];
+              textUrls.filter((u) => /(?:bounty|criteria|ineligible|scope|policy|rules|security)/i.test(u)).slice(0, 5).forEach(addExtUrl);
+
+              try {
+                stage4SchemaResult = await bridge.buildOrLoadProgramScopeSchemaAsync({
+                  programHandle: activeProgram,
+                  programName: activeProgramMeta.name || '',
+                  policyScopesUrl: `https://hackerone.com/${encodeURIComponent(activeProgram.toLowerCase())}/policy_scopes`,
+                  externalPolicyUrls: extCriteriaUrls,
+                  structuredScopes: activeProgramMeta.structured_scopes,
+                  scopeExclusions: stage4ScopeExclusions,
+                  policyText: activeProgramMeta.policy_text,
+                  programMeta: activeProgramMeta,
+                  discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
+                  reportsDir: path.join(rfchuntRoot, 'reports'),
+                  allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
+                  dryRun,
+                  persist: !dryRun,
+                  rfchuntRoot,
+                  pythonExecutable: pythonExe,
+                  bridgeCliPath: cycleOptions.bridgeCliPath,
+                  invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                });
+                summary.programSchemaParsed = Boolean(stage4SchemaResult && stage4SchemaResult.schema);
+                summary.program_schema_sha256 = (stage4SchemaResult && stage4SchemaResult.schema_sha256) || '';
+                summary.program_schema_path = (stage4SchemaResult && stage4SchemaResult.schema_path) || null;
+                this.state.programSchemaParsed = summary.programSchemaParsed;
+                this.state.program_schema_sha256 = summary.program_schema_sha256;
+                this.state.program_schema_path = summary.program_schema_path;
+              } catch (schemaErr) {
+                summary.programSchemaParsed = false;
+                summary.violatesProgramSchemaRule = true;
+                this.state.programSchemaParsed = false;
+                this.state.violatesProgramSchemaRule = true;
+                stage4BlockedReason = `program_schema_build_failed:${schemaErr.message || schemaErr}`;
+              }
+
+              if (canEvalSchema && !stage4BlockedReason) {
+                try {
+                  stage4TargetCheck = await bridge.evaluateTargetAgainstProgramSchemaAsync({
+                    programHandle: activeProgram,
+                    targetRepo: !isTargetHttpUrl ? (activeProgramMeta.target_repo || '') : '',
+                    repoPath: !isTargetHttpUrl ? activeTarget : undefined,
+                    targetUrl: isTargetHttpUrl ? activeTarget : '',
+                    mode: isTargetHttpUrl ? 'live' : 'static',
+                    targetSyncedToLatest: summary.targetSyncedToLatestUpstream,
+                    structuredScopes: activeProgramMeta.structured_scopes,
+                    scopeExclusions: stage4ScopeExclusions,
+                    policyText: activeProgramMeta.policy_text,
+                    programMeta: activeProgramMeta,
+                    discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
+                    reportsDir: path.join(rfchuntRoot, 'reports'),
+                    dryRun,
+                    rfchuntRoot,
+                    pythonExecutable: pythonExe,
+                    bridgeCliPath: cycleOptions.bridgeCliPath,
+                    invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                  });
+                  summary.programSchemaParsed = Boolean(stage4TargetCheck && stage4TargetCheck.schema_parsed);
+                  summary.violatesProgramSchemaRule = Boolean(stage4TargetCheck && !stage4TargetCheck.allowed);
+                  this.state.programSchemaParsed = summary.programSchemaParsed;
+                  this.state.violatesProgramSchemaRule = summary.violatesProgramSchemaRule;
+                  if (summary.violatesProgramSchemaRule && !dryRun) {
+                    stage4BlockedReason = `program_schema_blocked:${(stage4TargetCheck.violated_rules || []).join(',') || stage4TargetCheck.status}`;
+                  }
+                } catch (evalErr) {
+                  summary.violatesProgramSchemaRule = true;
+                  this.state.violatesProgramSchemaRule = true;
+                  if (!dryRun) {
+                    stage4BlockedReason = `program_schema_evaluate_failed:${evalErr.message || evalErr}`;
+                  }
+                }
+              }
+            }
+
+            if (!dryRun && summary.targetSyncedToLatestUpstream === false && !stage4BlockedReason) {
+              stage4BlockedReason = `stale_checkout_not_synced_to_latest:${(stage4FreshnessCheck && stage4FreshnessCheck.status) || 'unsynced'}`;
+            }
+
+            this._logVerbose(
+              'program_rank',
+              `ProgramScopeSchema (${activeProgram}): parsed=${summary.programSchemaParsed}, violates=${summary.violatesProgramSchemaRule}, targetSyncedToLatestUpstream=${summary.targetSyncedToLatestUpstream} (${(stage4FreshnessCheck && stage4FreshnessCheck.status) || 'n/a'})`,
+              cycleOptions
+            );
             this._logVerbose(
               'program_rank',
               `Target selection pool: total=${poolTotal}, paid_bbp=${bbpCount}, recently_audited=[${recentSnapshot.slice(-4).join(', ')}] -> picked ${path.basename(activeTarget)} (program=${activeProgram}, tier=${selectedBountyTier}, source=${targetSource})`,
               cycleOptions
             );
             const topHandles = ranked.slice(0, 3).map((p) => p.handle || p.program_handle || p.name || '?').join(', ');
-            stageRec.key_output = `ranked=${ranked.length}${topHandles ? ` (top: ${topHandles})` : ''}, target=${path.basename(activeTarget)} (${targetSource}), program=${activeProgram}, tier=${selectedBountyTier}${summary.gateway_vpn_required ? ', gateway_vpn=true' : ''}${summary.scope_exclusions_count ? `, exclusions=${summary.scope_exclusions_count}` : ''}`;
+            stageRec.status = stage4BlockedReason ? 'blocked_program_schema' : 'ok';
+            stageRec.key_output = `ranked=${ranked.length}${topHandles ? ` (top: ${topHandles})` : ''}, target=${path.basename(activeTarget)} (${targetSource}), program=${activeProgram}, tier=${selectedBountyTier}, schema_parsed=${summary.programSchemaParsed}, violates=${summary.violatesProgramSchemaRule}, synced=${summary.targetSyncedToLatestUpstream}${summary.gateway_vpn_required ? ', gateway_vpn=true' : ''}${summary.scope_exclusions_count ? `, exclusions=${summary.scope_exclusions_count}` : ''}`;
             stageRec.details = {
               sync_public_directory: syncRes,
               rank_programs: rankRes,
@@ -5362,10 +5974,23 @@ class DirectorDaemon {
               selected_program: activeProgram,
               bounty_tier: selectedBountyTier,
               paid_bbp_preferred: !includeVdp,
+              programSchemaParsed: summary.programSchemaParsed,
+              violatesProgramSchemaRule: summary.violatesProgramSchemaRule,
+              targetSyncedToLatestUpstream: summary.targetSyncedToLatestUpstream,
+              program_schema: stage4SchemaResult,
+              program_schema_check: stage4TargetCheck,
+              target_freshness_check: stage4FreshnessCheck,
+              lean4_freshness_gate: freshnessLeanGate,
+              blocked_reason: stage4BlockedReason,
             };
           }
         } else if (stage === 'fast_ooda') {
-          if (dryRun) {
+          if (!dryRun && stage4BlockedReason) {
+            stageRec.status = 'blocked_program_schema';
+            stageRec.key_output = `Blocked before fast_ooda: ${stage4BlockedReason}`;
+            stageRec.details = { blocked: true, reason: stage4BlockedReason, target: activeTarget, program: activeProgram };
+            summary.audit_status = `blocked (${stage4BlockedReason})`;
+          } else if (dryRun) {
             stageRec.status = 'dry_run';
             stageRec.key_output = `Planned bb_run_fast_ooda on ${activeTarget} (program=${activeProgram})`;
             summary.audit_status = 'dry_run (fast_ooda + ensemble_audit)';
@@ -5491,6 +6116,37 @@ class DirectorDaemon {
             stageRec.details = oodaOutput;
           }
         } else if (stage === 'ensemble_audit') {
+          if (!dryRun && stage4BlockedReason) {
+            stageRec.status = 'blocked_program_schema';
+            stageRec.key_output = `Blocked before ensemble_audit: ${stage4BlockedReason}`;
+            stageRec.details = { blocked: true, reason: stage4BlockedReason, target: activeTarget, program: activeProgram };
+            summary.audit_status = `blocked (${stage4BlockedReason})`;
+          } else {
+          if (!dryRun && summary.targetSyncedToLatestUpstream === true && !stage4FreshnessCheck) {
+            stage4FreshnessCheck = await verifyTargetFreshnessAndLatestUpstream(activeTarget, {
+              dryRun,
+              gitTimeoutMs: Number(cycleOptions.gitTimeoutMs || 30000),
+              httpTimeoutMs: Number(cycleOptions.httpTimeoutMs || 5000),
+              liveFreshnessProbeHook: cycleOptions.liveFreshnessProbeHook,
+            });
+            summary.targetSyncedToLatestUpstream = Boolean(stage4FreshnessCheck && stage4FreshnessCheck.targetSyncedToLatestUpstream);
+            this.state.targetSyncedToLatestUpstream = summary.targetSyncedToLatestUpstream;
+          }
+          if (
+            !dryRun &&
+            cycleOptions.enableCyberStrikeAi !== false &&
+            process.env.RFCHUNT_OFFLINE !== '1' &&
+            typeof bridge.ensureCyberStrikeProvisionedIfNeededAsync === 'function'
+          ) {
+            await bridge.ensureCyberStrikeProvisionedIfNeededAsync(rfchuntRoot, {
+              rfchuntRoot,
+              pythonExecutable: pythonExe,
+              bridgeCliPath: cycleOptions.bridgeCliPath,
+              invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+              enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi,
+              dryRun,
+            }).catch(() => null);
+          }
           const provReport = bridge.getRfcHuntProvisionReport(rfchuntRoot);
           const provSum = (provReport && provReport.summary) || {};
           const installedToolsCount = provSum.installed_count != null
@@ -6461,6 +7117,7 @@ class DirectorDaemon {
           }
           summary.audit_status = `ensemble=${stageRec.status} (profile=${toolSelection.profile}, installed=${installedToolsCount}, tools=${toolsExecutedCount}, findings=${totalFindingsCount}${mcpRecoveredCount > 0 ? `, recovered=${mcpRecoveredCount}` : ''})`;
           stageRec.details = ensembleOutput;
+          }
         } else if (stage === 'qa_and_handoff') {
           let pocVerifications = [];
           let artexCoverageRes = null;
@@ -6883,19 +7540,80 @@ class DirectorDaemon {
               );
 
               // 7b. Synthesize structured HackerOne drafts & stage locally via bb_synthesize_and_stage_drafts
+              // Fail-closed ProgramScopeSchema + Lean 4 DraftQualityGate check BEFORE staging/portal sync
+              const activeFreezeS7 = Boolean(isProgramTestingFreezeActive(activeProgram, stage2EmailRules));
+              const lean4DraftGateResults = [];
+              let stagingCandidates = candidates;
+              if (stage4BlockedReason) {
+                stagingCandidates = [];
+                this._logVerbose(
+                  'qa_and_handoff',
+                  `⛔ Fail-closed ProgramScopeSchema / freshness gate blocked draft staging: ${stage4BlockedReason}`,
+                  cycleOptions
+                );
+              } else {
+                const gatedCandidates = [];
+                for (const cand of candidates) {
+                  if (!cand || typeof cand !== 'object') continue;
+                  cand.program_schema_parsed = summary.programSchemaParsed !== false;
+                  cand.violates_program_schema_rule = Boolean(summary.violatesProgramSchemaRule || cand.violates_program_schema_rule);
+                  cand.target_synced_to_latest_upstream = summary.targetSyncedToLatestUpstream !== false;
+                  cand.is_program_testing_freeze_active = Boolean(activeFreezeS7 || cand.is_program_testing_freeze_active);
+
+                  const hasLeanBridge = typeof bridge.verifyDraftQualityWithLean4Async === 'function'
+                    && (fs.existsSync(path.join(rfchuntRoot, 'engine', 'lean_formal_verifier.py')) || typeof cycleOptions.invokeBridgeCliOverride === 'function');
+                  if (hasLeanBridge && cycleOptions.enforceLean4DraftGate !== false && cand.lean4_quality_gate === undefined) {
+                    const gateOut = await bridge.verifyDraftQualityWithLean4Async({
+                      rfchuntRoot,
+                      pythonExecutable: pythonExe,
+                      bridgeCliPath: cycleOptions.bridgeCliPath,
+                      invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                      candidateFacts: Object.assign({}, cand, {
+                        matched_structured_scope: cand.matched_structured_scope !== undefined ? cand.matched_structured_scope : true,
+                        eligible_for_submission: cand.eligible_for_submission !== undefined ? cand.eligible_for_submission : true,
+                        explicitly_out_of_scope: Boolean(cand.explicitly_out_of_scope || summary.violatesProgramSchemaRule),
+                        target_synced_to_latest_upstream: summary.targetSyncedToLatestUpstream !== false,
+                        program_schema_parsed: summary.programSchemaParsed !== false,
+                        violates_program_schema_rule: Boolean(summary.violatesProgramSchemaRule || cand.violates_program_schema_rule),
+                        is_program_testing_freeze_active: Boolean(activeFreezeS7 || cand.is_program_testing_freeze_active),
+                        auto_submit_forbidden: true,
+                        submission_allowed: false,
+                        requires_archive: Boolean(createVerificationZip && cand.requires_archive),
+                      }),
+                    });
+                    cand.lean4_quality_gate = gateOut;
+                    lean4DraftGateResults.push({
+                      title: String(cand.title || cand.rule_id || 'candidate').slice(0, 80),
+                      passed: Boolean(gateOut && gateOut.passed),
+                      reasons: (gateOut && gateOut.reasons) || [],
+                    });
+                    logLean4QualityGate(gateOut, String(cand.title || cand.rule_id || 'candidate').slice(0, 64));
+                    if (!gateOut || gateOut.passed !== true) {
+                      continue;
+                    }
+                  }
+                  if (!cand.violates_program_schema_rule && cand.target_synced_to_latest_upstream !== false && !cand.is_program_testing_freeze_active) {
+                    gatedCandidates.push(cand);
+                  }
+                }
+                stagingCandidates = gatedCandidates;
+              }
+
               const h1OutDir = path.join(rfchuntRoot, 'reports', 'hackerone');
               this._logVerbose(
                 'qa_and_handoff',
-                `▶ Starting bb_synthesize_and_stage_drafts (candidates=${candidates.length}, program=${activeProgram}, dryRun=false)...`,
+                `▶ Starting bb_synthesize_and_stage_drafts (candidates=${stagingCandidates.length}/${candidates.length}, program=${activeProgram}, dryRun=false)...`,
                 cycleOptions
               );
               try {
-                const synthRetry = await runMcpToolWithDynamicRetry(
+                const synthRetry = stagingCandidates.length === 0 && stage4BlockedReason
+                  ? { result: { status: 'blocked_program_schema', blocked_reason: stage4BlockedReason, staged_drafts: [], staged_count: 0, qa_passed_count: 0, filtered_noise_count: candidates.length } }
+                  : await runMcpToolWithDynamicRetry(
                   {
                     server: 'rfchunt-bugbounty',
                     tool: 'bb_synthesize_and_stage_drafts',
                     args: {
-                      findings: candidates,
+                      findings: stagingCandidates,
                       program_handle: activeProgram,
                       repo_path: activeTarget,
                       out_dir: h1OutDir,
@@ -7106,7 +7824,7 @@ class DirectorDaemon {
               }
 
               // 7d. Automatically post unsubmitted Drafts to HackerOne Portal via API (unconditionally api_draft, auto_submitted=false)
-              if (autoPostDrafts) {
+              if (autoPostDrafts && !stage4BlockedReason && summary.targetSyncedToLatestUpstream !== false && !summary.violatesProgramSchemaRule) {
                 this._logVerbose(
                   'qa_and_handoff',
                   '▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=5, dryRun=false, auto_submitted=false)...',
@@ -7181,7 +7899,7 @@ class DirectorDaemon {
               );
 
               // 7e. Portal-visible saved drafts sync via bb_save_portal_drafts when Chrome CDP is live (Draft-Only HITL, NEVER clicks Submit)
-              if (!autoPostDrafts) {
+              if (!autoPostDrafts || stage4BlockedReason || summary.targetSyncedToLatestUpstream === false || summary.violatesProgramSchemaRule) {
                 this._logVerbose(
                   'qa_and_handoff',
                   '⏸️ Skipping Stage 7e bb_save_portal_drafts (local-only mode; auto_post_drafts=false, auto_submitted=false)',
@@ -7548,6 +8266,10 @@ class DirectorDaemon {
             reclaim_runtime_memory: reclaimResult,
             handoff_error: handoffErr,
             ready_md_path: paths.readyMd,
+            program_schema_enforced: true,
+            programSchemaParsed: summary.programSchemaParsed,
+            violatesProgramSchemaRule: summary.violatesProgramSchemaRule,
+            targetSyncedToLatestUpstream: summary.targetSyncedToLatestUpstream,
             auto_submitted: false,
             submission_allowed: false,
             auto_submit_forbidden: true,
@@ -7624,6 +8346,10 @@ class DirectorDaemon {
       formal_diff_fuzzer_patch_delta_certified: summary.formal_diff_fuzzer_patch_delta_certified,
       signal_shield_suppressed_fp: summary.signal_shield_suppressed_fp,
       formal_handoff_promoted: summary.formal_handoff_promoted,
+      programSchemaParsed: summary.programSchemaParsed,
+      violatesProgramSchemaRule: summary.violatesProgramSchemaRule,
+      targetSyncedToLatestUpstream: summary.targetSyncedToLatestUpstream,
+      email_rules_summary: summary.email_rules_summary,
       rate_limited_or_transient_error: rateLimitedOrTransient,
     };
 
@@ -7850,6 +8576,9 @@ module.exports = {
   runMcpToolWithDynamicRetry,
   _compactReportForState,
   formatDynamicToolRoutingMarkdownSection,
+  loadAndSummarizeEmailRules,
+  isProgramTestingFreezeActive,
+  verifyTargetFreshnessAndLatestUpstream,
   parseCliArgs,
   DirectorDaemon,
 };

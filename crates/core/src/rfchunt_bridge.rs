@@ -147,7 +147,94 @@ pub fn resolve_rfchunt_entrypoint(root: &Path) -> PathBuf {
     swarm
 }
 
-/// Resolves the Python executable (`RFCHUNT_PYTHON` env -> `root/.venv` -> `C:\Python314\python.exe` -> `"python"`).
+/// Resolves the ModelFusion repository / runtime root:
+/// 1) `MODELFUSION_ROOT` env var (if non-empty)
+/// 2) Exe-relative paths (`<exe_dir>`, `..`, `../..`, `../../..`, `../resources/app`, `../../resources/app`)
+///    containing `scripts/rfchunt_bridge_cli.py` or `crates/core/Cargo.toml`
+/// 3) Current working directory & its ancestors
+/// 4) Parent-of-parent of `resolve_rfchunt_root()` (when `rfchunt_root` is `mcp/rfchunt`)
+/// 5) Standard workspace fallbacks (`d:\harfile\ModelFusion`, `c:\harfile\ModelFusion`)
+pub fn resolve_modelfusion_root() -> PathBuf {
+    if let Ok(env_root) = std::env::var("MODELFUSION_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            return normalize_abs_path(Path::new(trimmed));
+        }
+    }
+
+    let is_mf_root = |dir: &Path| {
+        dir.join("scripts").join("rfchunt_bridge_cli.py").is_file()
+            || (dir.join("Cargo.toml").is_file()
+                && dir.join("crates").join("core").join("Cargo.toml").is_file())
+    };
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let exe_candidates = [
+                exe_dir.to_path_buf(),
+                exe_dir.join(".."),
+                exe_dir.join("..").join(".."),
+                exe_dir.join("..").join("..").join(".."),
+                exe_dir.join("..").join("resources").join("app"),
+                exe_dir.join("..").join("..").join("resources").join("app"),
+            ];
+            for cand in &exe_candidates {
+                if is_mf_root(cand) {
+                    return normalize_abs_path(cand);
+                }
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur_opt = Some(cwd.as_path());
+        for _ in 0..5 {
+            if let Some(cur) = cur_opt {
+                if is_mf_root(cur) {
+                    return normalize_abs_path(cur);
+                }
+                cur_opt = cur.parent();
+            }
+        }
+    }
+
+    let rfchunt_root = resolve_rfchunt_root();
+    if let Some(parent_mcp) = rfchunt_root.parent() {
+        if let Some(mf_parent) = parent_mcp.parent() {
+            if is_mf_root(mf_parent) {
+                return normalize_abs_path(mf_parent);
+            }
+        }
+    }
+
+    for cand in [
+        Path::new(r"d:\harfile\ModelFusion"),
+        Path::new(r"c:\harfile\ModelFusion"),
+    ] {
+        if is_mf_root(cand) {
+            return normalize_abs_path(cand);
+        }
+    }
+
+    normalize_abs_path(Path::new("."))
+}
+
+/// Resolves the Python executable dynamically (preferring `RFCHUNT_PYTHON`, `MODELFUSION_PYTHON`,
+/// `rfchunt_root/.venv`, `%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe`, `C:\Python314\python.exe`,
+/// falling back to `"python"` on `PATH`).
+pub fn resolve_python_command() -> String {
+    if let Ok(py) = std::env::var("MODELFUSION_PYTHON") {
+        let trimmed = py.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let rfchunt_root = resolve_rfchunt_root();
+    resolve_rfchunt_python(&rfchunt_root)
+}
+
+/// Resolves the Python executable (`RFCHUNT_PYTHON` env -> `root/.venv` ->
+/// `%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe` -> `C:\Python314\python.exe` -> `"python"`).
 pub fn resolve_rfchunt_python(root: &Path) -> String {
     if let Ok(py) = std::env::var("RFCHUNT_PYTHON") {
         let trimmed = py.trim();
@@ -165,6 +252,19 @@ pub fn resolve_rfchunt_python(root: &Path) -> String {
     }
     #[cfg(windows)]
     {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let pycore = Path::new(local_app.trim())
+                .join("Python")
+                .join("pythoncore-3.14-64")
+                .join("python.exe");
+            if pycore.is_file() {
+                return pycore.to_string_lossy().into_owned();
+            }
+        }
+        let user_pycore = Path::new(r"C:\Users\oyesanyf\AppData\Local\Python\pythoncore-3.14-64\python.exe");
+        if user_pycore.is_file() {
+            return user_pycore.to_string_lossy().into_owned();
+        }
         let py314 = Path::new(r"C:\Python314\python.exe");
         if py314.is_file() {
             return py314.to_string_lossy().into_owned();
@@ -2242,6 +2342,19 @@ pub fn find_lean_oracle_binary(rfchunt_root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Subcommands strictly supported by compiled `rfchunt-lean-oracle.exe`.
+/// `draft-gate-verify` NEVER calls `rfchunt-lean-oracle.exe`; it routes exclusively
+/// through `scripts/rfchunt_bridge_cli.py draft-gate-verify`.
+pub const ALLOWED_LEAN_ORACLE_COMMANDS: &[&str] = &[
+    "policy",
+    "reconcile",
+    "framing",
+    "pe",
+    "leangate",
+    "leangate-path",
+    "leangate-batch",
+];
+
 async fn run_lean_oracle_raw(
     oracle_bin: &Path,
     args: &[String],
@@ -2249,6 +2362,15 @@ async fn run_lean_oracle_raw(
     timeout_secs: u64,
 ) -> Result<String> {
     use tokio::io::AsyncWriteExt;
+
+    let subcmd = args.first().map(|s| s.trim()).unwrap_or("");
+    if !ALLOWED_LEAN_ORACLE_COMMANDS.contains(&subcmd) {
+        bail!(
+            "Unsupported rfchunt-lean-oracle command '{}': strictly scoped to {:?}",
+            subcmd,
+            ALLOWED_LEAN_ORACLE_COMMANDS
+        );
+    }
 
     let mut cmd = tokio::process::Command::new(oracle_bin);
     cmd.args(args)
@@ -2628,6 +2750,702 @@ pub async fn verify_leangate_differential_parity(rfchunt_root: &Path) -> Result<
         "mismatches": divergences.len(),
         "divergences": divergences
     }))
+}
+
+// ---------------------------------------------------------------------------
+// ProgramScopeSchema, CyberStrike Auto-Provision & DraftQualityGate CLI Bridge
+// (`scripts/rfchunt_bridge_cli.py`)
+// ---------------------------------------------------------------------------
+
+/// Validates a HackerOne / bug-bounty program handle strictly against `^[A-Za-z0-9_-]{1,64}$`.
+pub fn validate_program_handle(handle: &str) -> std::result::Result<String, String> {
+    let trimmed = handle.trim();
+    if trimmed != handle {
+        return Err("Program handle must not contain leading or trailing whitespace".to_string());
+    }
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.starts_with('-') {
+        return Err("Program handle must be 1..=64 chars and must not start with '-'".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "Invalid program handle '{}': must match ^[A-Za-z0-9_-]{{1,64}}$",
+            trimmed
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a CLI path or token value: must be non-empty, must not start with `-`,
+/// and must contain zero ASCII control characters.
+fn validate_safe_cli_path_or_value(label: &str, value: &str) -> std::result::Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{} cannot be empty", label));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "Invalid {}: '{}' must not start with '-'",
+            label, trimmed
+        ));
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "Invalid {}: must not contain control characters",
+            label
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Fail-closed validation for external program policy / `policy_scopes` URLs:
+/// - Requires strict `https://` scheme (rejects `http://`, `file://`, `javascript:`, `data:`, etc.).
+/// - Rejects whitespace, backslashes, control characters, and embedded userinfo (`@`).
+/// - Rejects `localhost`, loopback (`127.0.0.0/8`, `[::1]`, `[0:0:0:0:0:0:0:1]`), RFC1918,
+///   CGNAT, ULA, link-local/IMDS (`169.254.0.0/16`), metadata hosts, and obfuscated numeric IPs.
+pub fn validate_external_policy_url(url: &str) -> std::result::Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(
+            "Invalid external policy URL: must be non-empty without whitespace, backslashes, or control characters".to_string()
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") {
+        return Err(format!(
+            "Rejected external policy URL '{}': strict https:// scheme required",
+            trimmed
+        ));
+    }
+    let after_scheme = &trimmed[8..];
+    let authority = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!(
+            "Invalid external policy URL '{}': empty host or embedded userinfo forbidden",
+            trimmed
+        ));
+    }
+    let (host_raw, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_host, rem) = after_open
+            .split_once(']')
+            .ok_or_else(|| format!("Invalid IPv6 authority in external policy URL '{}'", trimmed))?;
+        let port = if rem.is_empty() {
+            None
+        } else if let Some(p) = rem.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("Invalid IPv6 port syntax in external policy URL '{}'", trimmed));
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!("Unbracketed IPv6 literal in external policy URL '{}'", trimmed));
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(port_str) = port_opt {
+        let port_num: u16 = port_str
+            .parse()
+            .map_err(|_| format!("Invalid port in external policy URL '{}'", trimmed))?;
+        if port_num == 0 {
+            return Err(format!("Invalid port 0 in external policy URL '{}'", trimmed));
+        }
+    }
+    let host_low = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_low.is_empty() || host_low == "localhost" || host_low.ends_with(".localhost") {
+        return Err(format!(
+            "Refusing localhost external policy URL '{}'",
+            trimmed
+        ));
+    }
+    if host_low
+        .parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+        || host_low
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+    {
+        return Err(format!(
+            "Refusing loopback IP in external policy URL '{}'",
+            trimmed
+        ));
+    }
+    if is_blocked_ssrf_ip_or_metadata_host(&host_low) {
+        return Err(format!(
+            "Refusing private/RFC1918/IMDS/metadata host '{}' in external policy URL",
+            host_raw
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a target URL for `ProgramScopeCommandAction::EvaluateTarget` (permits `http://` or
+/// `https://` without leading `-`, whitespace, control chars, unsafe schemes, or IMDS hosts).
+fn validate_evaluate_target_url(url: &str) -> std::result::Result<String, String> {
+    let clean = validate_safe_cli_path_or_value("target_url", url)?;
+    if clean.chars().any(|c| c.is_whitespace() || c == '\\') {
+        return Err("Invalid target_url: whitespace and backslashes are forbidden".to_string());
+    }
+    let lower = clean.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!(
+            "Invalid target_url '{}': only http:// and https:// URLs are permitted",
+            clean
+        ));
+    }
+    let after = if lower.starts_with("https://") {
+        &clean[8..]
+    } else {
+        &clean[7..]
+    };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("Invalid target_url '{}': invalid authority", clean));
+    }
+    let host_raw = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_low = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_low.is_empty() || host_low == "localhost" || is_blocked_ssrf_ip_or_metadata_host(&host_low) {
+        return Err(format!(
+            "Refusing private/metadata/SSRF target_url '{}'",
+            clean
+        ));
+    }
+    if host_low
+        .parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+        || host_low
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+    {
+        return Err(format!("Refusing loopback target_url '{}'", clean));
+    }
+    Ok(clean)
+}
+
+/// Atomically writes JSON to `dest_path` using a sibling `.tmp` file + `sync_all()` + `fs::rename`.
+pub fn atomic_write_json_file(
+    dest_path: &Path,
+    value: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    let dest_str = dest_path.to_string_lossy();
+    if dest_str.is_empty() || dest_str.chars().any(|c| c.is_control()) {
+        return Err("Invalid destination path for atomic JSON write".to_string());
+    }
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating parent directory '{}': {}", parent.display(), e))?;
+        }
+    }
+    let serialized = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed serializing JSON payload: {}", e))?;
+    let file_name = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("Destination path '{}' has no filename", dest_path.display()))?;
+    let tmp_path = dest_path.with_file_name(format!("{}.tmp", file_name));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed opening temp file '{}': {}", tmp_path.display(), e))?;
+        f.write_all(serialized.as_bytes())
+            .map_err(|e| format!("Failed writing temp file '{}': {}", tmp_path.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing temp file '{}': {}", tmp_path.display(), e))?;
+    }
+    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "Failed renaming '{}' -> '{}': {}",
+            tmp_path.display(),
+            dest_path.display(),
+            e
+        )
+    })
+}
+
+/// Atomically persists program schema cache metadata to `<reports_dir>/program_schemas/<handle>.meta.json`
+/// via `.tmp` + `fs::rename`, enforcing `^[A-Za-z0-9_-]{1,64}$` on `handle`.
+pub fn persist_program_schema_metadata(
+    reports_dir: &Path,
+    handle: &str,
+    metadata: &serde_json::Value,
+) -> std::result::Result<PathBuf, String> {
+    let valid_handle = validate_program_handle(handle)?;
+    let rd_str = reports_dir.to_string_lossy();
+    validate_safe_cli_path_or_value("reports_dir", &rd_str)?;
+    let out_path = reports_dir
+        .join("program_schemas")
+        .join(format!("{}.meta.json", valid_handle));
+    atomic_write_json_file(&out_path, metadata)?;
+    Ok(out_path)
+}
+
+/// Actions supported by `build_program_scope_argv` (`scripts/rfchunt_bridge_cli.py`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ProgramScopeCommandAction {
+    Build {
+        handle: String,
+        policy_scopes_url: Option<String>,
+        external_urls: Vec<String>,
+        allow_network: bool,
+        dry_run: bool,
+        reports_dir: Option<String>,
+    },
+    EvaluateTarget {
+        handle: String,
+        target_repo: Option<String>,
+        target_url: Option<String>,
+        asset_identifier: Option<String>,
+        mode: String,
+        target_synced_to_latest: Option<bool>,
+        allow_network: bool,
+        dry_run: bool,
+    },
+    EvaluateFinding {
+        handle: String,
+        finding_json: String,
+    },
+}
+
+fn validate_bridge_roots(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+) -> std::result::Result<(PathBuf, String), String> {
+    let mf_str = modelfusion_root.to_string_lossy();
+    validate_safe_cli_path_or_value("modelfusion_root", &mf_str)?;
+    let rf_str = rfchunt_root.to_string_lossy();
+    let rf_clean = validate_safe_cli_path_or_value("rfchunt_root", &rf_str)?;
+    let bridge_script = modelfusion_root.join("scripts").join("rfchunt_bridge_cli.py");
+    Ok((bridge_script, rf_clean))
+}
+
+/// Builds a fail-closed `shell=false` argv for `scripts/rfchunt_bridge_cli.py`
+/// (`program-schema-build` | `program-schema-evaluate` | `program-schema-evaluate-finding`).
+pub fn build_program_scope_argv(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+    action: &ProgramScopeCommandAction,
+) -> std::result::Result<Vec<String>, String> {
+    let (bridge_script, rf_clean) = validate_bridge_roots(modelfusion_root, rfchunt_root)?;
+    let mut argv = vec![bridge_script.to_string_lossy().into_owned()];
+
+    match action {
+        ProgramScopeCommandAction::Build {
+            handle,
+            policy_scopes_url,
+            external_urls,
+            allow_network,
+            dry_run,
+            reports_dir,
+        } => {
+            let valid_handle = validate_program_handle(handle)?;
+            argv.push("program-schema-build".to_string());
+            argv.push("--rfchunt-root".to_string());
+            argv.push(rf_clean);
+            argv.push("--json".to_string());
+            argv.push("--handle".to_string());
+            argv.push(valid_handle);
+
+            if let Some(ps_url) = policy_scopes_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_ps = validate_external_policy_url(ps_url)?;
+                argv.push("--policy-scopes-url".to_string());
+                argv.push(valid_ps);
+            }
+            for ext_raw in external_urls {
+                let trimmed = ext_raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let valid_ext = validate_external_policy_url(trimmed)?;
+                argv.push("--external-url".to_string());
+                argv.push(valid_ext);
+            }
+            if let Some(rd) = reports_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_rd = validate_safe_cli_path_or_value("reports_dir", rd)?;
+                argv.push("--reports-dir".to_string());
+                argv.push(valid_rd);
+            }
+            if *allow_network {
+                argv.push("--allow-network".to_string());
+            }
+            if *dry_run {
+                argv.push("--dry-run".to_string());
+            }
+        }
+        ProgramScopeCommandAction::EvaluateTarget {
+            handle,
+            target_repo,
+            target_url,
+            asset_identifier,
+            mode,
+            target_synced_to_latest,
+            allow_network,
+            dry_run,
+        } => {
+            let valid_handle = validate_program_handle(handle)?;
+            let mode_clean = if mode.trim().is_empty() {
+                "static".to_string()
+            } else {
+                let m = mode.trim().to_ascii_lowercase();
+                if m != "static" && m != "live" {
+                    return Err(format!(
+                        "Invalid EvaluateTarget mode '{}': expected 'static' or 'live'",
+                        mode.trim()
+                    ));
+                }
+                m
+            };
+
+            argv.push("program-schema-evaluate".to_string());
+            argv.push("--rfchunt-root".to_string());
+            argv.push(rf_clean);
+            argv.push("--json".to_string());
+            argv.push("--handle".to_string());
+            argv.push(valid_handle);
+            argv.push("--mode".to_string());
+            argv.push(mode_clean);
+
+            if let Some(repo) = target_repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_repo = validate_safe_cli_path_or_value("target_repo", repo)?;
+                argv.push("--target-repo".to_string());
+                argv.push(valid_repo);
+            }
+            if let Some(t_url) = target_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_url = validate_evaluate_target_url(t_url)?;
+                argv.push("--target-url".to_string());
+                argv.push(valid_url);
+            }
+            if let Some(asset) = asset_identifier.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_asset = validate_safe_cli_path_or_value("asset_identifier", asset)?;
+                argv.push("--asset-identifier".to_string());
+                argv.push(valid_asset);
+            }
+            if let Some(synced) = target_synced_to_latest {
+                argv.push("--target-synced-to-latest".to_string());
+                argv.push(if *synced { "true" } else { "false" }.to_string());
+            }
+            if *allow_network {
+                argv.push("--allow-network".to_string());
+            }
+            if *dry_run {
+                argv.push("--dry-run".to_string());
+            }
+        }
+        ProgramScopeCommandAction::EvaluateFinding { handle, finding_json } => {
+            let valid_handle = validate_program_handle(handle)?;
+            let fj_trimmed = finding_json.trim();
+            if fj_trimmed.is_empty() || fj_trimmed.starts_with('-') {
+                return Err("Invalid finding_json: must be non-empty JSON and must not start with '-'".to_string());
+            }
+            if fj_trimmed
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err("Invalid finding_json: control characters forbidden".to_string());
+            }
+            let parsed_json: serde_json::Value = serde_json::from_str(fj_trimmed)
+                .map_err(|e| format!("Invalid finding_json payload: {}", e))?;
+            if !parsed_json.is_object() {
+                return Err("Invalid finding_json: expected a JSON object".to_string());
+            }
+            let compact_json = serde_json::to_string(&parsed_json)
+                .map_err(|e| format!("Failed serializing finding_json: {}", e))?;
+
+            argv.push("program-schema-evaluate-finding".to_string());
+            argv.push("--rfchunt-root".to_string());
+            argv.push(rf_clean);
+            argv.push("--json".to_string());
+            argv.push("--handle".to_string());
+            argv.push(valid_handle);
+            argv.push("--finding-json".to_string());
+            argv.push(compact_json);
+        }
+    }
+
+    Ok(argv)
+}
+
+/// Builds a `tokio::process::Command` for `scripts/rfchunt_bridge_cli.py` program-schema operations
+/// with `shell=false`, `PYTHONPATH=<rfchunt_root>`, `Stdio::null()`, `CREATE_NO_WINDOW`, and `kill_on_drop(true)`.
+pub fn build_program_scope_command(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+    action: &ProgramScopeCommandAction,
+) -> std::result::Result<(tokio::process::Command, Vec<String>), String> {
+    let argv = build_program_scope_argv(modelfusion_root, rfchunt_root, action)?;
+    let python_exe = resolve_rfchunt_python(rfchunt_root);
+    let mut cmd = tokio::process::Command::new(&python_exe);
+    cmd.args(&argv)
+        .current_dir(modelfusion_root)
+        .env("PYTHONPATH", rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    Ok((cmd, argv))
+}
+
+/// Builds a validated `shell=false` argv for `scripts/rfchunt_bridge_cli.py cyberstrike-provision`
+/// to auto-provision full-clone `https://github.com/Sycun/CyberStrikeAI` when missing during `--all`.
+pub fn build_cyberstrike_autoprovision_argv(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+    force: bool,
+) -> std::result::Result<Vec<String>, String> {
+    let (bridge_script, rf_clean) = validate_bridge_roots(modelfusion_root, rfchunt_root)?;
+    let mut argv = vec![
+        bridge_script.to_string_lossy().into_owned(),
+        "cyberstrike-provision".to_string(),
+        "--rfchunt-root".to_string(),
+        rf_clean,
+        "--json".to_string(),
+    ];
+    if force {
+        argv.push("--force".to_string());
+    }
+    Ok(argv)
+}
+
+/// Builds a `tokio::process::Command` for `scripts/rfchunt_bridge_cli.py cyberstrike-provision`
+/// with `PYTHONPATH=<rfchunt_root>`, `Stdio::null()`, `CREATE_NO_WINDOW`, and `kill_on_drop(true)`.
+pub fn build_cyberstrike_autoprovision_command(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+    force: bool,
+) -> std::result::Result<(tokio::process::Command, Vec<String>), String> {
+    let argv = build_cyberstrike_autoprovision_argv(modelfusion_root, rfchunt_root, force)?;
+    let python_exe = resolve_rfchunt_python(rfchunt_root);
+    let mut cmd = tokio::process::Command::new(&python_exe);
+    cmd.args(&argv)
+        .current_dir(modelfusion_root)
+        .env("PYTHONPATH", rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    Ok((cmd, argv))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_verification_kind() -> String {
+    "staticAst".to_string()
+}
+
+/// Complete 32-field candidate facts matching `formal/lean4/DraftQualityGate.lean` (`DraftCandidate`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DraftGateFactsInput {
+    pub matched_structured_scope: bool,
+    pub eligible_for_submission: bool,
+    pub explicitly_out_of_scope: bool,
+    #[serde(default = "default_verification_kind")]
+    pub verification_kind: String,
+    pub claimed_poe_level: u8,
+    pub claims_proven_runtime: bool,
+    pub is_doc_or_markdown: bool,
+    pub is_docstring_or_comment: bool,
+    pub proof_oracle_refuted: bool,
+    pub is_hardcoded_url_parameterized_fp: bool,
+    pub has_multi_engine_corroboration: bool,
+    pub has_z3_sat_witness: bool,
+    pub has_runtime_boundary_test: bool,
+    pub has_deep_audit_evidence: bool,
+    pub has_untrusted_taint_reachability: bool,
+    pub uses_hardcoded_constant_only: bool,
+    pub is_raw_escalation_narrative: bool,
+    pub has_reproduced_runtime_poc: bool,
+    pub is_deprecated_sdk_or_asset: bool,
+    pub is_helper_string_only_no_deployed_sink: bool,
+    pub is_unchained_open_redirect: bool,
+    pub is_offline_outbound_path_rewrite_only: bool,
+    pub is_program_testing_freeze_active: bool,
+    #[serde(default = "default_true")]
+    pub target_synced_to_latest_upstream: bool,
+    #[serde(default = "default_true")]
+    pub program_schema_parsed: bool,
+    pub violates_program_schema_rule: bool,
+    #[serde(default = "default_true")]
+    pub auto_submit_forbidden: bool,
+    pub submission_allowed: bool,
+    pub requires_archive: bool,
+    pub archive_present: bool,
+    pub archive_referenced_in_body: bool,
+    pub is_duplicate_intent: bool,
+}
+
+impl Default for DraftGateFactsInput {
+    fn default() -> Self {
+        Self {
+            matched_structured_scope: false,
+            eligible_for_submission: false,
+            explicitly_out_of_scope: false,
+            verification_kind: "staticAst".to_string(),
+            claimed_poe_level: 0,
+            claims_proven_runtime: false,
+            is_doc_or_markdown: false,
+            is_docstring_or_comment: false,
+            proof_oracle_refuted: false,
+            is_hardcoded_url_parameterized_fp: false,
+            has_multi_engine_corroboration: false,
+            has_z3_sat_witness: false,
+            has_runtime_boundary_test: false,
+            has_deep_audit_evidence: false,
+            has_untrusted_taint_reachability: false,
+            uses_hardcoded_constant_only: false,
+            is_raw_escalation_narrative: false,
+            has_reproduced_runtime_poc: false,
+            is_deprecated_sdk_or_asset: false,
+            is_helper_string_only_no_deployed_sink: false,
+            is_unchained_open_redirect: false,
+            is_offline_outbound_path_rewrite_only: false,
+            is_program_testing_freeze_active: false,
+            target_synced_to_latest_upstream: true,
+            program_schema_parsed: true,
+            violates_program_schema_rule: false,
+            auto_submit_forbidden: true,
+            submission_allowed: false,
+            requires_archive: false,
+            archive_present: false,
+            archive_referenced_in_body: false,
+            is_duplicate_intent: false,
+        }
+    }
+}
+
+/// JSON verdict returned by `scripts/rfchunt_bridge_cli.py draft-gate-verify`
+/// (`engine.lean_formal_verifier.verify_draft_quality_with_lean4` + `lean.exe`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DraftGateVerdict {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub kernel_checked: bool,
+    #[serde(default)]
+    pub theorem: String,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub facts: serde_json::Value,
+    #[serde(default)]
+    pub lake_version: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: f64,
+}
+
+/// Builds a validated `shell=false` argv for `scripts/rfchunt_bridge_cli.py draft-gate-verify`
+/// backed by `engine.lean_formal_verifier.verify_draft_quality_with_lean4` + `lean.exe`
+/// (NEVER calling `rfchunt-lean-oracle.exe`).
+pub fn build_draft_gate_verify_argv(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+    facts: &DraftGateFactsInput,
+) -> std::result::Result<Vec<String>, String> {
+    let (bridge_script, rf_clean) = validate_bridge_roots(modelfusion_root, rfchunt_root)?;
+    let vk = facts.verification_kind.trim();
+    if !matches!(vk, "staticAst" | "staticFormal" | "runtimeExploit") {
+        return Err(format!(
+            "Invalid verification_kind '{}': expected 'staticAst', 'staticFormal', or 'runtimeExploit'",
+            vk
+        ));
+    }
+    let facts_json = serde_json::to_string(facts)
+        .map_err(|e| format!("Failed serializing DraftGateFactsInput: {}", e))?;
+    let b = |v: bool| if v { "true" } else { "false" }.to_string();
+
+    Ok(vec![
+        bridge_script.to_string_lossy().into_owned(),
+        "draft-gate-verify".to_string(),
+        "--rfchunt-root".to_string(),
+        rf_clean,
+        "--json".to_string(),
+        "--facts-json".to_string(),
+        facts_json,
+        "--target-synced-to-latest-upstream".to_string(),
+        b(facts.target_synced_to_latest_upstream),
+        "--program-schema-parsed".to_string(),
+        b(facts.program_schema_parsed),
+        "--violates-program-schema-rule".to_string(),
+        b(facts.violates_program_schema_rule),
+        "--is-program-testing-freeze-active".to_string(),
+        b(facts.is_program_testing_freeze_active),
+        "--is-deprecated-sdk-or-asset".to_string(),
+        b(facts.is_deprecated_sdk_or_asset),
+        "--is-helper-string-only-no-deployed-sink".to_string(),
+        b(facts.is_helper_string_only_no_deployed_sink),
+        "--is-unchained-open-redirect".to_string(),
+        b(facts.is_unchained_open_redirect),
+        "--is-offline-outbound-path-rewrite-only".to_string(),
+        b(facts.is_offline_outbound_path_rewrite_only),
+    ])
+}
+
+/// Builds a `tokio::process::Command` for `scripts/rfchunt_bridge_cli.py draft-gate-verify`
+/// with `PYTHONPATH=<rfchunt_root>`, `Stdio::null()`, `CREATE_NO_WINDOW`, and `kill_on_drop(true)`.
+pub fn build_draft_gate_verify_command(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+    facts: &DraftGateFactsInput,
+) -> std::result::Result<(tokio::process::Command, Vec<String>), String> {
+    let argv = build_draft_gate_verify_argv(modelfusion_root, rfchunt_root, facts)?;
+    let python_exe = resolve_rfchunt_python(rfchunt_root);
+    let mut cmd = tokio::process::Command::new(&python_exe);
+    cmd.args(&argv)
+        .current_dir(modelfusion_root)
+        .env("PYTHONPATH", rfchunt_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    Ok((cmd, argv))
 }
 
 #[cfg(test)]
@@ -3218,5 +4036,207 @@ mod tests {
             assert_eq!(report["status"], "oracle_unavailable");
             assert_eq!(report["cases_checked"], 822);
         }
+    }
+
+    #[test]
+    fn test_program_scope_validation_and_argv_builders() {
+        let mf_root = resolve_modelfusion_root();
+        assert!(!mf_root.as_os_str().is_empty());
+        let py_cmd = resolve_python_command();
+        assert!(!py_cmd.trim().is_empty());
+        let rf_root = Path::new(r"d:\harfile\ModelFusion\mcp\rfchunt");
+
+        // Handle regex ^[A-Za-z0-9_-]{1,64}$
+        assert_eq!(validate_program_handle("okg").unwrap(), "okg");
+        assert_eq!(validate_program_handle("Shopify_VDP-1").unwrap(), "Shopify_VDP-1");
+        assert!(validate_program_handle("").is_err());
+        assert!(validate_program_handle(&"a".repeat(65)).is_err());
+        assert!(validate_program_handle("../etc").is_err());
+        assert!(validate_program_handle("-evil").is_err());
+        assert!(validate_program_handle("okg\n").is_err());
+
+        // External policy URL strict https:// + SSRF/localhost rejection
+        assert!(validate_external_policy_url("https://hackerone.com/okg/policy_scopes").is_ok());
+        assert!(
+            validate_external_policy_url(
+                "https://www.shopify.com/bugbounty/criteria?q=ineligible-issues"
+            )
+            .is_ok()
+        );
+        for bad_ext in [
+            "http://hackerone.com/okg/policy_scopes",
+            "https://localhost/policy",
+            "https://127.0.0.1/policy",
+            "https://[::1]/policy",
+            "https://10.0.0.5/policy",
+            "https://172.16.0.1/policy",
+            "https://192.168.1.1/policy",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user@hackerone.com/okg",
+        ] {
+            assert!(
+                validate_external_policy_url(bad_ext).is_err(),
+                "External policy URL MUST be rejected: {}",
+                bad_ext
+            );
+        }
+
+        // Build argv
+        let build_act = ProgramScopeCommandAction::Build {
+            handle: "okg".to_string(),
+            policy_scopes_url: Some("https://hackerone.com/okg/policy_scopes".to_string()),
+            external_urls: vec![
+                "https://www.shopify.com/bugbounty/criteria?q=ineligible-issues".to_string(),
+            ],
+            allow_network: true,
+            dry_run: true,
+            reports_dir: Some("reports".to_string()),
+        };
+        let build_argv = build_program_scope_argv(&mf_root, rf_root, &build_act).unwrap();
+        assert!(build_argv[0].ends_with("rfchunt_bridge_cli.py"));
+        assert_eq!(build_argv[1], "program-schema-build");
+        assert!(build_argv.windows(2).any(|w| w == ["--handle", "okg"]));
+        assert!(build_argv
+            .windows(2)
+            .any(|w| w == ["--policy-scopes-url", "https://hackerone.com/okg/policy_scopes"]));
+        assert!(build_argv.contains(&"--allow-network".to_string()));
+        assert!(build_argv.contains(&"--dry-run".to_string()));
+
+        // Reject leading '-' in reports_dir
+        let bad_rd = ProgramScopeCommandAction::Build {
+            handle: "okg".to_string(),
+            policy_scopes_url: None,
+            external_urls: vec![],
+            allow_network: false,
+            dry_run: true,
+            reports_dir: Some("-bad_dir".to_string()),
+        };
+        assert!(build_program_scope_argv(&mf_root, rf_root, &bad_rd).is_err());
+
+        // EvaluateTarget argv
+        let eval_act = ProgramScopeCommandAction::EvaluateTarget {
+            handle: "shopify".to_string(),
+            target_repo: Some("Shopify/shopify-api-php".to_string()),
+            target_url: Some("https://admin.shopify.com".to_string()),
+            asset_identifier: None,
+            mode: "static".to_string(),
+            target_synced_to_latest: Some(true),
+            allow_network: false,
+            dry_run: true,
+        };
+        let eval_argv = build_program_scope_argv(&mf_root, rf_root, &eval_act).unwrap();
+        assert_eq!(eval_argv[1], "program-schema-evaluate");
+        assert!(eval_argv
+            .windows(2)
+            .any(|w| w == ["--target-synced-to-latest", "true"]));
+
+        // EvaluateFinding argv
+        let find_act = ProgramScopeCommandAction::EvaluateFinding {
+            handle: "shopify".to_string(),
+            finding_json: r#"{"title":"Open Redirect","cwe":"CWE-601"}"#.to_string(),
+        };
+        let find_argv = build_program_scope_argv(&mf_root, rf_root, &find_act).unwrap();
+        assert_eq!(find_argv[1], "program-schema-evaluate-finding");
+        assert!(find_argv.iter().any(|a| a == "--finding-json"));
+
+        // Invalid finding_json rejected
+        let bad_find = ProgramScopeCommandAction::EvaluateFinding {
+            handle: "shopify".to_string(),
+            finding_json: "-evil".to_string(),
+        };
+        assert!(build_program_scope_argv(&mf_root, rf_root, &bad_find).is_err());
+    }
+
+    #[test]
+    fn test_cyberstrike_autoprovision_draft_gate_and_atomic_metadata() {
+        let mf_root = resolve_modelfusion_root();
+        let rf_root = Path::new(r"d:\harfile\ModelFusion\mcp\rfchunt");
+
+        let cs_argv = build_cyberstrike_autoprovision_argv(&mf_root, rf_root, true).unwrap();
+        assert!(cs_argv[0].ends_with("rfchunt_bridge_cli.py"));
+        assert_eq!(cs_argv[1], "cyberstrike-provision");
+        assert!(cs_argv.contains(&"--force".to_string()));
+
+        let mut facts = DraftGateFactsInput::default();
+        facts.matched_structured_scope = true;
+        facts.eligible_for_submission = true;
+        facts.verification_kind = "runtimeExploit".to_string();
+        facts.claimed_poe_level = 3;
+        facts.claims_proven_runtime = true;
+        facts.target_synced_to_latest_upstream = false;
+        facts.program_schema_parsed = true;
+        facts.violates_program_schema_rule = true;
+        facts.is_program_testing_freeze_active = true;
+        facts.is_deprecated_sdk_or_asset = true;
+        facts.is_helper_string_only_no_deployed_sink = true;
+        facts.is_unchained_open_redirect = true;
+        facts.is_offline_outbound_path_rewrite_only = true;
+
+        let dg_argv = build_draft_gate_verify_argv(&mf_root, rf_root, &facts).unwrap();
+        assert!(dg_argv[0].ends_with("rfchunt_bridge_cli.py"));
+        assert_eq!(dg_argv[1], "draft-gate-verify");
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--target-synced-to-latest-upstream", "false"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--violates-program-schema-rule", "true"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--is-offline-outbound-path-rewrite-only", "true"]));
+
+        // Verify DraftGateVerdict deserialization
+        let sample_verdict_json = r#"{
+            "ok": true,
+            "action": "draft-gate-verify",
+            "passed": false,
+            "kernel_checked": true,
+            "theorem": "DraftQualityGate.draft_gate_sound",
+            "reasons": ["stale_checkout_not_synced_to_latest"],
+            "facts": {},
+            "lake_version": "4.36.0",
+            "elapsed_ms": 12.5
+        }"#;
+        let parsed_v: DraftGateVerdict = serde_json::from_str(sample_verdict_json).unwrap();
+        assert!(!parsed_v.passed);
+        assert!(parsed_v.kernel_checked);
+        assert_eq!(
+            parsed_v.reasons,
+            vec!["stale_checkout_not_synced_to_latest".to_string()]
+        );
+
+        // Verify oracle command scope does NOT include draft-gate-verify
+        assert!(!ALLOWED_LEAN_ORACLE_COMMANDS.contains(&"draft-gate-verify"));
+        for cmd in [
+            "policy",
+            "reconcile",
+            "framing",
+            "pe",
+            "leangate",
+            "leangate-path",
+            "leangate-batch",
+        ] {
+            assert!(ALLOWED_LEAN_ORACLE_COMMANDS.contains(&cmd));
+        }
+
+        // Atomic .tmp + fs::rename helper test
+        let tmp_reports = std::env::temp_dir().join(format!(
+            "mf_schema_meta_atomic_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let meta1 = serde_json::json!({"schema_sha256": "abc123", "version": 1});
+        let p1 = persist_program_schema_metadata(&tmp_reports, "okg", &meta1).unwrap();
+        assert!(p1.is_file());
+        assert!(!p1.with_file_name("okg.meta.json.tmp").exists());
+        let meta2 = serde_json::json!({"schema_sha256": "def456", "version": 2});
+        let p2 = persist_program_schema_metadata(&tmp_reports, "okg", &meta2).unwrap();
+        assert_eq!(p1, p2);
+        let read_back: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
+        assert_eq!(read_back["version"], 2);
+        let _ = std::fs::remove_dir_all(&tmp_reports);
     }
 }

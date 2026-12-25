@@ -71,6 +71,46 @@ pub struct RfchuntRoeOverride {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RfchuntPolicyRuleSummary {
+    #[serde(default)]
+    pub rule_id: String,
+    #[serde(default)]
+    pub program_handle: String,
+    #[serde(default)]
+    pub report_id: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub enforced: bool,
+}
+
+fn default_hourly_sync_interval_sec() -> u64 {
+    3600
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RfchuntHourlySyncMetadata {
+    #[serde(default)]
+    pub last_sync_at: String,
+    #[serde(default = "default_hourly_sync_interval_sec")]
+    pub interval_sec: u64,
+    #[serde(default)]
+    pub synced_rule_count: usize,
+}
+
+impl Default for RfchuntHourlySyncMetadata {
+    fn default() -> Self {
+        Self {
+            last_sync_at: String::new(),
+            interval_sec: 3600,
+            synced_rule_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct RfchuntEmailRulesSnapshot {
     #[serde(default)]
     pub schema: String,
@@ -82,10 +122,14 @@ pub struct RfchuntEmailRulesSnapshot {
     pub failure_tag_counts: BTreeMap<String, u64>,
     #[serde(default)]
     pub testing_freezes: Vec<RfchuntTestingFreezeEntry>,
-    #[serde(default)]
+    #[serde(default, alias = "roe_overrides")]
     pub program_roe_overrides: BTreeMap<String, RfchuntRoeOverride>,
     #[serde(default)]
     pub deprecated_components: Vec<String>,
+    #[serde(default)]
+    pub policy_rules: Vec<RfchuntPolicyRuleSummary>,
+    #[serde(default)]
+    pub hourly_sync: RfchuntHourlySyncMetadata,
 }
 
 fn parse_freeze_timestamp(raw: &str) -> Option<DateTime<Utc>> {
@@ -98,6 +142,32 @@ fn parse_freeze_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
         return Some(dt.with_timezone(&Utc));
+    }
+    // Support HackerOne email human-readable freeze timestamps (e.g. "Dec 22, 2026 7:00PM EST", "Jan 7, 2027 19:00 EST")
+    let (body, tz_offset_hours) = if let Some(rest) = trimmed.strip_suffix(" EST") {
+        (rest.trim(), -5i64)
+    } else if let Some(rest) = trimmed.strip_suffix(" EDT") {
+        (rest.trim(), -4i64)
+    } else if let Some(rest) = trimmed.strip_suffix(" UTC") {
+        (rest.trim(), 0i64)
+    } else {
+        (trimmed, 0i64)
+    };
+    let clean = body.replace("  ", " ");
+    for fmt in [
+        "%b %d, %Y %I:%M%p",
+        "%b %d, %Y %I:%M %p",
+        "%b %d, %Y %H:%M",
+        "%B %d, %Y %I:%M%p",
+        "%B %d, %Y %I:%M %p",
+        "%B %d, %Y %H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&clean, fmt) {
+            let utc_dt = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+                - ChronoDuration::hours(tz_offset_hours);
+            return Some(utc_dt);
+        }
     }
     None
 }
@@ -173,6 +243,174 @@ impl RfchuntEmailRulesSnapshot {
             .filter_map(|(k, v)| if *v { Some(k.clone()) } else { None })
             .collect()
     }
+
+    /// Synthesizes & returns all active/discovered policy rules (explicit `policy_rules` plus
+    /// derived rules from `active_rule_flags`, `failure_tag_counts`, `testing_freezes`,
+    /// `program_roe_overrides`, and `deprecated_components`).
+    pub fn effective_policy_rules(&self) -> Vec<RfchuntPolicyRuleSummary> {
+        let mut out = self.policy_rules.clone();
+        let push_unique = |list: &mut Vec<RfchuntPolicyRuleSummary>, rule: RfchuntPolicyRuleSummary| {
+            if !list.iter().any(|r| r.tag == rule.tag) {
+                list.push(rule);
+            }
+        };
+        let flag_on = |k: &str| self.active_rule_flags.get(k).copied().unwrap_or(false);
+        let tag_count = |k: &str| self.failure_tag_counts.get(k).copied().unwrap_or(0);
+
+        if flag_on("enforce_helper_string_no_sink_block") || tag_count("helper_returns_string_no_sink") > 0 {
+            push_unique(
+                &mut out,
+                RfchuntPolicyRuleSummary {
+                    rule_id: "H1-SHOPIFY-4337770-HELPER".to_string(),
+                    program_handle: "shopify".to_string(),
+                    report_id: "4337770".to_string(),
+                    tag: "helper_returns_string_no_sink".to_string(),
+                    summary: "Helper returns URL string without deployed HTTP redirect/header sink".to_string(),
+                    enforced: true,
+                },
+            );
+        }
+        if flag_on("enforce_unchained_open_redirect_block") || tag_count("unchained_open_redirect_ineligible") > 0 {
+            push_unique(
+                &mut out,
+                RfchuntPolicyRuleSummary {
+                    rule_id: "H1-SHOPIFY-4337770-REDIRECT".to_string(),
+                    program_handle: "shopify".to_string(),
+                    report_id: "4337770".to_string(),
+                    tag: "unchained_open_redirect_ineligible".to_string(),
+                    summary: "Unchained open redirect ineligible unless chained with higher-impact vulnerability".to_string(),
+                    enforced: true,
+                },
+            );
+        }
+        if flag_on("enforce_deprecated_sdk_block")
+            || tag_count("deprecated_or_out_of_scope") > 0
+            || !self.deprecated_components.is_empty()
+        {
+            push_unique(
+                &mut out,
+                RfchuntPolicyRuleSummary {
+                    rule_id: "H1-DEPRECATED-SDK".to_string(),
+                    program_handle: String::new(),
+                    report_id: "4337770".to_string(),
+                    tag: "deprecated_or_out_of_scope".to_string(),
+                    summary: if self.deprecated_components.is_empty() {
+                        "Deprecated/retired SDK or out-of-scope component blocked".to_string()
+                    } else {
+                        format!("Deprecated/retired components blocked: {}", self.deprecated_components.join(", "))
+                    },
+                    enforced: true,
+                },
+            );
+        }
+        if flag_on("enforce_latest_upstream_freshness") || tag_count("stale_checkout_already_fixed_upstream") > 0 {
+            push_unique(
+                &mut out,
+                RfchuntPolicyRuleSummary {
+                    rule_id: "H1-AUTOMATTIC-4340692".to_string(),
+                    program_handle: "automattic".to_string(),
+                    report_id: "4340692".to_string(),
+                    tag: "stale_checkout_already_fixed_upstream".to_string(),
+                    summary: "Target checkout must sync to latest upstream trunk before testing/reporting".to_string(),
+                    enforced: true,
+                },
+            );
+        }
+        if flag_on("enforce_untrusted_taint_and_poc") || tag_count("hardcoded_constant_no_untrusted_taint") > 0 {
+            push_unique(
+                &mut out,
+                RfchuntPolicyRuleSummary {
+                    rule_id: "H1-ANTHROPIC-4317190".to_string(),
+                    program_handle: "anthropic".to_string(),
+                    report_id: "4317190".to_string(),
+                    tag: "hardcoded_constant_no_untrusted_taint".to_string(),
+                    summary: "Hardcoded constant sink argument without reachable untrusted input excluded".to_string(),
+                    enforced: true,
+                },
+            );
+        }
+        if flag_on("enforce_live_api_authz_impact_proof")
+            || tag_count("offline_outbound_url_rewrite_no_live_authz_impact") > 0
+        {
+            push_unique(
+                &mut out,
+                RfchuntPolicyRuleSummary {
+                    rule_id: "H1-CLOUDFLARE-4337681".to_string(),
+                    program_handle: "cloudflare".to_string(),
+                    report_id: "4337681".to_string(),
+                    tag: "offline_outbound_url_rewrite_no_live_authz_impact".to_string(),
+                    summary: "Offline outbound API path rewrite without live unauthorized read/write impact excluded".to_string(),
+                    enforced: true,
+                },
+            );
+        }
+        for frz in &self.testing_freezes {
+            if !frz.program_handle.is_empty() {
+                let tag = format!("testing_freeze:{}", frz.program_handle.to_ascii_lowercase());
+                push_unique(
+                    &mut out,
+                    RfchuntPolicyRuleSummary {
+                        rule_id: format!("H1-FREEZE-{}", frz.program_handle.to_ascii_uppercase()),
+                        program_handle: frz.program_handle.clone(),
+                        report_id: String::new(),
+                        tag,
+                        summary: if frz.summary.is_empty() {
+                            format!(
+                                "Testing freeze {} -> {}",
+                                frz.freeze_start_utc, frz.freeze_end_utc
+                            )
+                        } else {
+                            frz.summary.clone()
+                        },
+                        enforced: true,
+                    },
+                );
+            }
+        }
+        for (handle, roe) in &self.program_roe_overrides {
+            let tag = format!("roe_override:{}", handle.to_ascii_lowercase());
+            push_unique(
+                &mut out,
+                RfchuntPolicyRuleSummary {
+                    rule_id: format!("H1-ROE-{}", handle.to_ascii_uppercase()),
+                    program_handle: handle.clone(),
+                    report_id: String::new(),
+                    tag,
+                    summary: format!(
+                        "RoE override headers=[{}] wearehackerone={}",
+                        roe.required_headers.join(","),
+                        roe.requires_wearehackerone_email
+                    ),
+                    enforced: true,
+                },
+            );
+        }
+        out
+    }
+
+    /// Computes normalized hourly sync telemetry (`last_sync_at`, `interval_sec`, `synced_rule_count`).
+    pub fn effective_hourly_sync(&self) -> RfchuntHourlySyncMetadata {
+        let last_sync_at = if !self.hourly_sync.last_sync_at.trim().is_empty() {
+            self.hourly_sync.last_sync_at.clone()
+        } else {
+            self.updated_at_utc.clone()
+        };
+        let interval_sec = if self.hourly_sync.interval_sec > 0 {
+            self.hourly_sync.interval_sec
+        } else {
+            3600
+        };
+        let synced_rule_count = if self.hourly_sync.synced_rule_count > 0 {
+            self.hourly_sync.synced_rule_count
+        } else {
+            self.effective_policy_rules().len()
+        };
+        RfchuntHourlySyncMetadata {
+            last_sync_at,
+            interval_sec,
+            synced_rule_count,
+        }
+    }
 }
 
 /// Loads RFCHunt's exported HackerOne email rules snapshot (`reports/rl_calibration/hackerone_email_rules.json`).
@@ -200,8 +438,12 @@ pub fn load_rfchunt_email_rules_snapshot(
     }
     let raw = std::fs::read_to_string(&canon_rules)
         .map_err(|e| format!("Failed reading '{}': {}", canon_rules.display(), e))?;
-    let parsed: RfchuntEmailRulesSnapshot = serde_json::from_str(&raw)
+    let mut parsed: RfchuntEmailRulesSnapshot = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid JSON in '{}': {}", canon_rules.display(), e))?;
+    if parsed.policy_rules.is_empty() {
+        parsed.policy_rules = parsed.effective_policy_rules();
+    }
+    parsed.hourly_sync = parsed.effective_hourly_sync();
     Ok(Some(parsed))
 }
 
@@ -251,16 +493,24 @@ pub fn build_email_rules_status_summary(
             "updated_at_utc": snap.updated_at_utc,
             "active_rules": snap.active_rule_names(),
             "frozen_programs": snap.active_frozen_programs_at(now),
+            "testing_freezes": snap.testing_freezes,
             "deprecated_components": snap.deprecated_components,
             "program_roe_overrides": snap.program_roe_overrides,
+            "roe_overrides": snap.program_roe_overrides,
+            "policy_rules": snap.effective_policy_rules(),
+            "hourly_sync": snap.effective_hourly_sync(),
             "failure_tag_counts": snap.failure_tag_counts,
         }),
         Ok(None) => serde_json::json!({
             "loaded": false,
             "active_rules": [],
             "frozen_programs": [],
+            "testing_freezes": [],
             "deprecated_components": [],
             "program_roe_overrides": {},
+            "roe_overrides": {},
+            "policy_rules": [],
+            "hourly_sync": RfchuntHourlySyncMetadata::default(),
             "failure_tag_counts": {},
         }),
         Err(err) => serde_json::json!({
@@ -268,6 +518,8 @@ pub fn build_email_rules_status_summary(
             "error": err,
             "active_rules": [],
             "frozen_programs": [],
+            "policy_rules": [],
+            "hourly_sync": RfchuntHourlySyncMetadata::default(),
         }),
     }
 }
@@ -288,6 +540,10 @@ pub struct GmailSyncResult {
     pub discovered_rules: Vec<String>,
     #[serde(default)]
     pub program_roe_overrides: BTreeMap<String, RfchuntRoeOverride>,
+    #[serde(default)]
+    pub policy_rules: Vec<RfchuntPolicyRuleSummary>,
+    #[serde(default)]
+    pub hourly_sync: RfchuntHourlySyncMetadata,
     pub note: Option<String>,
 }
 
@@ -871,6 +1127,18 @@ pub async fn run_gmail_readonly_sync(
         .as_ref()
         .map(|s| s.program_roe_overrides.clone())
         .unwrap_or_default();
+    let snap_policy_rules: Vec<RfchuntPolicyRuleSummary> = rules_snapshot
+        .as_ref()
+        .map(|s| s.effective_policy_rules())
+        .unwrap_or_default();
+    let snap_hourly_sync: RfchuntHourlySyncMetadata = rules_snapshot
+        .as_ref()
+        .map(|s| s.effective_hourly_sync())
+        .unwrap_or_else(|| RfchuntHourlySyncMetadata {
+            last_sync_at: now_utc.to_rfc3339(),
+            interval_sec: 3600,
+            synced_rule_count: 0,
+        });
 
     let token_source = discover_token_source().map_err(|e| (403, e))?;
 
@@ -888,6 +1156,8 @@ pub async fn run_gmail_readonly_sync(
                 frozen_programs: snap_frozen,
                 discovered_rules: snap_rules,
                 program_roe_overrides: snap_roe,
+                policy_rules: snap_policy_rules,
+                hourly_sync: snap_hourly_sync,
                 note: Some(
                     "dry_run: RFCHUNT_GMAIL_ACCESS_TOKEN and gmail_token.json are not configured; loaded RFCHunt email rules snapshot read-only with zero mutations".to_string(),
                 ),
@@ -937,6 +1207,8 @@ pub async fn run_gmail_readonly_sync(
             frozen_programs: snap_frozen,
             discovered_rules: snap_rules,
             program_roe_overrides: snap_roe,
+            policy_rules: snap_policy_rules,
+            hourly_sync: snap_hourly_sync,
             note: Some(
                 "dry_run: verified strict https://www.googleapis.com/auth/gmail.readonly scope and loaded RFCHunt email rules snapshot read-only; skipped live Gmail inbox fetch and state persistence".to_string(),
             ),
@@ -1108,6 +1380,12 @@ pub async fn run_gmail_readonly_sync(
         }
     }
 
+    let live_hourly_sync = RfchuntHourlySyncMetadata {
+        last_sync_at: Utc::now().to_rfc3339(),
+        interval_sec: snap_hourly_sync.interval_sec.max(3600),
+        synced_rule_count: snap_policy_rules.len().max(discovered_rules.len()),
+    };
+
     Ok(GmailSyncResult {
         ok: true,
         dry_run: false,
@@ -1120,6 +1398,8 @@ pub async fn run_gmail_readonly_sync(
         frozen_programs,
         discovered_rules,
         program_roe_overrides: snap_roe,
+        policy_rules: snap_policy_rules,
+        hourly_sync: live_hourly_sync,
         note: None,
     })
 }
@@ -1469,6 +1749,121 @@ mod tests {
             .expect("frozen_programs array");
         assert!(frozen_list.iter().any(|v| v.as_str() == Some("manulife")));
         assert!(frozen_list.iter().any(|v| v.as_str() == Some("acme_dateless")));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_dec_2026_full_rules_policy_summary_and_hourly_sync() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "mf_h1_dec2026_full_{}",
+            std::process::id()
+        ));
+        let rules_dir = tmp_root.join("reports").join("rl_calibration");
+        std::fs::create_dir_all(&rules_dir).expect("create temp rules dir");
+        let rules_json = serde_json::json!({
+            "schema": "rfchunt_hackerone_email_rules_v1",
+            "updated_at_utc": "2026-12-24T22:00:00Z",
+            "active_rule_flags": {
+                "enforce_helper_string_no_sink_block": true,
+                "enforce_unchained_open_redirect_block": true,
+                "enforce_deprecated_sdk_block": true,
+                "enforce_latest_upstream_freshness": true,
+                "enforce_untrusted_taint_and_poc": true,
+                "enforce_live_api_authz_impact_proof": true,
+                "enforce_program_testing_freeze": true
+            },
+            "failure_tag_counts": {
+                "helper_returns_string_no_sink": 1,
+                "unchained_open_redirect_ineligible": 1,
+                "stale_checkout_already_fixed_upstream": 1,
+                "hardcoded_constant_no_untrusted_taint": 1,
+                "offline_outbound_url_rewrite_no_live_authz_impact": 1
+            },
+            "testing_freezes": [
+                {
+                    "program_handle": "manulife",
+                    "freeze_start_utc": "Dec 22, 2026 7:00PM EST",
+                    "freeze_end_utc": "Jan 7, 2027 7:00PM EST",
+                    "summary": "Manulife Year-End Testing Freeze"
+                }
+            ],
+            "roe_overrides": {
+                "anthropic": {
+                    "program_handle": "anthropic",
+                    "required_headers": ["X-HackerOne-Handle"],
+                    "requires_wearehackerone_email": true,
+                    "no_third_party_vendors": true,
+                    "stop_at_security_boundary": true,
+                    "summary": "Anthropic Holiday Reminder"
+                }
+            },
+            "deprecated_components": ["shopify php sdk"]
+        });
+        std::fs::write(
+            rules_dir.join("hackerone_email_rules.json"),
+            serde_json::to_string_pretty(&rules_json).unwrap(),
+        )
+        .expect("write dec2026 rules snapshot");
+
+        let snap = load_rfchunt_email_rules_snapshot(&tmp_root)
+            .expect("load must succeed")
+            .expect("snapshot must exist");
+
+        // Manulife EST freeze bounds parsed cleanly
+        let inside_freeze = DateTime::parse_from_rfc3339("2026-12-23T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let outside_freeze = DateTime::parse_from_rfc3339("2027-01-08T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(snap.is_program_frozen_at("manulife", inside_freeze));
+        assert!(!snap.is_program_frozen_at("manulife", outside_freeze));
+
+        // roe_overrides alias populated Anthropic X-HackerOne-Handle
+        assert_eq!(
+            snap.program_roe_overrides["anthropic"].required_headers,
+            vec!["X-HackerOne-Handle".to_string()]
+        );
+
+        // Policy rules cover Shopify #4337770, Automattic #4340692, Anthropic #4317190, Cloudflare #4337681, Manulife freeze, Anthropic RoE
+        let rules = snap.effective_policy_rules();
+        assert!(rules.iter().any(|r| r.report_id == "4337770" && r.tag == "helper_returns_string_no_sink"));
+        assert!(rules.iter().any(|r| r.report_id == "4337770" && r.tag == "unchained_open_redirect_ineligible"));
+        assert!(rules.iter().any(|r| r.report_id == "4340692" && r.tag == "stale_checkout_already_fixed_upstream"));
+        assert!(rules.iter().any(|r| r.report_id == "4317190" && r.tag == "hardcoded_constant_no_untrusted_taint"));
+        assert!(rules.iter().any(|r| r.report_id == "4337681" && r.tag == "offline_outbound_url_rewrite_no_live_authz_impact"));
+        assert!(rules.iter().any(|r| r.tag == "testing_freeze:manulife"));
+        assert!(rules.iter().any(|r| r.tag == "roe_override:anthropic"));
+
+        // Hourly sync metadata hydrated
+        assert_eq!(snap.hourly_sync.last_sync_at, "2026-12-24T22:00:00Z");
+        assert_eq!(snap.hourly_sync.interval_sec, 3600);
+        assert!(snap.hourly_sync.synced_rule_count >= 7);
+
+        let summary = build_email_rules_status_summary(&tmp_root, inside_freeze);
+        assert_eq!(summary["hourly_sync"]["interval_sec"], 3600);
+        assert!(summary["policy_rules"].as_array().unwrap().len() >= 7);
+        assert!(summary["roe_overrides"]["anthropic"]["required_headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("X-HackerOne-Handle")));
+
+        // Verify Anthropic #4317190 email message parser
+        let anth_delta = parse_message_into_delta(
+            "msg_4317190",
+            "HackerOne <no-reply@hackerone.com>",
+            "[Anthropic] #4317190 closed as Informative",
+            "Wed, 16 Dec 2026 15:00:00 +0000",
+            "The argument is a hardcoded constant version string rather than untrusted input.",
+        )
+        .expect("anthropic #4317190 must parse");
+        assert_eq!(anth_delta.program_handle.as_deref(), Some("anthropic"));
+        assert!(anth_delta
+            .discovered_rules
+            .iter()
+            .any(|r| r == "hardcoded_constant_no_untrusted_taint"));
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

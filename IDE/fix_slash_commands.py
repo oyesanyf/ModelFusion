@@ -1155,13 +1155,62 @@ def patch_request_timeout(content, file_path):
 
 
 def patch_browser_agent(content, file_path):
-    """Patch ModelFusionLMProvider in extension.js so /browser and @agent browser route to autonomous agent with Safety Gate."""
+    """Patch ModelFusionLMProvider in extension.js so /browser routes directly via /orchestrate (never hijacked by fastInfoCommands)."""
     if "isLongRunningJob" in content and "browser|" not in content:
         content = content.replace(
             "(acdso|automl|risk-automl",
             "(browser|browser-agent|acdso|automl|risk-automl"
         )
         print(f"  [OK] Injected 'browser' into isLongRunningJob regex in {file_path}")
+    # Remove browser / browser-agent from fastInfoCommands so fastInfoCommands never hijacks /browser
+    for pattern in ["const fastInfoCommands = /* @__PURE__ */ new Set([", "const fastInfoCommands = new Set(["]:
+        idx = content.find(pattern)
+        if idx != -1:
+            end_set = content.find("]);", idx)
+            if end_set != -1:
+                set_block = content[idx:end_set]
+                cleaned_block = re.sub(r'^\s*["\']browser(?:-agent)?["\']\s*,?\s*\r?\n?', '', set_block, flags=re.MULTILINE)
+                if cleaned_block != set_block:
+                    content = content[:idx] + cleaned_block + content[end_set:]
+                    print(f"  [OK] Removed browser/browser-agent from fastInfoCommands in {file_path}")
+            break
+    # Ensure dedicated /browser routing block exists before fastInfoCommands check
+    if 'cmdName === "browser" || cmdName === "browser-agent"' not in content and 'if (fastInfoCommands.has(cmdName)) {' in content:
+        browser_route_block = (
+            '          if (cmdName === "browser" || cmdName === "browser-agent") {\n'
+            '            const rawBrowserPrompt = cmdArgs ? `/browser ${cmdArgs}` : "/browser";\n'
+            '            this._outputChannel.appendLine(`[SlashCmd] \\u{1F310} MATCHED /browser ROUTE: "${rawBrowserPrompt.slice(0, 100)}"`);\n'
+            '            try {\n'
+            '              const config4 = vscode15.workspace.getConfiguration("hugos.modelfusion");\n'
+            '              const browserMessages = typeof this._buildStructuredChatMessages === "function"\n'
+            '                ? this._buildStructuredChatMessages(messages, rawBrowserPrompt, options, false, "")\n'
+            '                : [{ role: "user", content: rawBrowserPrompt }];\n'
+            '              const responseText = await this._sendOrchestrationRequest(\n'
+            '                rawBrowserPrompt,\n'
+            '                1,\n'
+            '                config4.get("selectionStrategy", "multi_objective"),\n'
+            '                "multi-model",\n'
+            '                1,\n'
+            '                false,\n'
+            '                false,\n'
+            '                false,\n'
+            '                false,\n'
+            '                false,\n'
+            '                ((c) => (c && c !== "auto" && c !== "default") ? c : (this._dynamicOllamaModel || this._selectModelForSystem().model))((config4.get("ollamaModel", "") || "").trim()),\n'
+            '                token,\n'
+            '                browserMessages\n'
+            '              );\n'
+            '              progress.report(new LanguageModelTextPart3(responseText || "\\u2026"));\n'
+            '            } catch (err2) {\n'
+            '              this._outputChannel.appendLine(`[SlashCmd] \\u26A0\\uFE0F /browser error: ${err2?.message || err2}`);\n'
+            '              progress.report(new LanguageModelTextPart3(`\\u26A0\\uFE0F Error executing \\`/browser\\`: ${err2?.message || err2}`));\n'
+            '            }\n'
+            '            return;\n'
+            '          }\n'
+            '          if (fastInfoCommands.has(cmdName)) {'
+        )
+        content = content.replace('          if (fastInfoCommands.has(cmdName)) {', browser_route_block, 1)
+        print(f"  [OK] Injected /browser route before fastInfoCommands in {file_path}")
     return content
 
 
@@ -1359,10 +1408,31 @@ def patch_agents_to_commands(content, file_path=""):
                 '        "risk-automl": "editAgent" /* Agent */,\n'
                 '        "rl": "editAgent" /* Agent */,\n'
                 '        "restrl": "editAgent" /* Agent */,\n'
-                '        "rest-rl": "editAgent" /* Agent */'
+                '        "rest-rl": "editAgent" /* Agent */,\n'
+                '        "browser": "editAgent" /* Agent */,\n'
+                '        "browser-agent": "editAgent" /* Agent */'
             )
             content = content.replace('"analytics-demo": "editAgent" /* Agent */', extra_cmds, 1)
             print(f"  [OK] Injected RD-Agent and Computer-Use commands into agentsToCommands in {file_path}")
+    # Ensure browser & browser-agent are present in both editAgent and vscode agentsToCommands maps
+    if '"rest-rl": "editAgent" /* Agent */' in content and '"browser": "editAgent" /* Agent */' not in content:
+        content = content.replace(
+            '"rest-rl": "editAgent" /* Agent */',
+            '"rest-rl": "editAgent" /* Agent */,\n        "browser": "editAgent" /* Agent */,\n        "browser-agent": "editAgent" /* Agent */',
+            1,
+        )
+        print(f"  [OK] Added browser/browser-agent to editAgent agentsToCommands in {file_path}")
+    vscode_search_anchor = '["vscode" /* VSCode */]: {\n        "search": "search" /* Search */\n      }'
+    vscode_search_repl = (
+        '["vscode" /* VSCode */]: {\n'
+        '        "search": "search" /* Search */,\n'
+        '        "browser": "editAgent" /* Agent */,\n'
+        '        "browser-agent": "editAgent" /* Agent */\n'
+        '      }'
+    )
+    if vscode_search_anchor in content:
+        content = content.replace(vscode_search_anchor, vscode_search_repl, 1)
+        print(f"  [OK] Added browser/browser-agent to vscode agentsToCommands in {file_path}")
     return content
 
 
@@ -1413,7 +1483,7 @@ def patch_file(file_path):
             "dataanalyst", "data-analyst", "datascience", "data-science", "jupyter",
             "acdso", "automl", "risk-automl", "riskautoml",
             "@automl", "/automl", "@agent automl", "@acdso", "/acdso", "@agent acdso",
-            "btw", "goal", "schedule", "browser", "browser-agent", "plan", "grill-me", "grillme",
+            "btw", "goal", "schedule", "plan", "grill-me", "grillme",
             "teamwork-preview", "teamworkpreview", "learn", "generative_ui", "generative-ui", "genui", "ui"
         ]
         for pattern in ["const fastInfoCommands = /* @__PURE__ */ new Set([", "const fastInfoCommands = new Set(["]:

@@ -68,6 +68,7 @@ pub fn is_known_tool_or_model(name: &str) -> bool {
         "flint", "flint-coding", "flint-fusion", "security", "graph-index", "graph", "vuln-scan", "secret-scan", "pii-scan",
         "code-translate", "dockerfile", "api-docs", "sast",
         "rfchunt", "rfchunt-ensemble", "rfchunt-all", "rfchunt-autoprovision",
+        "program-schema", "program_schema", "program-schema-check", "program-scope", "policy-scopes", "scope-schema",
         "cyberstrike", "cyberstrike-ai", "cyberstrike_ai", "leangate", "leangate-path", "leangate-verify",
         "computer-use", "computer_use", "ui-tars", "screen-grounding", "desktop-click",
         "desktop-type", "desktop-scroll", "shopping", "ticket-booking", "exam-solver",
@@ -2118,6 +2119,78 @@ pub static TOOL_CARDS: &[ToolCard] = &[
         ],
         related: &["cyberstrike-ai", "leangate", "vuln-scan", "sast"],
     },
+    ToolCard {
+        id: "browser",
+        name: "HugOS Browser CDP & AgentGoal Automation (/browser)",
+        category: "web",
+        menu_index: 14,
+        icon: "🌐",
+        architecture: "HugOS Browser Chromium CDP (127.0.0.1:9222) + BrowserToolSuite + Set-of-Mark + AgentGoal",
+        purpose: "Inspect HugOS Browser status, auto-launch Chromium with CDP, manage tabs, normalize bare domains (example.com, localhost:3000), click/type/extract/screenshot DOM & tables, and run multi-step AgentGoal automation with HITL safety gates (blocking IMDS & unsafe schemes).",
+        input_format: "Subcommand (`status`, `launch`, `tabs`, `open <url>`, `navigate <url>`, `click <target>`, `type <target> <text>`, `extract`, `screenshot`, `close`) or multi-step natural-language goal.",
+        options: &[
+            ("status", "Show HugOS Browser binary, CDP endpoint status, and open page tabs"),
+            ("launch", "Auto-launch visible HugOS Browser with remote debugging on CDP port 9222"),
+            ("tabs", "List all active browser tabs with titles, URLs, and target IDs"),
+            ("open <url_or_domain>", "Auto-launch browser if offline and navigate to validated http(s) URL or domain"),
+            ("navigate <url_or_domain>", "Navigate active browser tab to validated http(s) URL or domain"),
+            ("click <target>", "Click element by [mark], #selector, x,y coordinates, or visible text (HITL-gated)"),
+            ("type <target> <text>", "Focus target input ([mark], #selector, label) and insert text"),
+            ("extract [url]", "Extract token-pruned Set-of-Mark DOM and HTML/CSS tables from active tab or URL"),
+            ("screenshot", "Capture PNG viewport screenshot of active tab"),
+            ("close [tab_id_or_index]", "Close active or specified browser tab"),
+            ("goal <instruction>", "Execute multi-step AutonomousBrowserAgent goal with SafetyClassifier HITL checks"),
+        ],
+        directives: &[
+            ("/browser status", "Show live HugOS Browser binary, CDP status, and open tabs"),
+            ("/browser open example.com", "Auto-launch HugOS Browser and open https://example.com"),
+            ("/browser extract", "Extract pruned DOM and tables from the active browser tab"),
+            ("/browser goal <instruction>", "Run multi-step AgentGoal browser automation"),
+            ("@agent browser <command>", "Invoke unified browser automation from @agent"),
+        ],
+        examples: &[
+            "/browser",
+            "/browser launch",
+            "/browser open https://example.com",
+            "/browser click \"More information\"",
+            "/browser type #search \"modelfusion\"",
+            "/browser extract",
+            "/browser screenshot",
+            "/browser close",
+            "cliide.exe --tool-help browser",
+        ],
+        related: &["computer-use", "som", "screen-grounding"],
+    },
+    ToolCard {
+        id: "program-schema",
+        name: "Pre-Test Program Scope & Policy Schema Gate",
+        category: "code",
+        menu_index: 2,
+        icon: "📋",
+        architecture: "RFCHunt ProgramScopeSchema + SSRF-Guarded HTTPS Policy Parser + Lean 4 DraftQualityGate",
+        purpose: "Mandatory pre-testing parser and fail-closed enforcer for HackerOne/bug-bounty programs. Parses policy_scopes (e.g. https://hackerone.com/okg/policy_scopes), structured scopes, scope exclusions, inline RoE, email-discovered rules, and external criteria URLs (e.g. https://www.shopify.com/bugbounty/criteria?q=ineligible-issues) into reports/program_schemas/<handle>.json before testing begins.",
+        input_format: "Program handle matching ^[A-Za-z0-9_-]{1,64}$, optional policy_scopes URL, external policy URLs, target repo/URL, or finding JSON.",
+        options: &[
+            ("--program-schema <handle>", "Build/load and persist ProgramScopeSchema for program handle"),
+            ("--url <policy_scopes_url>", "Optional SSRF-guarded HTTPS policy_scopes or criteria URL"),
+            ("--allow-network", "Enable opt-in HTTPS fetches of policy_scopes and linked criteria URLs"),
+            ("--dry-run", "Parse and validate schema without persisting files or making network calls"),
+            ("--program-schema-check <handle>", "Evaluate target repo/URL/asset fail-closed against persisted schema"),
+            ("--target <repo_or_url>", "Target repository slug/path or URL to check against program scope"),
+            ("--mode <static|live>", "Evaluation mode for RoE automated-scanning and header checks (default: static)"),
+        ],
+        directives: &[
+            ("@agent program-schema <handle>", "Build and persist ProgramScopeSchema for a program before testing"),
+            ("@agent program-schema-check <handle> --target <url>", "Verify target asset compliance against persisted ProgramScopeSchema"),
+            ("@hackerone /scope-schema <handle>", "Inspect parsed assets, conditional chain rules, deprecated SDKs, and freeze status"),
+        ],
+        examples: &[
+            "cliide.exe --program-schema okg --url https://hackerone.com/okg/policy_scopes --allow-network",
+            "cliide.exe --program-schema-check shopify --target https://github.com/Shopify/shopify-api-php --mode static",
+            "cliide.exe --tool-help program-schema",
+        ],
+        related: &["rfchunt-ensemble", "leangate", "cyberstrike-ai"],
+    },
 ];
 
 // -----------------------------------------------------------------------------
@@ -2289,7 +2362,7 @@ pub fn format_tool_help_card(query: &str) -> String {
         }
     }
 
-    let lower_raw = trimmed.to_lowercase();
+    let lower_raw = trimmed.trim_start_matches('/').to_lowercase();
     let lower = match lower_raw.as_str() {
         "apply for jobs" | "apply-job" | "apply_job" | "applyjobs" | "job-application" | "job_application" | "jobapplication" | "jobs" | "job" => "apply-jobs".to_string(),
         "parse-resume" | "parseresume" | "resume-parse" | "resumeparse" | "parse_resume" | "resume_parse" | "resume" => "parse-resume".to_string(),
@@ -2297,6 +2370,7 @@ pub fn format_tool_help_card(query: &str) -> String {
         "cyberstrike" | "cyberstrike_ai" | "cyberstrikeai" => "cyberstrike-ai".to_string(),
         "leangate-path" | "leangate-verify" | "leangate_path" | "explorable-path" => "leangate".to_string(),
         "rfchunt" | "rfchunt-all" | "rfchunt_ensemble" | "rfchunt-autoprovision" | "autoprovision" => "rfchunt-ensemble".to_string(),
+        "program_schema" | "program-schema-check" | "program_schema_check" | "program-scope" | "program_scope" | "policy-scopes" | "policy_scopes" | "scope-schema" => "program-schema".to_string(),
         _ => lower_raw,
     };
     let tokens: Vec<&str> = lower.split_whitespace().collect();
@@ -2374,4 +2448,30 @@ pub fn format_tool_help_card(query: &str) -> String {
     }
     out.push_str("\nType `@agent <cmd> help` or `cli.exe --tool-help <query>` to view detailed cards.\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_browser_and_program_schema_help_cards() {
+        assert!(is_known_tool_or_model("/browser"));
+        assert!(is_known_tool_or_model("program-schema"));
+        assert!(is_known_tool_or_model("program-schema-check"));
+
+        let browser_card = format_tool_help_card("/browser");
+        assert!(browser_card.contains("HugOS Browser CDP"));
+        for sub in ["status", "launch", "tabs", "open", "click", "type", "extract", "screenshot", "close"] {
+            assert!(browser_card.contains(sub), "browser card missing '{}'", sub);
+        }
+
+        let schema_card = format_tool_help_card("program-schema");
+        assert!(schema_card.contains("ProgramScopeSchema"));
+        assert!(schema_card.contains("policy_scopes"));
+        assert!(schema_card.contains("--program-schema-check"));
+
+        let alias_card = format_tool_help_card("scope-schema");
+        assert!(alias_card.contains("ProgramScopeSchema"));
+    }
 }

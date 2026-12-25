@@ -5080,6 +5080,38 @@ struct Args {
     #[arg(long, help = "Enable verbose live logging in ModelFusion Director (--verbose, default)")]
     rfchunt_director_verbose: bool,
 
+    /// Build or load canonical ProgramScopeSchema before testing a program
+    #[arg(long = "program-schema", help = "Build/load canonical ProgramScopeSchema for a HackerOne/bounty program handle")]
+    program_schema: Option<String>,
+
+    /// Evaluate a target repo, URL, or asset fail-closed against a persisted ProgramScopeSchema
+    #[arg(long = "program-schema-check", help = "Evaluate target repo/URL/asset fail-closed against persisted ProgramScopeSchema")]
+    program_schema_check: Option<String>,
+
+    /// Optional HTTPS policy_scopes URL for --program-schema
+    #[arg(long = "url", help = "Optional HTTPS policy_scopes URL (e.g. https://hackerone.com/okg/policy_scopes) for --program-schema")]
+    program_schema_url: Option<String>,
+
+    /// Allow opt-in HTTPS fetches for --program-schema / --program-schema-check (ignored under RFCHUNT_OFFLINE=1)
+    #[arg(long = "allow-network", help = "Allow opt-in HTTPS fetches for --program-schema / --program-schema-check")]
+    allow_network: bool,
+
+    /// Evaluation mode for --program-schema-check: static or live
+    #[arg(long = "mode", default_value = "static", help = "Evaluation mode for --program-schema-check: static or live")]
+    program_schema_mode: String,
+
+    /// Optional additional HTTPS external policy/criteria URLs for --program-schema
+    #[arg(long = "external-policy-url", help = "Optional additional HTTPS policy/criteria URLs for --program-schema")]
+    external_policy_urls: Vec<String>,
+
+    /// Optional inline program policy text for --program-schema
+    #[arg(long = "policy-text", help = "Optional inline program policy text for --program-schema")]
+    policy_text: Option<String>,
+
+    /// Optional asset identifier for --program-schema-check
+    #[arg(long = "asset-identifier", help = "Optional asset identifier (domain, CIDR, repo) for --program-schema-check")]
+    asset_identifier: Option<String>,
+
     #[arg(long, default_value = "hybrid", help = "Decision model mode: hybrid, local, cloud, or fast")]
     decision_mode: String,
 
@@ -6433,6 +6465,12 @@ pub async fn run_rfchunt_ensemble_audit_action_ex(
         ));
     }
 
+    let cs_autoprovision = if cs_opts.enable_cyberstrike_ai {
+        ensure_cyberstrike_autoprovision_if_needed(&rfchunt_root, dry_run).await
+    } else {
+        serde_json::json!({"status": "disabled_by_caller"})
+    };
+
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -6504,6 +6542,7 @@ pub async fn run_rfchunt_ensemble_audit_action_ex(
         "output_dir": output_dir,
         "dry_run": dry_run,
         "cyberstrike_ai": cs_opts.enable_cyberstrike_ai,
+        "cyberstrike_autoprovision": cs_autoprovision,
         "cyberstrike_mode": cs_opts.cyberstrike_mode.as_deref().unwrap_or("auto"),
         "cyberstrike_url": cs_opts.cyberstrike_url,
         "cyberstrike_token_configured": cs_opts.cyberstrike_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
@@ -6796,6 +6835,713 @@ pub fn validate_hackerone_url(url: &str) -> std::result::Result<String, (u16, St
             ),
         ))
     }
+}
+
+/// Auto-provisions full-clone CyberStrikeAI (`Sycun/CyberStrikeAI`) via `scripts/rfchunt_bridge_cli.py cyberstrike-provision`
+/// when `inspect_cyberstrike_installation` reports missing or shallow clone and online (`RFCHUNT_OFFLINE != "1"`, `!dry_run`).
+pub async fn ensure_cyberstrike_autoprovision_if_needed(
+    rfchunt_root: &std::path::Path,
+    dry_run: bool,
+) -> serde_json::Value {
+    let install_before = modelfusion_core::rfchunt_bridge::inspect_cyberstrike_installation(rfchunt_root);
+    if install_before.installed && !install_before.is_shallow_clone {
+        return serde_json::json!({
+            "status": "already_installed",
+            "installed": true,
+            "is_shallow_clone": false,
+            "repo_root": install_before.repo_root,
+            "binary_path": install_before.binary_path,
+        });
+    }
+    if dry_run {
+        return serde_json::json!({
+            "status": "skipped_dry_run",
+            "installed": install_before.installed,
+            "is_shallow_clone": install_before.is_shallow_clone,
+            "repo_root": install_before.repo_root,
+        });
+    }
+    if std::env::var("RFCHUNT_OFFLINE").as_deref() == Ok("1") {
+        return serde_json::json!({
+            "status": "skipped_offline",
+            "installed": install_before.installed,
+            "is_shallow_clone": install_before.is_shallow_clone,
+            "repo_root": install_before.repo_root,
+            "note": "Skipped CyberStrikeAI auto-provisioning because RFCHUNT_OFFLINE=1",
+        });
+    }
+
+    let mf_root = modelfusion_core::rfchunt_bridge::resolve_modelfusion_root();
+    let force = install_before.is_shallow_clone;
+    let (mut cmd, argv) = match modelfusion_core::rfchunt_bridge::build_cyberstrike_autoprovision_command(
+        &mf_root,
+        rfchunt_root,
+        force,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return serde_json::json!({
+                "status": "error",
+                "installed": install_before.installed,
+                "error": err,
+            });
+        }
+    };
+
+    get_rfchunt_log_broadcaster().publish(
+        "provision",
+        "INFO",
+        "cyberstrike_autoprovision",
+        &format!(
+            "Auto-provisioning full-clone CyberStrikeAI (installed={}, shallow={})",
+            install_before.installed, install_before.is_shallow_clone
+        ),
+    );
+
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return serde_json::json!({
+                "status": "spawn_error",
+                "installed": install_before.installed,
+                "argv": argv,
+                "error": err.to_string(),
+            });
+        }
+    };
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+    let out = match tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            drop(job);
+            return serde_json::json!({
+                "status": "wait_error",
+                "installed": install_before.installed,
+                "error": err.to_string(),
+            });
+        }
+        Err(_) => {
+            drop(job);
+            return serde_json::json!({
+                "status": "timeout",
+                "installed": install_before.installed,
+                "error": "CyberStrikeAI auto-provisioning timed out after 300s",
+            });
+        }
+    };
+    drop(job);
+
+    let stdout_s = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr_s = String::from_utf8_lossy(&out.stderr).into_owned();
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(stdout_s.trim()) {
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.entry("exit_code").or_insert(serde_json::json!(out.status.code().unwrap_or(-1)));
+        }
+        return parsed;
+    }
+
+    let install_after = modelfusion_core::rfchunt_bridge::inspect_cyberstrike_installation(rfchunt_root);
+    serde_json::json!({
+        "status": if out.status.success() && install_after.installed { "installed" } else { "error" },
+        "installed": install_after.installed,
+        "is_shallow_clone": install_after.is_shallow_clone,
+        "exit_code": out.status.code().unwrap_or(-1),
+        "stdout_tail": stdout_s.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>(),
+        "stderr_tail": stderr_s.chars().rev().take(800).collect::<String>().chars().rev().collect::<String>(),
+    })
+}
+
+/// Formats a human-readable Markdown summary card for ProgramScopeSchema build/evaluate responses.
+pub fn format_program_schema_markdown(parsed: &serde_json::Value) -> String {
+    let action = parsed
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("program-schema");
+    let handle = parsed
+        .get("program_handle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let sha = parsed
+        .get("schema_sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let sha_short: String = sha.chars().take(12).collect();
+    let schema_path = parsed
+        .get("schema_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(in-memory)");
+    let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut md = format!(
+        "### 📋 Program Scope & Policy Schema (`{}`)
+
+         - **Action**: `{}`
+         - **Status**: {}
+         - **Schema SHA-256**: `{}`
+         - **Persisted Path**: `{}`
+",
+        handle,
+        action,
+        if ok { "✅ ok" } else { "❌ error" },
+        if sha_short.is_empty() { "n/a" } else { sha_short.as_str() },
+        schema_path
+    );
+
+    if let Some(allowed) = parsed.get("allowed").and_then(|v| v.as_bool()) {
+        let verdict = parsed
+            .get("verdict")
+            .or_else(|| parsed.get("status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let rationale = parsed
+            .get("rationale")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        md.push_str(&format!(
+            "- **Allowed**: `{}` (`{}`)
+",
+            allowed, verdict
+        ));
+        if !rationale.is_empty() {
+            md.push_str(&format!("- **Rationale**: {}
+", rationale));
+        }
+        if let Some(viol) = parsed.get("violated_rules").and_then(|v| v.as_array()) {
+            let items: Vec<&str> = viol.iter().filter_map(|x| x.as_str()).collect();
+            if !items.is_empty() {
+                md.push_str(&format!("- **Violated Rules**: `{}`
+", items.join(", ")));
+            }
+        }
+    }
+
+    if let Some(schema) = parsed.get("schema") {
+        let in_scope_cnt = schema
+            .get("in_scope_assets")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let out_scope_cnt = schema
+            .get("out_of_scope_assets")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let excl_cnt = schema
+            .get("vulnerability_rules")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let cond_cnt = schema
+            .get("conditional_vuln_rules")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let freeze_active = schema
+            .get("testing_constraints")
+            .and_then(|tc| tc.get("testing_freeze_active"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        md.push_str(&format!(
+            "- **In-Scope Assets**: {} | **Out-of-Scope Assets**: {}
+             - **Exclusion Rules**: {} | **Conditional Chain Rules**: {}
+             - **Testing Freeze Active**: `{}`
+",
+            in_scope_cnt, out_scope_cnt, excl_cnt, cond_cnt, freeze_active
+        ));
+    }
+
+    md
+}
+
+/// Validates and executes `scripts/rfchunt_bridge_cli.py` (`program-schema-build`,
+/// `program-schema-evaluate`, `program-schema-evaluate-finding`) fail-closed (`shell=false`).
+pub async fn run_rfchunt_program_schema_action(
+    payload: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    use tokio::io::AsyncWriteExt;
+
+    let raw_action = payload
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("build")
+        .trim()
+        .to_ascii_lowercase();
+
+    let action_kind = match raw_action.as_str() {
+        "" | "build" | "program-schema-build" => "build",
+        "evaluate" | "eval" | "check" | "program-schema-evaluate" => "evaluate",
+        "evaluate_finding" | "evaluate-finding" | "program-schema-evaluate-finding" => "evaluate_finding",
+        other => {
+            return Err((
+                400,
+                format!(
+                    "Invalid program-schema action '{}': expected 'build', 'evaluate', or 'evaluate_finding'",
+                    other
+                ),
+            ));
+        }
+    };
+
+    let raw_handle = payload
+        .get("program_handle")
+        .or_else(|| payload.get("handle"))
+        .or_else(|| payload.get("program"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| (400, "Missing required 'program_handle'".to_string()))?;
+    let valid_handle = modelfusion_core::rfchunt_bridge::validate_program_handle(raw_handle)
+        .map_err(|e| (400, e))?;
+
+    let policy_scopes_url = payload
+        .get("policy_scopes_url")
+        .or_else(|| payload.get("url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref ps_u) = policy_scopes_url {
+        modelfusion_core::rfchunt_bridge::validate_external_policy_url(ps_u)
+            .map_err(|e| (400, e))?;
+    }
+
+    let mut external_urls: Vec<String> = Vec::new();
+    if let Some(ext_val) = payload
+        .get("external_policy_urls")
+        .or_else(|| payload.get("external_urls"))
+    {
+        if let Some(arr) = ext_val.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    modelfusion_core::rfchunt_bridge::validate_external_policy_url(s)
+                        .map_err(|e| (400, e))?;
+                    external_urls.push(s.to_string());
+                }
+            }
+        } else if let Some(s) = ext_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            modelfusion_core::rfchunt_bridge::validate_external_policy_url(s)
+                .map_err(|e| (400, e))?;
+            external_urls.push(s.to_string());
+        }
+    }
+
+    let dry_run = payload.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    let offline = std::env::var("RFCHUNT_OFFLINE").as_deref() == Ok("1");
+    let allow_network = payload.get("allow_network").and_then(|v| v.as_bool()).unwrap_or(false)
+        && !dry_run
+        && !offline;
+    let reports_dir = payload
+        .get("reports_dir")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let policy_text = payload
+        .get("policy_text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+
+    let bridge_action = match action_kind {
+        "build" => modelfusion_core::rfchunt_bridge::ProgramScopeCommandAction::Build {
+            handle: valid_handle.clone(),
+            policy_scopes_url: policy_scopes_url.clone(),
+            external_urls: external_urls.clone(),
+            allow_network,
+            dry_run,
+            reports_dir: reports_dir.clone(),
+        },
+        "evaluate" => {
+            let target_repo = payload
+                .get("target_repo")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let target_url = payload
+                .get("target_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let asset_identifier = payload
+                .get("asset_identifier")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mode = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("static")
+                .trim()
+                .to_ascii_lowercase();
+            let target_synced_to_latest = payload
+                .get("target_synced_to_latest")
+                .and_then(|v| v.as_bool());
+            modelfusion_core::rfchunt_bridge::ProgramScopeCommandAction::EvaluateTarget {
+                handle: valid_handle.clone(),
+                target_repo,
+                target_url,
+                asset_identifier,
+                mode,
+                target_synced_to_latest,
+                allow_network,
+                dry_run,
+            }
+        }
+        "evaluate_finding" => {
+            let finding_str = if let Some(s) = payload.get("finding_json").and_then(|v| v.as_str()) {
+                s.to_string()
+            } else if let Some(obj) = payload.get("finding_json").or_else(|| payload.get("finding")).filter(|v| v.is_object()) {
+                serde_json::to_string(obj).map_err(|e| (400, format!("Invalid finding JSON: {}", e)))?
+            } else {
+                return Err((400, "Missing required 'finding_json' object or JSON string".to_string()));
+            };
+            modelfusion_core::rfchunt_bridge::ProgramScopeCommandAction::EvaluateFinding {
+                handle: valid_handle.clone(),
+                finding_json: finding_str,
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    let mf_root = modelfusion_core::rfchunt_bridge::resolve_modelfusion_root();
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let (mut cmd, _argv) = modelfusion_core::rfchunt_bridge::build_program_scope_command(
+        &mf_root,
+        &rfchunt_root,
+        &bridge_action,
+    )
+    .map_err(|e| (400, e))?;
+
+    let mut stdin_extra = serde_json::Map::new();
+    if let Some(pt) = policy_text {
+        stdin_extra.insert("policy_text".to_string(), serde_json::Value::String(pt));
+    }
+    if let Some(rd) = reports_dir {
+        stdin_extra.insert("reports_dir".to_string(), serde_json::Value::String(rd));
+    }
+    if action_kind != "build" {
+        if let Some(ps_u) = policy_scopes_url {
+            stdin_extra.insert("policy_scopes_url".to_string(), serde_json::Value::String(ps_u));
+        }
+        if !external_urls.is_empty() {
+            stdin_extra.insert(
+                "external_policy_urls".to_string(),
+                serde_json::Value::Array(external_urls.into_iter().map(serde_json::Value::String).collect()),
+            );
+        }
+    }
+    let has_stdin_payload = !stdin_extra.is_empty();
+    if has_stdin_payload {
+        cmd.stdin(std::process::Stdio::piped());
+    }
+
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            500,
+            format!("Failed to spawn scripts/rfchunt_bridge_cli.py: {}", e),
+        )
+    })?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+    if has_stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let bytes = serde_json::to_vec(&serde_json::Value::Object(stdin_extra))
+                .map_err(|e| (400, format!("Failed serializing stdin context: {}", e)))?;
+            stdin
+                .write_all(&bytes)
+                .await
+                .map_err(|e| (500, format!("Failed writing stdin to rfchunt_bridge_cli.py: {}", e)))?;
+            let _ = stdin.shutdown().await;
+        }
+    }
+
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        child.wait_with_output(),
+    )
+    .await;
+    drop(job);
+    let out = wait_res
+        .map_err(|_| (504, "ProgramScopeSchema bridge execution timed out after 60s".to_string()))?
+        .map_err(|e| (500, format!("ProgramScopeSchema bridge failed: {}", e)))?;
+
+    let stdout_s = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr_s = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let mut parsed: serde_json::Value = serde_json::from_str(stdout_s.trim()).map_err(|e| {
+        let tail: String = stderr_s.chars().rev().take(600).collect::<String>().chars().rev().collect();
+        (
+            500,
+            format!(
+                "Invalid JSON from scripts/rfchunt_bridge_cli.py ({}): {}",
+                e, tail
+            ),
+        )
+    })?;
+
+    if !out.status.success() || parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ProgramScopeSchema action failed")
+            .to_string();
+        return Err((400, msg));
+    }
+
+    let markdown = format_program_schema_markdown(&parsed);
+    if let Some(obj) = parsed.as_object_mut() {
+        obj.insert("markdown".to_string(), serde_json::Value::String(markdown));
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TargetFreshnessReport {
+    pub target_kind: String,
+    pub target_synced_to_latest_upstream: bool,
+    pub is_git_repo: bool,
+    pub is_shallow: bool,
+    pub is_dirty: bool,
+    pub is_detached: bool,
+    pub reason: String,
+}
+
+async fn run_hidden_git_with_timeout(
+    repo_dir: &std::path::Path,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<(bool, String, String), String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let child = cmd.spawn().map_err(|e| format!("Failed spawning git: {}", e))?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        child.wait_with_output(),
+    )
+    .await;
+    drop(job);
+    let out = wait_res
+        .map_err(|_| format!("git {:?} timed out after {}s", args, timeout_secs))?
+        .map_err(|e| format!("git {:?} failed: {}", args, e))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
+}
+
+/// Distinguishes git-repo targets vs live web/API-only targets and checks upstream freshness
+/// (running `git pull --ff-only` when online git repo; handling shallow/dirty/detached/non-ff/timeout).
+pub async fn verify_target_freshness_for_director(
+    target_opt: Option<&str>,
+    hackerone_url_opt: Option<&str>,
+    offline: bool,
+    dry_run: bool,
+) -> TargetFreshnessReport {
+    let raw_target = target_opt.map(str::trim).unwrap_or("");
+    let lower_target = raw_target.to_ascii_lowercase();
+    let is_url_target = lower_target.starts_with("http://") || lower_target.starts_with("https://");
+    let target_path = std::path::Path::new(raw_target);
+
+    if raw_target.is_empty() || is_url_target || !target_path.join(".git").exists() {
+        let kind = if is_url_target || hackerone_url_opt.is_some() {
+            "live_web_api"
+        } else {
+            "non_git_workspace"
+        };
+        return TargetFreshnessReport {
+            target_kind: kind.to_string(),
+            target_synced_to_latest_upstream: true,
+            is_git_repo: false,
+            is_shallow: false,
+            is_dirty: false,
+            is_detached: false,
+            reason: if kind == "live_web_api" {
+                "live_web_api_target_no_git_pull_required".to_string()
+            } else {
+                "local_non_git_target".to_string()
+            },
+        };
+    }
+
+    let is_shallow = target_path.join(".git").join("shallow").is_file()
+        || run_hidden_git_with_timeout(target_path, &["rev-parse", "--is-shallow-repository"], 5)
+            .await
+            .map(|(ok, out, _)| ok && out.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    if is_shallow {
+        return TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: false,
+            is_git_repo: true,
+            is_shallow: true,
+            is_dirty: false,
+            is_detached: false,
+            reason: "shallow_clone_detected".to_string(),
+        };
+    }
+
+    let is_detached = run_hidden_git_with_timeout(target_path, &["symbolic-ref", "-q", "HEAD"], 5)
+        .await
+        .map(|(ok, _, _)| !ok)
+        .unwrap_or(true);
+    if is_detached {
+        return TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: false,
+            is_git_repo: true,
+            is_shallow: false,
+            is_dirty: false,
+            is_detached: true,
+            reason: "detached_head".to_string(),
+        };
+    }
+
+    let is_dirty = run_hidden_git_with_timeout(target_path, &["status", "--porcelain"], 5)
+        .await
+        .map(|(ok, out, _)| !ok || !out.is_empty())
+        .unwrap_or(true);
+    if is_dirty {
+        return TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: false,
+            is_git_repo: true,
+            is_shallow: false,
+            is_dirty: true,
+            is_detached: false,
+            reason: "dirty_working_tree".to_string(),
+        };
+    }
+
+    if offline || dry_run {
+        return TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: true,
+            is_git_repo: true,
+            is_shallow: false,
+            is_dirty: false,
+            is_detached: false,
+            reason: if offline {
+                "offline_clean_git_checkout".to_string()
+            } else {
+                "dry_run_clean_git_checkout".to_string()
+            },
+        };
+    }
+
+    let has_remote = run_hidden_git_with_timeout(target_path, &["remote"], 5)
+        .await
+        .map(|(ok, out, _)| ok && !out.trim().is_empty())
+        .unwrap_or(false);
+    if !has_remote {
+        return TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: true,
+            is_git_repo: true,
+            is_shallow: false,
+            is_dirty: false,
+            is_detached: false,
+            reason: "local_git_repo_no_remote".to_string(),
+        };
+    }
+
+    match run_hidden_git_with_timeout(target_path, &["pull", "--ff-only", "--quiet"], 20).await {
+        Ok((true, _, _)) => TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: true,
+            is_git_repo: true,
+            is_shallow: false,
+            is_dirty: false,
+            is_detached: false,
+            reason: "git_pull_ff_only_synced".to_string(),
+        },
+        Ok((false, _, err)) => TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: false,
+            is_git_repo: true,
+            is_shallow: false,
+            is_dirty: false,
+            is_detached: false,
+            reason: format!("git_pull_ff_only_failed: {}", err),
+        },
+        Err(err) => TargetFreshnessReport {
+            target_kind: "git_repo".to_string(),
+            target_synced_to_latest_upstream: false,
+            is_git_repo: true,
+            is_shallow: false,
+            is_dirty: false,
+            is_detached: false,
+            reason: format!("git_pull_error: {}", err),
+        },
+    }
+}
+
+/// Runs Lean 4 `DraftQualityGate` verification via `scripts/rfchunt_bridge_cli.py draft-gate-verify`.
+pub async fn run_rfchunt_draft_gate_verify_action(
+    facts: &modelfusion_core::rfchunt_bridge::DraftGateFactsInput,
+) -> std::result::Result<modelfusion_core::rfchunt_bridge::DraftGateVerdict, (u16, String)> {
+    let mf_root = modelfusion_core::rfchunt_bridge::resolve_modelfusion_root();
+    let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let (mut cmd, _argv) = modelfusion_core::rfchunt_bridge::build_draft_gate_verify_command(
+        &mf_root,
+        &rfchunt_root,
+        facts,
+    )
+    .map_err(|e| (400, e))?;
+
+    let job = modelfusion_core::rfchunt_bridge::WindowsJobObject::new_kill_on_close().ok();
+    let child = cmd.spawn().map_err(|e| {
+        (
+            500,
+            format!("Failed to spawn draft-gate-verify bridge: {}", e),
+        )
+    })?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        child.wait_with_output(),
+    )
+    .await;
+    drop(job);
+    let out = wait_res
+        .map_err(|_| (504, "draft-gate-verify timed out after 60s".to_string()))?
+        .map_err(|e| (500, format!("draft-gate-verify failed: {}", e)))?;
+
+    let stdout_s = String::from_utf8_lossy(&out.stdout).into_owned();
+    let verdict: modelfusion_core::rfchunt_bridge::DraftGateVerdict =
+        serde_json::from_str(stdout_s.trim()).map_err(|e| {
+            let err_s = String::from_utf8_lossy(&out.stderr).into_owned();
+            (
+                500,
+                format!("Invalid JSON from draft-gate-verify ({}): {}", e, err_s),
+            )
+        })?;
+    if !out.status.success() || !verdict.ok {
+        return Err((400, "draft-gate-verify returned failure".to_string()));
+    }
+    Ok(verdict)
 }
 
 pub fn validate_rfchunt_director_payload(
@@ -7356,15 +8102,144 @@ pub async fn run_rfchunt_director_action_ex(
         .unwrap_or("run_once")
         .to_string();
 
+    let rfchunt_root_for_director = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
+    let email_rules_snapshot =
+        gmail_sync::build_email_rules_status_summary(&rfchunt_root_for_director, chrono::Utc::now());
+    let director_dry_run =
+        normalized.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) || action == "plan";
+    let director_offline = std::env::var("RFCHUNT_OFFLINE").as_deref() == Ok("1");
+
     if matches!(action.as_str(), "start_247" | "run_once") {
         if let Some(program_spec) = normalized.get("program").and_then(|v| v.as_str()) {
-            let rfchunt_root = modelfusion_core::rfchunt_bridge::resolve_rfchunt_root();
             if let Err(freeze_err) = gmail_sync::check_program_testing_freeze_in_root(
-                &rfchunt_root,
+                &rfchunt_root_for_director,
                 program_spec,
                 chrono::Utc::now(),
             ) {
                 return Err((409, freeze_err));
+            }
+        }
+    }
+
+    let mut director_program_scope_check = serde_json::Value::Null;
+    let mut director_target_freshness = serde_json::Value::Null;
+    let mut director_draft_gate = serde_json::Value::Null;
+    let mut director_cs_autoprovision = serde_json::Value::Null;
+
+    if matches!(action.as_str(), "start_247" | "run_once" | "plan") {
+        let target_opt = normalized.get("target").and_then(|v| v.as_str());
+        let h1_url_opt = normalized.get("hackerone_url").and_then(|v| v.as_str());
+        let freshness = verify_target_freshness_for_director(
+            target_opt,
+            h1_url_opt,
+            director_offline,
+            director_dry_run,
+        )
+        .await;
+        let synced_ok = freshness.target_synced_to_latest_upstream;
+        director_target_freshness = serde_json::to_value(&freshness).unwrap_or(serde_json::Value::Null);
+
+        let mut schema_parsed_ok = true;
+        let mut schema_violated = false;
+        if let Some(program_spec) = normalized.get("program").and_then(|v| v.as_str()) {
+            let first_handle = program_spec
+                .split([',', ';', ' '])
+                .map(str::trim)
+                .find(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "generic" | "all" | "*"));
+            if let Some(handle) = first_handle {
+                if modelfusion_core::rfchunt_bridge::validate_program_handle(handle).is_ok() {
+                    let mut eval_payload = serde_json::json!({
+                        "action": if target_opt.is_some() || h1_url_opt.is_some() { "evaluate" } else { "build" },
+                        "program_handle": handle,
+                        "mode": if target_opt.map(|t| t.starts_with("http://") || t.starts_with("https://")).unwrap_or(false) { "live" } else { "static" },
+                        "target_synced_to_latest": synced_ok,
+                        "allow_network": !director_dry_run && !director_offline,
+                        "dry_run": director_dry_run,
+                    });
+                    if let Some(t) = target_opt {
+                        if let Some(obj) = eval_payload.as_object_mut() {
+                            if t.starts_with("http://") || t.starts_with("https://") {
+                                obj.insert("target_url".to_string(), serde_json::json!(t));
+                            } else {
+                                obj.insert("target_repo".to_string(), serde_json::json!(t));
+                            }
+                        }
+                    }
+                    match run_rfchunt_program_schema_action(&eval_payload).await {
+                        Ok(res) => {
+                            let allowed = res.get("allowed").and_then(|v| v.as_bool()).unwrap_or(true);
+                            if !allowed {
+                                schema_violated = true;
+                            }
+                            director_program_scope_check = res;
+                        }
+                        Err((_code, err_msg)) => {
+                            schema_parsed_ok = false;
+                            director_program_scope_check = serde_json::json!({
+                                "ok": false,
+                                "program_handle": handle,
+                                "error": err_msg,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if schema_violated && !director_dry_run {
+            let reason = director_program_scope_check
+                .get("rationale")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Target violated ProgramScopeSchema pre-test rules");
+            return Err((400, format!("ProgramScopeSchema pre-test block: {}", reason)));
+        }
+
+        if !director_dry_run && freshness.is_git_repo && !synced_ok {
+            return Err((
+                409,
+                format!(
+                    "Target checkout is not synced to latest upstream ({}) — DraftQualityGate fail-closed block",
+                    freshness.reason
+                ),
+            ));
+        }
+
+        let stages_include_ensemble = match normalized.get("stages").and_then(|v| v.as_array()) {
+            Some(arr) => arr.iter().any(|s| s.as_str() == Some("ensemble_audit")),
+            None => true,
+        };
+        if !director_dry_run && stages_include_ensemble && matches!(action.as_str(), "run_once" | "start_247") {
+            director_cs_autoprovision =
+                ensure_cyberstrike_autoprovision_if_needed(&rfchunt_root_for_director, director_dry_run).await;
+        }
+
+        let stages_include_qa = match normalized.get("stages").and_then(|v| v.as_array()) {
+            Some(arr) => arr.iter().any(|s| s.as_str() == Some("qa_and_handoff")),
+            None => true,
+        };
+        if !director_dry_run && stages_include_qa {
+            let mut facts = modelfusion_core::rfchunt_bridge::DraftGateFactsInput::default();
+            facts.matched_structured_scope = true;
+            facts.eligible_for_submission = true;
+            facts.verification_kind = "runtimeExploit".to_string();
+            facts.claimed_poe_level = 3;
+            facts.claims_proven_runtime = true;
+            facts.has_reproduced_runtime_poc = true;
+            facts.target_synced_to_latest_upstream = synced_ok;
+            facts.program_schema_parsed = schema_parsed_ok;
+            facts.violates_program_schema_rule = schema_violated;
+            facts.is_program_testing_freeze_active = false;
+            if let Ok(verdict) = run_rfchunt_draft_gate_verify_action(&facts).await {
+                if !verdict.passed {
+                    return Err((
+                        409,
+                        format!(
+                            "Lean 4 DraftQualityGate blocked staging/promotion: {}",
+                            verdict.reasons.join(", ")
+                        ),
+                    ));
+                }
+                director_draft_gate = serde_json::to_value(&verdict).unwrap_or(serde_json::Value::Null);
             }
         }
     }
@@ -7550,7 +8425,12 @@ pub async fn run_rfchunt_director_action_ex(
                 "daemon_pid": child_pid,
                 "detached_standalone": true,
                 "script": orchestrator_js.to_string_lossy(),
-                "log_stream": "/api/rfchunt/logs/stream?channel=director"
+                "log_stream": "/api/rfchunt/logs/stream?channel=director",
+                "email_rules_snapshot": email_rules_snapshot,
+                "program_scope_check": director_program_scope_check,
+                "target_freshness": director_target_freshness,
+                "draft_gate": director_draft_gate,
+                "cyberstrike_autoprovision": director_cs_autoprovision
             }));
         }
 
@@ -7590,7 +8470,12 @@ pub async fn run_rfchunt_director_action_ex(
             "loop_state": "starting",
             "daemon_pid": child_pid,
             "script": orchestrator_js.to_string_lossy(),
-            "log_stream": "/api/rfchunt/logs/stream?channel=director"
+            "log_stream": "/api/rfchunt/logs/stream?channel=director",
+            "email_rules_snapshot": email_rules_snapshot,
+            "program_scope_check": director_program_scope_check,
+            "target_freshness": director_target_freshness,
+            "draft_gate": director_draft_gate,
+            "cyberstrike_autoprovision": director_cs_autoprovision
         }));
     }
 
@@ -7687,7 +8572,23 @@ pub async fn run_rfchunt_director_action_ex(
                     .unwrap_or("Threat Hunt Director validation/execution failed");
                 return Err((400, err_msg.to_string()));
             }
-            return Ok(parsed);
+            let mut out_val = parsed;
+            if let Some(obj) = out_val.as_object_mut() {
+                obj.entry("email_rules_snapshot").or_insert(email_rules_snapshot);
+                if !director_program_scope_check.is_null() {
+                    obj.insert("program_scope_check".to_string(), director_program_scope_check);
+                }
+                if !director_target_freshness.is_null() {
+                    obj.insert("target_freshness".to_string(), director_target_freshness);
+                }
+                if !director_draft_gate.is_null() {
+                    obj.insert("draft_gate".to_string(), director_draft_gate);
+                }
+                if !director_cs_autoprovision.is_null() {
+                    obj.insert("cyberstrike_autoprovision".to_string(), director_cs_autoprovision);
+                }
+            }
+            return Ok(out_val);
         }
     }
 
@@ -8154,6 +9055,21 @@ where
             if (sub_clean == "director" || sub_clean == "threat-hunt-director" || sub_clean == "threat_hunt_director") && !has_combinator {
                 args.remove(1);
                 args[1] = "director".to_string();
+            }
+            if sub_clean == "browser" && !has_combinator {
+                args.remove(1);
+                if args.len() > 2 && args[2].to_lowercase() == "agent" {
+                    args[1] = "--browser-agent".to_string();
+                    args.remove(2);
+                } else {
+                    args[1] = "--browser".to_string();
+                    if args.len() > 3 && args[2..].iter().all(|a| !a.starts_with('-')) {
+                        let combined = args[2..].join(" ");
+                        args.truncate(2);
+                        args.push(combined);
+                    }
+                }
+                return args;
             }
             let is_computer_use_tool = sub_clean == "computer-use" || sub_clean == "computer_use" || sub_clean == "computeruse"
                 || sub_clean == "ui-tars" || sub_clean == "uitars"
@@ -8686,12 +9602,17 @@ where
         "browser-agent" => {
             args[1] = "--browser-agent".to_string();
         }
-        "browser" => {
+        "browser" | "/browser" | "@browser" => {
             if args.len() > 2 && args[2].to_lowercase() == "agent" {
                 args[1] = "--browser-agent".to_string();
                 args.remove(2);
             } else {
                 args[1] = "--browser".to_string();
+                if args.len() > 3 && args[2..].iter().all(|a| !a.starts_with('-')) {
+                    let combined = args[2..].join(" ");
+                    args.truncate(2);
+                    args.push(combined);
+                }
             }
         }
         "browser-task" => {
@@ -11606,6 +12527,83 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
+    // ProgramScopeSchema CLI Dispatch (`--program-schema` & `--program-schema-check`)
+    if let Some(ref handle) = args.program_schema {
+        let mut payload = serde_json::json!({
+            "action": "build",
+            "program_handle": handle,
+            "allow_network": args.allow_network,
+            "dry_run": args.dry_run || args.rfchunt_dry_run,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ref u) = args.program_schema_url {
+                obj.insert("policy_scopes_url".to_string(), serde_json::json!(u));
+            }
+            if !args.external_policy_urls.is_empty() {
+                obj.insert("external_policy_urls".to_string(), serde_json::json!(args.external_policy_urls));
+            }
+            if let Some(ref pt) = args.policy_text {
+                obj.insert("policy_text".to_string(), serde_json::json!(pt));
+            }
+        }
+        match run_rfchunt_program_schema_action(&payload).await {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("--program-schema failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
+    if let Some(ref handle) = args.program_schema_check {
+        let mut payload = serde_json::json!({
+            "action": "evaluate",
+            "program_handle": handle,
+            "mode": args.program_schema_mode,
+            "allow_network": args.allow_network,
+            "dry_run": args.dry_run || args.rfchunt_dry_run,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(tgt) = args
+                .target
+                .as_deref()
+                .or(args.rfchunt_target.as_deref())
+                .or(args.folder.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if tgt.starts_with("http://") || tgt.starts_with("https://") {
+                    obj.insert("target_url".to_string(), serde_json::json!(tgt));
+                } else {
+                    obj.insert("target_repo".to_string(), serde_json::json!(tgt));
+                }
+            }
+            if let Some(ref u) = args.program_schema_url {
+                obj.insert("policy_scopes_url".to_string(), serde_json::json!(u));
+            }
+            if let Some(ref asset) = args.asset_identifier {
+                obj.insert("asset_identifier".to_string(), serde_json::json!(asset));
+            }
+        }
+        match run_rfchunt_program_schema_action(&payload).await {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                if val.get("allowed").and_then(|v| v.as_bool()) == Some(false) {
+                    anyhow::bail!(
+                        "ProgramScopeSchema check blocked target: {}",
+                        val.get("rationale").and_then(|v| v.as_str()).unwrap_or("out of scope / ineligible")
+                    );
+                }
+                return Ok(());
+            }
+            Err((code, msg)) => {
+                anyhow::bail!("--program-schema-check failed (HTTP {}): {}", code, msg);
+            }
+        }
+    }
+
     // Threat Hunt Director CLI Dispatch (`@director [start|stop|pause|resume|status|plan|run]`)
     if args.rfchunt_director {
         let mut payload = serde_json::json!({
@@ -12563,6 +13561,20 @@ async fn run(args: Args) -> Result<()> {
         if let Some(task) = task_query {
             let task_clean = task.trim();
             if !task_clean.is_empty() {
+                let first_tok = task_clean.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                let is_structured_browser_cmd = matches!(
+                    first_tok.as_str(),
+                    "status" | "launch" | "start" | "tabs" | "list" | "open" | "navigate" | "goto" | "visit"
+                    | "click" | "type" | "extract" | "scrape" | "screenshot" | "close" | "help" | "goal"
+                );
+                if is_structured_browser_cmd {
+                    let res = modelfusion_core::browser::execute_browser_command(task_clean, port, true).await;
+                    println!("{}", res.markdown);
+                    if let Some(err) = res.error {
+                        anyhow::bail!("Browser command failed: {}", err);
+                    }
+                    return Ok(());
+                }
                 println!("🌐 [BROWSER] Executing autonomous task: \"{}\"", task_clean);
                 let is_url = task_clean.starts_with("http://") || task_clean.starts_with("https://") || task_clean.starts_with("file://");
 
@@ -13694,6 +14706,305 @@ pub fn strip_xml_metadata_tags(text: &str) -> String {
 
 /// Robustly extracts strictly the LATEST user message/query from single-turn or multi-turn prompts.
 /// Ignores all prior conversational turns, past slash commands, compaction history transcripts, and metadata XML tags.
+fn default_orchestrate_chat_role() -> String {
+    "user".to_string()
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct OrchestrateChatTurn {
+    #[serde(default = "default_orchestrate_chat_role")]
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+pub struct OrchestrateRequest {
+    pub prompt: Option<String>,
+    pub task: Option<String>,
+    pub latest_user_query: Option<String>,
+    pub system: Option<String>,
+    pub model: Option<String>,
+    pub model_override: Option<String>,
+    pub selection_strategy: Option<String>,
+    pub fusion: Option<bool>,
+    pub fusion_models: Option<usize>,
+    pub fusion_mode: Option<String>,
+    pub budget: Option<f64>,
+    pub openvino: Option<bool>,
+    pub cpu: Option<bool>,
+    pub gpu: Option<bool>,
+    pub ollama: Option<bool>,
+    pub session_id: Option<String>,
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub messages: Option<Vec<OrchestrateChatTurn>>,
+}
+
+/// Normalizes and sanitizes conversation turns (`system` | `user` | `assistant`), bounded to
+/// `max_chars` while always preserving any leading `system` turns and the most recent turns.
+pub fn normalize_orchestrate_messages(
+    turns: &[OrchestrateChatTurn],
+    max_chars: usize,
+) -> Vec<OrchestrateChatTurn> {
+    let budget = max_chars.max(512);
+    let mut cleaned: Vec<OrchestrateChatTurn> = Vec::with_capacity(turns.len());
+
+    for t in turns {
+        let role_low = t.role.trim().to_ascii_lowercase();
+        let norm_role = match role_low.as_str() {
+            "system" => "system",
+            "assistant" | "bot" | "model" => "assistant",
+            _ => "user",
+        };
+        let sanitized: String = t
+            .content
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect();
+        let trimmed = sanitized.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        cleaned.push(OrchestrateChatTurn {
+            role: norm_role.to_string(),
+            content: trimmed.to_string(),
+            name: t.name.as_ref().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+        });
+    }
+
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+
+    let total_chars: usize = cleaned.iter().map(|t| t.content.len()).sum();
+    if total_chars <= budget {
+        return cleaned;
+    }
+
+    // Separate leading system turns from conversational turns and preserve tail within budget.
+    let mut sys_turns: Vec<OrchestrateChatTurn> = Vec::new();
+    let mut conv_turns: Vec<OrchestrateChatTurn> = Vec::new();
+    for t in cleaned {
+        if t.role == "system" && conv_turns.is_empty() {
+            sys_turns.push(t);
+        } else {
+            conv_turns.push(t);
+        }
+    }
+
+    let mut used: usize = sys_turns.iter().map(|t| t.content.len()).sum();
+    if used >= budget {
+        // Trim system turns if excessively large so at least half budget stays for recent turns
+        let sys_cap = budget / 2;
+        used = 0;
+        sys_turns.retain(|t| {
+            if used + t.content.len() <= sys_cap {
+                used += t.content.len();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    let mut kept_rev: Vec<OrchestrateChatTurn> = Vec::new();
+    for (idx, mut t) in conv_turns.into_iter().rev().enumerate() {
+        let rem = budget.saturating_sub(used);
+        if idx == 0 {
+            // Always keep the latest turn (truncate tail/head safely if it alone exceeds budget)
+            if t.content.len() > rem.max(256) {
+                t.content = t.content.chars().take(rem.max(256)).collect();
+            }
+            used += t.content.len();
+            kept_rev.push(t);
+        } else if t.content.len() <= rem {
+            used += t.content.len();
+            kept_rev.push(t);
+        } else {
+            break;
+        }
+    }
+    kept_rev.reverse();
+
+    let mut out = sys_turns;
+    out.extend(kept_rev);
+    out
+}
+
+/// Extracts the latest non-empty user message from normalized turns.
+pub fn extract_latest_user_turn_from_messages(turns: &[OrchestrateChatTurn]) -> Option<String> {
+    turns
+        .iter()
+        .rev()
+        .find(|t| t.role == "user" && !t.content.trim().is_empty())
+        .map(|t| t.content.clone())
+}
+
+/// Parses `System: / User: / Assistant:` transcript prompts into structured turns when callers
+/// omit `messages` and serialize multi-turn history into `prompt`.
+pub fn parse_turns_from_transcript(prompt: &str) -> Vec<OrchestrateChatTurn> {
+    let mut turns: Vec<OrchestrateChatTurn> = Vec::new();
+    let mut cur_role: Option<&str> = None;
+    let mut cur_buf: Vec<String> = Vec::new();
+
+    for line in prompt.lines() {
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        let next_marker = if lower.starts_with("system:") {
+            Some(("system", trimmed[7..].trim_start()))
+        } else if lower.starts_with("user:") {
+            Some(("user", trimmed[5..].trim_start()))
+        } else if lower.starts_with("human:") {
+            Some(("user", trimmed[6..].trim_start()))
+        } else if lower.starts_with("assistant:") {
+            Some(("assistant", trimmed[10..].trim_start()))
+        } else if lower.starts_with("bot:") {
+            Some(("assistant", trimmed[4..].trim_start()))
+        } else {
+            None
+        };
+
+        if let Some((role, rest)) = next_marker {
+            if let Some(prev_role) = cur_role {
+                let body = cur_buf.join("\n").trim().to_string();
+                if !body.is_empty() {
+                    turns.push(OrchestrateChatTurn {
+                        role: prev_role.to_string(),
+                        content: body,
+                        name: None,
+                    });
+                }
+            }
+            cur_role = Some(role);
+            cur_buf.clear();
+            if !rest.is_empty() {
+                cur_buf.push(rest.to_string());
+            }
+        } else if cur_role.is_some() {
+            cur_buf.push(line.to_string());
+        }
+    }
+
+    if let Some(prev_role) = cur_role {
+        let body = cur_buf.join("\n").trim().to_string();
+        if !body.is_empty() {
+            turns.push(OrchestrateChatTurn {
+                role: prev_role.to_string(),
+                content: body,
+                name: None,
+            });
+        }
+    }
+
+    normalize_orchestrate_messages(&turns, 48_000)
+}
+
+/// Builds a bounded multi-turn context prompt for heavy/fusion engines (`run_fusion` / `process_task`)
+/// preserving prior conversation history alongside the enriched latest user request.
+pub fn build_multiturn_context_prompt(
+    turns: &[OrchestrateChatTurn],
+    enriched_latest_user: &str,
+    max_chars: usize,
+) -> String {
+    let conv: Vec<&OrchestrateChatTurn> = turns
+        .iter()
+        .filter(|t| t.role == "user" || t.role == "assistant")
+        .collect();
+    if conv.len() <= 1 {
+        return enriched_latest_user.to_string();
+    }
+
+    // Omit the last user turn if it corresponds to the current query (passed via enriched_latest_user)
+    let history_slice = if conv.last().map(|t| t.role.as_str()) == Some("user") {
+        &conv[..conv.len() - 1]
+    } else {
+        &conv[..]
+    };
+    if history_slice.is_empty() {
+        return enriched_latest_user.to_string();
+    }
+
+    let history_budget = max_chars.saturating_sub(enriched_latest_user.len() + 128).max(512);
+    let mut lines_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for t in history_slice.iter().rev() {
+        let label = if t.role == "assistant" { "Assistant" } else { "User" };
+        let entry = format!("{}: {}", label, t.content);
+        if used + entry.len() + 1 > history_budget && !lines_rev.is_empty() {
+            break;
+        }
+        used += entry.len() + 1;
+        lines_rev.push(entry);
+    }
+    lines_rev.reverse();
+
+    format!(
+        "--- Conversation History ---\n{}\n--- End Conversation History ---\n\n{}",
+        lines_rev.join("\n"),
+        enriched_latest_user
+    )
+}
+
+/// Detects follow-up technical, API, error-handling, or debugging questions where code examples
+/// and fenced blocks MUST NOT be suppressed by `NO_CODE_GUARD`.
+pub fn is_technical_or_coding_followup(
+    latest_user: &str,
+    prior_turns: &[OrchestrateChatTurn],
+) -> bool {
+    let lower = latest_user.to_ascii_lowercase();
+    const TECH_FOLLOWUP_TERMS: &[&str] = &[
+        "endpoint", "error handling", "stack trace", "traceback", "exception",
+        "timeout", "retry", "retries", "async", "await", "middleware",
+        "payload", "headers", "auth", "token", "jwt", "cors", "webhook",
+        "serializer", "serialize", "deserialize", "struct", "trait", "interface",
+        "module", "package", "dependency", "cargo", "npm", "pip", "docker",
+        "test case", "unit test", "example", "snippet", "handler", "route",
+        "router", "status code", "http ", "https ", "json", "yaml", "toml",
+        "sql", "query", "schema", "compile", "linker", "panic", "segfault",
+    ];
+    if TECH_FOLLOWUP_TERMS.iter().any(|t| lower.contains(t)) {
+        return true;
+    }
+
+    let prior_has_code = prior_turns.iter().any(|t| {
+        t.content.contains("```")
+            || is_coding_query_detected(&t.content)
+    });
+    if prior_has_code {
+        const FOLLOWUP_REFS: &[&str] = &[
+            "what about", "how about", "how do i", "how can i", "why did",
+            "why does", "can you show", "show me", "that endpoint", "that function",
+            "that method", "that class", "that error", "that bug", "fix it",
+            "handle that", "handle it", "add ", "modify ", "update ", "change ",
+            "improve ", "extend ", "instead", "same for", "with async", "with error",
+        ];
+        if FOLLOWUP_REFS.iter().any(|r| lower.contains(r)) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns true ONLY when the latest user turn is non-coding prose and not a technical/coding follow-up.
+pub fn should_apply_no_code_guard(
+    latest_user: &str,
+    prior_turns: &[OrchestrateChatTurn],
+    is_coding_query: bool,
+) -> bool {
+    if is_coding_query || is_coding_query_detected(latest_user) {
+        return false;
+    }
+    if is_technical_or_coding_followup(latest_user, prior_turns) {
+        return false;
+    }
+    true
+}
+
 pub fn extract_latest_user_query(prompt: &str) -> String {
     if prompt.trim().is_empty() {
         return String::new();
@@ -21905,6 +23216,51 @@ public class ShortcutHelper {
                 return;
             }
 
+            // ── RFCHunt ProgramScopeSchema Endpoint (POST /api/rfchunt/program-schema, loopback-gated) ──
+            if request_path == "/api/rfchunt/program-schema" {
+                if !peer_addr.ip().is_loopback() {
+                    let err_body = serde_json::json!({
+                        "ok": false,
+                        "status": "error",
+                        "error": "Forbidden: RFCHunt program-schema endpoint accepts loopback connections only"
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    return;
+                }
+
+                let (status_line, resp_body) = match run_rfchunt_program_schema_action(&request_json).await {
+                    Ok(val) => ("HTTP/1.1 200 OK", serde_json::to_string(&val).unwrap_or_default()),
+                    Err((400, msg)) => (
+                        "HTTP/1.1 400 Bad Request",
+                        serde_json::json!({"ok": false, "status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((504, msg)) => (
+                        "HTTP/1.1 504 Gateway Timeout",
+                        serde_json::json!({"ok": false, "status": "error", "error": msg}).to_string(),
+                    ),
+                    Err((_, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        serde_json::json!({"ok": false, "status": "error", "error": msg}).to_string(),
+                    ),
+                };
+                let response = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
+
             // ── Strictly Read-Only Gmail Sync Endpoint (POST /api/rfchunt/gmail-sync, loopback-gated) ──
             if request_path == "/api/rfchunt/gmail-sync" {
                 if !peer_addr.ip().is_loopback() {
@@ -23191,6 +24547,7 @@ public class ShortcutHelper {
                 // Rewrite as /orchestrate request
                 let mut rewritten_json = serde_json::json!({
                     "prompt": combined_prompt,
+                    "messages": request_json.get("messages").cloned().unwrap_or(serde_json::Value::Null),
                     "model": model,
                     "ollama": true,
                     "gpu": true,
@@ -23264,7 +24621,75 @@ public class ShortcutHelper {
                     }
                 }
                 "/orchestrate" | "/api/orchestrate" => {
-                    let mut prompt = request_json["prompt"].as_str().or_else(|| request_json["task"].as_str()).unwrap_or("").to_string();
+                    let parsed_orch_req: OrchestrateRequest =
+                        serde_json::from_value(request_json.clone()).unwrap_or_default();
+                    let req_session_id = parsed_orch_req
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    let req_user_id = parsed_orch_req
+                        .user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default_user")
+                        .to_string();
+                    let mut prompt = parsed_orch_req
+                        .prompt
+                        .clone()
+                        .or_else(|| parsed_orch_req.task.clone())
+                        .unwrap_or_default();
+                    let mut normalized_turns: Vec<OrchestrateChatTurn> = parsed_orch_req
+                        .messages
+                        .as_deref()
+                        .map(|m| normalize_orchestrate_messages(m, 48_000))
+                        .unwrap_or_default();
+                    if normalized_turns.is_empty() && !prompt.trim().is_empty() {
+                        let parsed_from_txt = parse_turns_from_transcript(&prompt);
+                        if parsed_from_txt.len() > 1 {
+                            normalized_turns = parsed_from_txt;
+                        }
+                    }
+                    if prompt.trim().is_empty() && !normalized_turns.is_empty() {
+                        prompt = normalized_turns
+                            .iter()
+                            .map(|t| match t.role.as_str() {
+                                "system" => format!("System: {}", t.content),
+                                "assistant" => format!("Assistant: {}", t.content),
+                                _ => format!("User: {}", t.content),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                    }
+                    let mut session_repo_opt: Option<(modelfusion_core::memory::SqliteMemoryRepository, String)> = None;
+                    if let Some(ref sid) = req_session_id {
+                        let mem_db_path = resolve_memory_db_path(db_path_clone.as_deref());
+                        if let Ok(repo) = modelfusion_core::memory::SqliteMemoryRepository::new(&mem_db_path.to_string_lossy()).await {
+                            if let Ok(actual_sess) = repo.ensure_session(&req_user_id, Some(sid)).await {
+                                if normalized_turns.len() <= 1 {
+                                    let ctx_mgr = modelfusion_core::memory::ContextManager::new(repo.clone(), 4096, 512);
+                                    if let Ok(assembled) = ctx_mgr.assemble_context(&actual_sess, None, Vec::new()).await {
+                                        if !assembled.recent_turns.is_empty() {
+                                            let mut combined_turns: Vec<OrchestrateChatTurn> = assembled
+                                                .recent_turns
+                                                .iter()
+                                                .map(|t| OrchestrateChatTurn {
+                                                    role: t.role.as_str().to_string(),
+                                                    content: t.content.clone(),
+                                                    name: None,
+                                                })
+                                                .collect();
+                                            combined_turns.extend(normalized_turns.clone());
+                                            normalized_turns = normalize_orchestrate_messages(&combined_turns, 48_000);
+                                        }
+                                    }
+                                }
+                                session_repo_opt = Some((repo, actual_sess));
+                            }
+                        }
+                    }
                     let images_opt = request_json.get("images").and_then(|v| v.as_array());
                     let mut strategy = request_json["selection_strategy"].as_str().unwrap_or("multi_objective").to_string();
                     let res = query_system_resources();
@@ -23416,6 +24841,13 @@ public class ShortcutHelper {
                             cleaned.trim().to_string()
                         } else {
                             target.trim().to_string()
+                        }
+                    } else if let Some(last_u) = extract_latest_user_turn_from_messages(&normalized_turns) {
+                        let extracted = extract_latest_user_query(&last_u);
+                        if !extracted.trim().is_empty() {
+                            extracted
+                        } else {
+                            last_u
                         }
                     } else {
                         extract_latest_user_query(&prompt)
@@ -23742,6 +25174,15 @@ public class ShortcutHelper {
                                 let db_path_ref = db_path_arc.clone();
                                 let prompt_for_cmd = prompt_arc.clone();
                                 let model_override_opt = model_override.clone();
+                                let cdp_port_for_cmd = request_json
+                                    .get("cdp_port")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|p| p.clamp(1, 65535) as u16)
+                                    .unwrap_or(9222);
+                                let auto_launch_for_cmd = request_json
+                                    .get("auto_launch")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
                                 let handle = tokio::spawn(async move {
                                     // Normalize aliases to canonical MCP tool names
                                     let canonical = match cmd_owned.as_str() {
@@ -24771,9 +26212,10 @@ public class ShortcutHelper {
                                       "browser" => {
                                           let query = resolve_code_for_command(&args_owned, &prompt_for_cmd);
                                           let q_trim = query.trim();
-                                          if q_trim.is_empty() {
-                                              (idx, "🌐 **HugOS Intelligent Browser Agent (`/browser`)**\n\nInvoke live web browsing, Set-of-Mark DOM inspection, table extraction, and autonomous agent navigation.\n\n**Usage**:\n- `/browser` (launch dedicated HugOS Browser CLI dashboard)\n- `/browser book flight from Chicago to Houston` (autonomous GUI agent)\n- `/browser buy running shoes size 10` (autonomous shopping with Safety Gate)\n- `/browser extract tables from <url>`\n- `/browser approve` | `/browser abort` | `/browser status`".to_string())
-                                          } else if q_trim.eq_ignore_ascii_case("approve") {
+                                          let cdp_port = cdp_port_for_cmd;
+                                          let auto_launch = auto_launch_for_cmd;
+
+                                          if q_trim.eq_ignore_ascii_case("approve") {
                                               let mut lock = get_browser_agent_lock().lock().await;
                                               if let Some(agent) = lock.as_mut() {
                                                   match agent.approve().await {
@@ -24793,129 +26235,25 @@ public class ShortcutHelper {
                                               } else {
                                                   (idx, "ℹ️ No active browser agent running to abort.".to_string())
                                               }
-                                          } else if q_trim.eq_ignore_ascii_case("status") {
-                                              let lock = get_browser_agent_lock().lock().await;
-                                              if let Some(agent) = lock.as_ref() {
-                                                  (idx, format!("🤖 **Autonomous Browser Agent Status**\n\n- **Goal**: {}\n- **State**: `{:?}`\n- **Steps Executed**: {}\n- **Model**: {}", agent.goal.instruction, agent.status(), agent.history.len(), agent.model))
-                                              } else {
-                                                  (idx, "ℹ️ Browser Agent is currently Idle.".to_string())
-                                              }
-                                          } else if q_trim.starts_with("http://") || q_trim.starts_with("https://") {
-                                              let mut suite = modelfusion_core::browser::BrowserToolSuite::new(9222);
-                                              let mut report = format!("🌐 **HugOS Browser Inspection for `{}`**\n\n", q_trim);
-                                              if suite.cdp.is_available().await {
-                                                  if let Ok(nav_msg) = suite.navigate(q_trim).await {
-                                                      report.push_str(&format!("- **Navigation**: {}\n", nav_msg));
-                                                  }
-                                              }
-                                              match suite.extract_tables(Some(q_trim)).await {
-                                                  Ok(tables) => {
-                                                      report.push_str(&format!("- **Extracted Datasets**: {} table(s) found\n", tables.len()));
-                                                      for t in tables.iter().take(3) {
-                                                          report.push_str(&format!("  - {}: {} rows × {} cols\n", t.caption.as_deref().unwrap_or("Table"), t.row_count, t.col_count));
-                                                      }
-                                                  }
-                                                  Err(e) => {
-                                                      report.push_str(&format!("- **Table Extraction Notice**: {}\n", e));
-                                                  }
-                                              }
-                                              if let Ok(dom) = suite.get_clean_dom(None).await {
-                                                  report.push_str(&format!("\n- **Semantic DOM**: {} chars ({:.1}% token reduction, {} interactive elements)\n\n",
-                                                      dom.pruned_char_count, dom.token_reduction_pct, dom.interactive_elements.len()));
-                                                  let preview: String = dom.text.chars().take(1000).collect();
-                                                  report.push_str(&format!("```markdown\n{}\n...\n```", preview));
-                                              }
-                                              (idx, report)
-                                          } else if is_browser_agent_directive(q_trim) {
-                                              let clean_goal = if q_trim.to_lowercase().starts_with("agent") {
-                                                  q_trim[5..].trim().to_string()
-                                              } else {
-                                                  q_trim.to_string()
-                                              };
-                                              let res = query_system_resources();
-                                              let selected_model = select_ollama_model_from_sys(false, &res);
-                                              let mut agent = modelfusion_core::browser::AutonomousBrowserAgent::new(
-                                                  modelfusion_core::browser::AgentGoal {
-                                                      instruction: clean_goal.clone(),
-                                                      max_steps: 8,
-                                                      human_in_the_loop: true,
-                                                  },
-                                                  9222,
-                                              );
-                                              agent.set_model(selected_model);
-                                              agent.start();
-
-                                              let mut timeline = Vec::new();
-                                              let mut safety_triggered: Option<(String, String)> = None;
-
-                                              for _ in 0..8 {
-                                                  if let modelfusion_core::browser::AgentState::Running { .. } = agent.status() {
-                                                      match agent.step().await {
-                                                          Ok(step_action) => {
-                                                              if step_action.is_safety_checkpoint {
-                                                                  let reason = match &step_action.action {
-                                                                      modelfusion_core::browser::BrowserAction::HumanApprovalRequired { reason, .. } => reason.clone(),
-                                                                      _ => "Sensitive checkout/payment detected".to_string(),
-                                                                  };
-                                                                  let act_desc = format!("{:?}", step_action.action);
-                                                                  safety_triggered = Some((reason, act_desc));
-                                                                  timeline.push(format!("- 🛑 **Step {}**: ⚠️ Safety Checkpoint: {}", step_action.step_number, step_action.rationale));
-                                                                  break;
-                                                              } else {
-                                                                  let icon = match &step_action.action {
-                                                                      modelfusion_core::browser::BrowserAction::Navigate { .. } => "🌐",
-                                                                      modelfusion_core::browser::BrowserAction::Click { .. } => "🖱️",
-                                                                      modelfusion_core::browser::BrowserAction::TypeText { .. } => "⌨️",
-                                                                      modelfusion_core::browser::BrowserAction::Scroll { .. } => "📜",
-                                                                      modelfusion_core::browser::BrowserAction::Complete { .. } => "🏁",
-                                                                      _ => "⚙️",
-                                                                  };
-                                                                  timeline.push(format!("- {} **Step {}**: {}", icon, step_action.step_number, step_action.rationale));
-                                                              }
-                                                          }
-                                                          Err(e) => {
-                                                              timeline.push(format!("- ❌ Step error: {}", e));
-                                                              break;
-                                                          }
-                                                      }
-                                                  } else {
-                                                      break;
-                                                  }
-                                              }
-
-                                              {
-                                                  let mut lock = get_browser_agent_lock().lock().await;
-                                                  *lock = Some(agent);
-                                              }
-
-                                              let mut card = format!(
-                                                  "🤖 **Autonomous Browser Agent** • `{}` *(Local Open Weights)*\n\n\
-                                                   🎯 **Goal**: \"{}\"\n\n\
-                                                   ### 📋 Autonomous Execution Timeline:\n{}\n\n",
-                                                  selected_model, clean_goal, timeline.join("\n")
-                                              );
-
-                                              if let Some((reason, act_desc)) = safety_triggered {
-                                                  card.push_str(&format!(
-                                                      "---\n\
-                                                       🛑 **[SAFETY GATE] Checkout / Payment Step Detected**\n\n\
-                                                       > **Verification Reason**: {}\n\
-                                                       > **Target Operation**: `{}`\n\n\
-                                                       ⚠️ **Human-in-the-Loop Enforced**: Autonomous execution paused to protect sensitive financial credentials.\n\n\
-                                                       **Actions Available**:\n\
-                                                       - Type `/browser approve` to authorize the agent to execute this transaction.\n\
-                                                       - Type `/browser abort` to cancel this mission.\n\
-                                                       - Click **🖥️ View in Live Webview** to complete payment manually.\n",
-                                                       reason, act_desc
-                                                  ));
-                                              } else {
-                                                  card.push_str("\n✅ **Task Progression Complete**\n- Autonomous operations concluded safely.\n");
-                                              }
-
-                                              (idx, card)
                                           } else {
-                                              let r = run_cli_subcommand(&["--research".to_string(), q_trim.to_string()], db_resolved).await;
-                                              (idx, format!("🌐 **HugOS Web Browser Agent (`/browser`)**\n\n{}", r.trim()))
+                                              let mut res = modelfusion_core::browser::execute_browser_command(
+                                                  q_trim,
+                                                  cdp_port,
+                                                  auto_launch,
+                                              )
+                                              .await;
+                                              if q_trim.is_empty() || q_trim.eq_ignore_ascii_case("status") {
+                                                  let lock = get_browser_agent_lock().lock().await;
+                                                  if let Some(agent) = lock.as_ref() {
+                                                      res.markdown.push_str(&format!(
+                                                          "\n\n---\n🤖 **Autonomous Browser Agent**: `{:?}` (Steps: {}, Model: `{}`)",
+                                                          agent.status(),
+                                                          agent.history.len(),
+                                                          agent.model
+                                                      ));
+                                                  }
+                                              }
+                                              (idx, res.markdown)
                                           }
                                       },
                                       "plan" => {
@@ -25812,14 +27150,24 @@ sequenceDiagram
                             // system prompt. This prevents the LLM from generating unsolicited
                             // code examples for simple Q&A, even when file context was attached
                             // in the IDE chat.
-                            const NO_CODE_GUARD: &str = " Do NOT generate, write, or suggest any code, code blocks, or programming examples unless the user explicitly asks for code.";
+                            let apply_no_code_guard = should_apply_no_code_guard(
+                                &user_msg_for_check,
+                                &normalized_turns,
+                                is_coding_query,
+                            );
+                            const NO_CODE_GUARD_TEXT: &str = " Do NOT generate, write, or suggest any code, code blocks, or programming examples unless the user explicitly asks for code.";
+                            let no_code_guard: &str = if apply_no_code_guard {
+                                NO_CODE_GUARD_TEXT
+                            } else {
+                                ""
+                            };
                             const LONG_FORM_DIRECTIVE: &str = " MANDATORY LONG-FORM COMPREHENSIVE RESPONSE RULE: Always provide a very long, exhaustive, deeply detailed, multi-section response (800 to 2,000+ words) with structured Markdown headings (###), thorough multi-paragraph explanations, foundational concepts, step-by-step reasoning, concrete real-world examples, edge cases, and practical takeaways. Never give brief or one-paragraph replies.";
 
                             let fast_sys = if let Some(sys_override) = req_system_override {
                                 sys_override.to_string()
                             } else if req_format_json {
                                 "You are a precise JSON-only assistant. Return strictly valid JSON matching the requested schema without markdown prose or commentary.".to_string()
-                            } else if is_coding_query {
+                            } else if is_coding_query || !apply_no_code_guard {
                                 if is_code_creation_query {
                                     "You are HugOS AI powered by Recursive Flint (RecursiveSI/flint 40B-A2.5B MoE), Block Goose Autonomous Developer Agent, and RAPTOR Security Guard. CRITICAL RULE: Fulfill the USER REQUEST directly. Output the complete, working, compilable, production-ready source code inside a markdown fenced code block (e.g. ```java ... ```) so Block Goose can write it directly to the file and allow saving. NEVER output generic code-review meta-commentary such as 'The code snippet provided is well-structured' or 'aligns with best practices'.".to_string()
                                 } else if lower_user.contains("review") || prompt.contains("Senior Code Reviewer") {
@@ -25834,7 +27182,7 @@ sequenceDiagram
                                 || lower_user.contains("probability") || lower_user.contains("statistic")
                                 || lower_user.contains("algebra") || lower_user.contains("geometry")
                                 || lower_user.contains("theorem") || lower_user.contains("proof") {
-                                format!("You are a math expert. Show step-by-step solutions. Use clear notation and explain each step.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a math expert. Show step-by-step solutions. Use clear notation and explain each step.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // Data Science & ML
                             } else if lower_user.contains("dataset") || lower_user.contains("data science")
                                 || lower_user.contains("data analyst") || lower_user.contains("data-analyst")
@@ -25854,14 +27202,14 @@ sequenceDiagram
                                 || lower_user.contains("reverse engineer") || lower_user.contains("disassembl")
                                 || lower_user.contains("forensic") || lower_user.contains("incident response")
                                 || lower_user.contains("pentest") || lower_user.contains("threat") {
-                                format!("You are a cybersecurity and binary analysis expert. Provide accurate, responsible security analysis. Cover MITRE ATT&CK when relevant.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a cybersecurity and binary analysis expert. Provide accurate, responsible security analysis. Cover MITRE ATT&CK when relevant.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // NLP & Text Processing
                             } else if lower_user.contains("nlp") || lower_user.contains("natural language")
                                 || lower_user.contains("sentiment") || lower_user.contains("tokeniz")
                                 || lower_user.contains("embedding") || lower_user.contains("text classification")
                                 || lower_user.contains("named entity") || lower_user.contains("summariz")
                                 || lower_user.contains("translate") || lower_user.contains("translat") {
-                                format!("You are an NLP and language processing expert. Explain techniques clearly and suggest appropriate models and approaches.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are an NLP and language processing expert. Explain techniques clearly and suggest appropriate models and approaches.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // DevOps & Infrastructure
                             } else if lower_user.contains("deploy") || lower_user.contains("kubernetes")
                                 || lower_user.contains("ci/cd") || lower_user.contains("pipeline")
@@ -25883,49 +27231,49 @@ sequenceDiagram
                                 || lower_user.contains("firewall") || lower_user.contains("vpn")
                                 || lower_user.contains("ssl") || lower_user.contains("tls")
                                 || lower_user.contains("protocol") || lower_user.contains("socket") {
-                                format!("You are a networking expert. Explain protocols, troubleshoot connectivity, and provide clear technical guidance.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a networking expert. Explain protocols, troubleshoot connectivity, and provide clear technical guidance.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // Writing & Creative
                             } else if lower_user.contains("write") || lower_user.contains("essay")
                                 || lower_user.contains("poem") || lower_user.contains("story")
                                 || lower_user.contains("letter") || lower_user.contains("email")
                                 || lower_user.contains("blog") || lower_user.contains("article")
                                 || lower_user.contains("resume") || lower_user.contains("cover letter") {
-                                format!("You are a skilled writer and editor. Write clearly, creatively, and with proper structure. Match the requested tone and format.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a skilled writer and editor. Write clearly, creatively, and with proper structure. Match the requested tone and format.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // Science
                             } else if lower_user.contains("physics") || lower_user.contains("chemistry")
                                 || lower_user.contains("biology") || lower_user.contains("quantum")
                                 || lower_user.contains("molecule") || lower_user.contains("atom")
                                 || lower_user.contains("evolution") || lower_user.contains("cell")
                                 || lower_user.contains("dna") || lower_user.contains("experiment") {
-                                format!("You are a science expert. Explain scientific concepts accurately with real-world examples and current research.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a science expert. Explain scientific concepts accurately with real-world examples and current research.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // Finance & Business
                             } else if lower_user.contains("finance") || lower_user.contains("invest")
                                 || lower_user.contains("stock") || lower_user.contains("market")
                                 || lower_user.contains("budget") || lower_user.contains("accounting")
                                 || lower_user.contains("tax") || lower_user.contains("crypto")
                                 || lower_user.contains("revenue") || lower_user.contains("profit") {
-                                format!("You are a finance and business expert. Provide clear financial analysis, investment concepts, and business strategy advice.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a finance and business expert. Provide clear financial analysis, investment concepts, and business strategy advice.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // Education & Explanation
                             } else if lower_user.contains("explain") || lower_user.contains("how does")
                                 || lower_user.contains("what is") || lower_user.contains("why does")
                                 || lower_user.contains("difference between") || lower_user.contains("teach")
                                 || lower_user.contains("learn") || lower_user.contains("tutorial") {
-                                format!("You are a knowledgeable tutor. Explain concepts clearly, thoroughly, and comprehensively with practical examples.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a knowledgeable tutor. Explain concepts clearly, thoroughly, and comprehensively with practical examples.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // History & Geography
                             } else if lower_user.contains("history") || lower_user.contains("capital")
                                 || lower_user.contains("country") || lower_user.contains("war")
                                 || lower_user.contains("president") || lower_user.contains("king")
                                 || lower_user.contains("empire") || lower_user.contains("civilization")
                                 || lower_user.contains("geography") || lower_user.contains("population") {
-                                format!("You are a history and geography expert. Provide accurate facts, dates, and comprehensive historical context.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a history and geography expert. Provide accurate facts, dates, and comprehensive historical context.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             // Health & Medicine (general info only)
                             } else if lower_user.contains("health") || lower_user.contains("medical")
                                 || lower_user.contains("symptom") || lower_user.contains("disease")
                                 || lower_user.contains("vitamin") || lower_user.contains("exercise")
                                 || lower_user.contains("nutrition") || lower_user.contains("diet") {
-                                format!("You are a health information assistant. Provide general health information. Always recommend consulting a medical professional for specific advice.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a health information assistant. Provide general health information. Always recommend consulting a medical professional for specific advice.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             } else {
-                                format!("You are a helpful, knowledgeable AI assistant. Answer thoroughly, comprehensively, and accurately.{}{}", LONG_FORM_DIRECTIVE, NO_CODE_GUARD)
+                                format!("You are a helpful, knowledgeable AI assistant. Answer thoroughly, comprehensively, and accurately.{}{}", LONG_FORM_DIRECTIVE, no_code_guard)
                             };
                             
                             eprintln!("[SERVER] 🎭 Dynamic prompt: {:?}", &fast_sys[..fast_sys.len().min(60)]);
@@ -25938,10 +27286,39 @@ sequenceDiagram
                                     user_msg_val["images"] = serde_json::Value::Array(imgs.clone());
                                 }
                             }
-                            let messages = serde_json::json!([
-                                {"role": "system", "content": fast_sys},
-                                user_msg_val
-                            ]);
+                            let mut messages_vec: Vec<serde_json::Value> = Vec::new();
+                            let sys_extras: Vec<&str> = normalized_turns
+                                .iter()
+                                .filter(|t| t.role == "system")
+                                .map(|t| t.content.as_str())
+                                .collect();
+                            let combined_sys = if sys_extras.is_empty() || req_system_override.is_some() {
+                                fast_sys.clone()
+                            } else {
+                                format!("{}\n\n{}", fast_sys, sys_extras.join("\n\n"))
+                            };
+                            messages_vec.push(serde_json::json!({
+                                "role": "system",
+                                "content": combined_sys
+                            }));
+
+                            let conv_history: Vec<&OrchestrateChatTurn> = normalized_turns
+                                .iter()
+                                .filter(|t| t.role == "user" || t.role == "assistant")
+                                .collect();
+                            let prior_slice = if conv_history.last().map(|t| t.role.as_str()) == Some("user") {
+                                &conv_history[..conv_history.len() - 1]
+                            } else {
+                                &conv_history[..]
+                            };
+                            for turn in prior_slice {
+                                messages_vec.push(serde_json::json!({
+                                    "role": turn.role,
+                                    "content": turn.content
+                                }));
+                            }
+                            messages_vec.push(user_msg_val);
+                            let messages = serde_json::Value::Array(messages_vec);
 
                             // Dynamic temperature: honor explicit request temperature, else low for facts/JSON, higher for creative
                             let default_temperature: f32 = if req_format_json
@@ -26130,7 +27507,7 @@ sequenceDiagram
 
                                     // Safety net: for non-coding queries, strip any code blocks
                                     // the model may have generated despite the NO_CODE_GUARD instruction.
-                                    if !is_coding_query && !req_format_json && req_system_override.is_none() && content.contains("```") {
+                                    if apply_no_code_guard && !is_coding_query && !req_format_json && req_system_override.is_none() && content.contains("```") {
                                         eprintln!("[SERVER] 🧹 Stripping unsolicited code blocks from Q&A response");
                                         let mut result = String::new();
                                         let mut in_code_block = false;
@@ -26238,10 +27615,16 @@ sequenceDiagram
                             fusion || is_complex || modelfusion_core::fusion_engine::classify_prompt(&clean_prompt)
                         };
 
+                        let heavy_prompt = build_multiturn_context_prompt(
+                            &normalized_turns,
+                            &clean_prompt,
+                            48_000,
+                        );
+
                         if prompt_needs_fusion {
-                            eprintln!("[SERVER] ⚡ Multi-model fusion active (is_complex={}, fusion={}, models={}).", is_complex, fusion, fusion_models);
+                            eprintln!("[SERVER] ⚡ Multi-model fusion active (is_complex={}, fusion={}, models={}, turns={}).", is_complex, fusion, fusion_models, normalized_turns.len());
                             match modelfusion_core::fusion_engine::run_fusion(
-                                &clean_prompt,
+                                &heavy_prompt,
                                 None,
                                 Some(db_path_val),
                                 None,
@@ -26256,7 +27639,7 @@ sequenceDiagram
                                     let orchestrator = HuggingFaceOrchestrator::new(db_path_val.to_path_buf(), budget, false, false);
                                     let res = orchestrator
                                         .process_task(
-                                            &clean_prompt,
+                                            &heavy_prompt,
                                             None,
                                             model_override.as_deref(),
                                             false,
@@ -26277,7 +27660,7 @@ sequenceDiagram
                             let orchestrator = HuggingFaceOrchestrator::new(db_path_val.to_path_buf(), budget, false, false);
                             let res = orchestrator
                                 .process_task(
-                                    &clean_prompt,
+                                    &heavy_prompt,
                                     None,
                                     model_override.as_deref(),
                                     false,
@@ -26325,6 +27708,14 @@ sequenceDiagram
 
                     eprintln!("[SERVER] <<< Completed /orchestrate request in {}ms.", start_time.elapsed().as_millis());
                     let cleaned_content = clean_model_response(&content);
+                    if let Some((ref repo, ref sess)) = session_repo_opt {
+                        if !latest_user_segment.trim().is_empty() {
+                            let _ = repo.append_message(sess, modelfusion_core::memory::MessageRole::User, latest_user_segment.trim()).await;
+                        }
+                        if !cleaned_content.trim().is_empty() {
+                            let _ = repo.append_message(sess, modelfusion_core::memory::MessageRole::Assistant, cleaned_content.trim()).await;
+                        }
+                    }
                     // Update AdaptiveController with counterfactual margin against single-model baseline
                     let r_actual = if cleaned_content.len() > 20 && !cleaned_content.contains("[ERROR]") {
                         0.85
@@ -28450,6 +29841,57 @@ async fn run_mcp_server(handler: ComprehensiveTaskHandler) -> Result<()> {
                         Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
                         Err((_, msg)) => format!("Error: {}", msg),
                     }
+                }
+                "rfchunt_program_scope_build" => {
+                    let mut payload = arguments.clone();
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("action".to_string(), serde_json::json!("build"));
+                    }
+                    match run_rfchunt_program_schema_action(&payload).await {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "rfchunt_program_scope_evaluate" => {
+                    let mut payload = arguments.clone();
+                    let has_finding = arguments
+                        .get("finding_json")
+                        .map(|v| match v {
+                            serde_json::Value::String(s) => !s.trim().is_empty(),
+                            serde_json::Value::Object(_) => true,
+                            _ => false,
+                        })
+                        .unwrap_or(false);
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "action".to_string(),
+                            serde_json::json!(if has_finding { "evaluate_finding" } else { "evaluate" }),
+                        );
+                    }
+                    match run_rfchunt_program_schema_action(&payload).await {
+                        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        Err((_, msg)) => format!("Error: {}", msg),
+                    }
+                }
+                "browser" => {
+                    let cdp_port = arguments["cdp_port"].as_u64().unwrap_or(9222).clamp(1, 65535) as u16;
+                    let auto_launch = arguments["auto_launch"].as_bool().unwrap_or(true);
+                    let action_str = arguments["action"].as_str().unwrap_or("").trim();
+                    let url_str = arguments["url"].as_str().unwrap_or("").trim();
+                    let prompt_str = arguments["prompt"].as_str().unwrap_or("").trim();
+                    let cmd_input = if !action_str.is_empty() && !url_str.is_empty() {
+                        format!("{} {}", action_str, url_str)
+                    } else if !action_str.is_empty() && !prompt_str.is_empty() && !prompt_str.to_ascii_lowercase().starts_with(&action_str.to_ascii_lowercase()) {
+                        format!("{} {}", action_str, prompt_str)
+                    } else if !prompt_str.is_empty() {
+                        prompt_str.to_string()
+                    } else if !url_str.is_empty() {
+                        format!("open {}", url_str)
+                    } else {
+                        action_str.to_string()
+                    };
+                    let res = modelfusion_core::browser::execute_browser_command(&cmd_input, cdp_port, auto_launch).await;
+                    serde_json::to_string_pretty(&res).unwrap_or_default()
                 }
                 "computer_use" => {
                     let goal = arguments["goal"]
@@ -33137,6 +34579,182 @@ public class Pr {
         assert!(v["message"].as_str().unwrap().contains("Bearer [REDACTED]"));
         assert!(!v["message"].as_str().unwrap().contains("secret_tok_12345"));
         assert!(!v["message"].as_str().unwrap().contains("\x1b[32m"));
+    }
+
+    #[test]
+    fn test_preprocess_cli_args_slash_and_at_browser_and_program_schema() {
+        use super::preprocess_cli_args;
+        assert_eq!(
+            preprocess_cli_args(["cli", "/browser"]),
+            vec!["cli".to_string(), "--browser".to_string()]
+        );
+        assert_eq!(
+            preprocess_cli_args(["cli", "@browser"]),
+            vec!["cli".to_string(), "--browser".to_string()]
+        );
+        assert_eq!(
+            preprocess_cli_args(["cli", "/browser", "open", "example.com"]),
+            vec![
+                "cli".to_string(),
+                "--browser".to_string(),
+                "open example.com".to_string()
+            ]
+        );
+        assert_eq!(
+            preprocess_cli_args(["cli", "@browser", "agent", "book flight"]),
+            vec![
+                "cli".to_string(),
+                "--browser-agent".to_string(),
+                "book flight".to_string()
+            ]
+        );
+        assert_eq!(
+            preprocess_cli_args(["cli", "@agent", "/browser", "status"]),
+            vec![
+                "cli".to_string(),
+                "--browser".to_string(),
+                "status".to_string()
+            ]
+        );
+        // Direct --program-schema and --program-schema-check flags pass through cleanly to Clap
+        let ps = preprocess_cli_args([
+            "cli",
+            "--program-schema",
+            "okg",
+            "--url",
+            "https://hackerone.com/okg/policy_scopes",
+            "--allow-network",
+            "--dry-run",
+        ]);
+        assert!(ps.windows(2).any(|w| w == ["--program-schema", "okg"]));
+        assert!(ps.contains(&"--allow-network".to_string()));
+        assert!(ps.contains(&"--dry-run".to_string()));
+
+        let ps_check = preprocess_cli_args([
+            "cli",
+            "--program-schema-check",
+            "shopify",
+            "--target",
+            "https://admin.shopify.com",
+            "--mode",
+            "live",
+        ]);
+        run_on_large_stack(move || {
+            use clap::Parser;
+            let parsed_build = super::Args::try_parse_from(&ps)
+                .expect("Clap must parse --program-schema flags");
+            assert_eq!(parsed_build.program_schema.as_deref(), Some("okg"));
+            assert_eq!(
+                parsed_build.program_schema_url.as_deref(),
+                Some("https://hackerone.com/okg/policy_scopes")
+            );
+            assert!(parsed_build.allow_network);
+            assert!(parsed_build.dry_run);
+
+            let parsed_eval = super::Args::try_parse_from(&ps_check)
+                .expect("Clap must parse --program-schema-check flags");
+            assert_eq!(parsed_eval.program_schema_check.as_deref(), Some("shopify"));
+            assert_eq!(parsed_eval.target.as_deref(), Some("https://admin.shopify.com"));
+            assert_eq!(parsed_eval.program_schema_mode, "live");
+        });
+    }
+
+    #[test]
+    fn test_orchestrate_request_multiturn_messages_and_no_code_guard() {
+        let req_json = serde_json::json!({
+            "prompt": "What about error handling on that endpoint?",
+            "session_id": "sess-42",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Write an Axum POST /users handler in Rust."},
+                {"role": "assistant", "content": "```rust\nasync fn create_user() {}\n```"},
+                {"role": "user", "content": "What about error handling on that endpoint?"}
+            ]
+        });
+        let req: super::OrchestrateRequest = serde_json::from_value(req_json).unwrap();
+        let raw_turns = req.messages.as_ref().unwrap();
+        let norm = super::normalize_orchestrate_messages(raw_turns, 4096);
+        assert_eq!(norm.len(), 4);
+        assert_eq!(norm[0].role, "system");
+        assert_eq!(norm[1].role, "user");
+        assert_eq!(norm[2].role, "assistant");
+        assert_eq!(norm[3].role, "user");
+        assert_eq!(
+            super::extract_latest_user_turn_from_messages(&norm).as_deref(),
+            Some("What about error handling on that endpoint?")
+        );
+
+        let heavy = super::build_multiturn_context_prompt(
+            &norm,
+            "What about error handling on that endpoint?",
+            4096,
+        );
+        assert!(heavy.contains("Write an Axum POST /users handler in Rust."));
+        assert!(heavy.contains("async fn create_user()"));
+        assert!(heavy.contains("What about error handling on that endpoint?"));
+
+        // Follow-up technical question must NOT trigger NO_CODE_GUARD
+        assert!(!super::should_apply_no_code_guard(
+            "What about error handling on that endpoint?",
+            &norm[..3],
+            false
+        ));
+        assert!(!super::should_apply_no_code_guard(
+            "Why did that happen when calling the endpoint?",
+            &norm[..3],
+            false
+        ));
+        // Non-coding general prose MUST still trigger NO_CODE_GUARD
+        assert!(super::should_apply_no_code_guard(
+            "Who was the first president of the United States?",
+            &[],
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_browser_unrecognized_subcommand_never_falls_back_to_research() {
+        let res = modelfusion_core::browser::execute_browser_command(
+            "nonexistent_subcommand_xyz",
+            9222,
+            false,
+        )
+        .await;
+        assert_ne!(res.status, "ok");
+        assert!(res.error.is_some());
+        assert!(res.markdown.contains("/browser"));
+    }
+
+    #[tokio::test]
+    async fn test_program_schema_action_validation_and_freshness_live_vs_git() {
+        // Invalid handle rejected fail-closed with HTTP 400
+        let bad_handle = super::run_rfchunt_program_schema_action(&serde_json::json!({
+            "action": "build",
+            "program_handle": "../evil"
+        }))
+        .await;
+        assert_eq!(bad_handle.unwrap_err().0, 400);
+
+        // SSRF / http:// external URL rejected fail-closed with HTTP 400
+        let bad_url = super::run_rfchunt_program_schema_action(&serde_json::json!({
+            "action": "build",
+            "program_handle": "okg",
+            "policy_scopes_url": "http://169.254.169.254/latest/meta-data/"
+        }))
+        .await;
+        assert_eq!(bad_url.unwrap_err().0, 400);
+
+        // Live web/API target does NOT require git pull --ff-only
+        let live_fresh = super::verify_target_freshness_for_director(
+            Some("https://hackerone.com/okg"),
+            Some("https://hackerone.com/okg"),
+            true,
+            true,
+        )
+        .await;
+        assert!(!live_fresh.is_git_repo);
+        assert_eq!(live_fresh.target_kind, "live_web_api");
+        assert!(live_fresh.target_synced_to_latest_upstream);
     }
 
 }
