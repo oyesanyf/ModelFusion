@@ -522,6 +522,7 @@ def _cmd_program_schema_build(
         "schema_sha256": schema.schema_sha256,
         "schema_path": str(out_path) if persisted else None,
         "persisted": persisted,
+        "dry_run": dry_run,
         "schema": schema.to_dict(),
     }
     print(json.dumps(payload, indent=2, default=str))
@@ -579,13 +580,17 @@ def _cmd_program_schema_evaluate(
     synced_val = _parse_optional_bool(synced_raw)
 
     repo_path_str = _coalesce_str(ns.repo_path, stdin_data, "repo_path", "repoPath") or None
+    eff_target_repo = _coalesce_str(ns.target_repo, stdin_data, "target_repo", "targetRepo")
+    eff_target_url = _coalesce_str(ns.target_url, stdin_data, "target_url", "targetUrl")
+    eff_host = _coalesce_str(ns.host, stdin_data, "host")
+    eff_asset = _coalesce_str(ns.asset_identifier, stdin_data, "asset_identifier", "assetIdentifier", "asset")
     schema, check = enforce_program_schema_before_testing(
         handle,
-        target_repo=_coalesce_str(ns.target_repo, stdin_data, "target_repo", "targetRepo"),
+        target_repo=eff_target_repo,
         repo_path=repo_path_str,
-        target_url=_coalesce_str(ns.target_url, stdin_data, "target_url", "targetUrl"),
-        host=_coalesce_str(ns.host, stdin_data, "host"),
-        asset_identifier=_coalesce_str(ns.asset_identifier, stdin_data, "asset_identifier", "assetIdentifier", "asset"),
+        target_url=eff_target_url,
+        host=eff_host,
+        asset_identifier=eff_asset,
         mode=mode_val,
         target_synced_to_latest=synced_val,
         policy_text=_coalesce_str(ns.policy_text, stdin_data, "policy_text", "policyText"),
@@ -601,10 +606,33 @@ def _cmd_program_schema_evaluate(
         persist=not dry_run,
     )
     out_path = schema_cache_path(schema.program_handle, reports_dir=reports_dir)
+    check_dict = check.to_dict()
+    has_explicit_target = bool(eff_target_repo or repo_path_str or eff_target_url or eff_host or eff_asset)
+    if (
+        has_explicit_target
+        and check_dict.get("allowed") is True
+        and not out_path.is_file()
+        and not schema.in_scope_assets
+        and not schema.out_of_scope_assets
+        and not schema.vulnerability_rules
+        and list(schema.parsed_sources or []) == ["baseline_program_handle"]
+    ):
+        check_dict["allowed"] = False
+        check_dict["status"] = "missing_program_scope_schema"
+        check_dict["schema_parsed"] = False
+        check_dict["violated_rules"] = list(check_dict.get("violated_rules") or []) + [
+            "missing_program_scope_schema"
+        ]
+        check_dict["recommended_action"] = "parse_program_scope_schema_first"
+        check_dict["rationale"] = (
+            f"Fail-closed: no persisted or supplied ProgramScopeSchema exists for '{schema.program_handle}'. "
+            "Parse the program scope before testing."
+        )
     payload: Dict[str, Any] = {
         "ok": True,
         "action": "program-schema-evaluate",
-        **check.to_dict(),
+        **check_dict,
+        "dry_run": dry_run,
         "schema_path": str(out_path) if out_path.is_file() else None,
         "schema": schema.to_dict(),
     }
