@@ -28,6 +28,8 @@ pub const ALLOWED_RFCHUNT_SUBCOMMANDS: &[&str] = &[
     "rogue-ai-eval",
     "rogue-ai-replay",
     "rogue-ai-live-sim",
+    "bounty-money",
+    "train-bounty-ml",
 ];
 
 /// Normalizes a filesystem path to an absolute non-verbatim path (stripping Windows `\\?\` prefix)
@@ -3236,6 +3238,105 @@ pub fn build_cyberstrike_autoprovision_argv(
     Ok(argv)
 }
 
+/// Actions supported by `build_bounty_money_argv` (`scripts/rfchunt_bridge_cli.py`).
+/// Enforces strict Draft-Only HITL Law (zero auto-submit flags) and loopback-only CDP/proxy URLs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BountyMoneyCommandAction {
+    TrainMl {
+        dry_run: bool,
+        acdso_src_path: Option<String>,
+    },
+    MoneyTargets {
+        cash_only: bool,
+    },
+    TriageAndSave {
+        drafts_file: String,
+        save_local: bool,
+        push_portal: bool,
+        cdp_url: Option<String>,
+        cash_only: bool,
+        dry_run: bool,
+    },
+}
+
+/// Builds a fail-closed `shell=false` argv for `scripts/rfchunt_bridge_cli.py`
+/// (`bounty-ml-train` | `bounty-money-targets` | `bounty-money-triage`).
+pub fn build_bounty_money_argv(
+    modelfusion_root: &Path,
+    rfchunt_root: &Path,
+    action: &BountyMoneyCommandAction,
+) -> std::result::Result<Vec<String>, String> {
+    let (bridge_script, rf_clean) = validate_bridge_roots(modelfusion_root, rfchunt_root)?;
+    let mut argv = vec![bridge_script.to_string_lossy().into_owned()];
+    match action {
+        BountyMoneyCommandAction::TrainMl {
+            dry_run,
+            acdso_src_path,
+        } => {
+            argv.push("bounty-ml-train".to_string());
+            argv.push("--rfchunt-root".to_string());
+            argv.push(rf_clean);
+            argv.push("--json".to_string());
+            if let Some(sp) = acdso_src_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_sp = validate_safe_cli_path_or_value("acdso_src_path", sp)?;
+                argv.push("--acdso-src-path".to_string());
+                argv.push(valid_sp);
+            }
+            if *dry_run {
+                argv.push("--dry-run".to_string());
+            }
+        }
+        BountyMoneyCommandAction::MoneyTargets { cash_only } => {
+            argv.push("bounty-money-targets".to_string());
+            argv.push("--rfchunt-root".to_string());
+            argv.push(rf_clean);
+            argv.push("--json".to_string());
+            if *cash_only {
+                argv.push("--cash-only".to_string());
+            }
+        }
+        BountyMoneyCommandAction::TriageAndSave {
+            drafts_file,
+            save_local,
+            push_portal,
+            cdp_url,
+            cash_only,
+            dry_run,
+        } => {
+            let valid_df = validate_safe_cli_path_or_value("drafts_file", drafts_file)?;
+            argv.push("bounty-money-triage".to_string());
+            argv.push("--rfchunt-root".to_string());
+            argv.push(rf_clean);
+            argv.push("--json".to_string());
+            argv.push("--drafts-file".to_string());
+            argv.push(valid_df);
+            if *cash_only {
+                argv.push("--cash-only".to_string());
+            }
+            if *save_local {
+                argv.push("--save-local".to_string());
+            }
+            if *push_portal {
+                argv.push("--push-portal".to_string());
+            }
+            if let Some(cdp) = cdp_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !is_loopback_endpoint(cdp) {
+                    return Err(format!(
+                        "Refusing non-loopback cdp_url '{}': only 127.0.0.1, localhost, or [::1] permitted",
+                        cdp
+                    ));
+                }
+                argv.push("--cdp-url".to_string());
+                argv.push(cdp.to_string());
+            }
+            if *dry_run {
+                argv.push("--dry-run".to_string());
+            }
+        }
+    }
+    Ok(argv)
+}
+
 /// Builds a `tokio::process::Command` for `scripts/rfchunt_bridge_cli.py cyberstrike-provision`
 /// with `PYTHONPATH=<rfchunt_root>`, `Stdio::null()`, `CREATE_NO_WINDOW`, and `kill_on_drop(true)`.
 pub fn build_cyberstrike_autoprovision_command(
@@ -4238,5 +4339,69 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
         assert_eq!(read_back["version"], 2);
         let _ = std::fs::remove_dir_all(&tmp_reports);
+    }
+
+    #[test]
+    fn test_bounty_money_and_ml_argv_builders() {
+        assert!(ALLOWED_RFCHUNT_SUBCOMMANDS.contains(&"bounty-money"));
+        assert!(ALLOWED_RFCHUNT_SUBCOMMANDS.contains(&"train-bounty-ml"));
+
+        let mf_root = resolve_modelfusion_root();
+        let rf_root = Path::new(r"d:\harfile\ModelFusion\mcp\rfchunt");
+
+        let train_argv = build_bounty_money_argv(
+            &mf_root,
+            rf_root,
+            &BountyMoneyCommandAction::TrainMl {
+                dry_run: true,
+                acdso_src_path: Some(r"d:\harfile\acdso\src".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(train_argv[1], "bounty-ml-train");
+        assert!(train_argv.contains(&"--dry-run".to_string()));
+        assert!(train_argv.windows(2).any(|w| w == ["--acdso-src-path", r"d:\harfile\acdso\src"]));
+
+        let targets_argv = build_bounty_money_argv(
+            &mf_root,
+            rf_root,
+            &BountyMoneyCommandAction::MoneyTargets { cash_only: true },
+        )
+        .unwrap();
+        assert_eq!(targets_argv[1], "bounty-money-targets");
+        assert!(targets_argv.contains(&"--cash-only".to_string()));
+
+        let triage_argv = build_bounty_money_argv(
+            &mf_root,
+            rf_root,
+            &BountyMoneyCommandAction::TriageAndSave {
+                drafts_file: "drafts.json".to_string(),
+                save_local: true,
+                push_portal: true,
+                cdp_url: Some("http://127.0.0.1:9222".to_string()),
+                cash_only: true,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(triage_argv[1], "bounty-money-triage");
+        assert!(triage_argv.contains(&"--save-local".to_string()));
+        assert!(triage_argv.contains(&"--push-portal".to_string()));
+        assert!(!triage_argv.iter().any(|a| a.contains("auto-submit") || a.contains("confirm-submit")));
+
+        // Fail-closed on non-loopback CDP URL
+        let bad_cdp = build_bounty_money_argv(
+            &mf_root,
+            rf_root,
+            &BountyMoneyCommandAction::TriageAndSave {
+                drafts_file: "drafts.json".to_string(),
+                save_local: false,
+                push_portal: true,
+                cdp_url: Some("http://169.254.169.254:9222".to_string()),
+                cash_only: true,
+                dry_run: true,
+            },
+        );
+        assert!(bad_cdp.is_err());
     }
 }
