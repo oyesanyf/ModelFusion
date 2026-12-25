@@ -15,6 +15,9 @@ Subcommands:
   - program-schema-evaluate-finding
   - cyberstrike-provision
   - draft-gate-verify
+  - bounty-ml-train
+  - bounty-money-targets
+  - bounty-money-triage
 
 Invariants:
   - Explicit UTF-8 everywhere (`encoding="utf-8"`).
@@ -834,6 +837,84 @@ def _cmd_draft_gate_verify(
     return 0
 
 
+def _cmd_bounty_ml_train(
+    ns: argparse.Namespace,
+    rfchunt_root: Path,
+    stdin_data: Mapping[str, Any],
+) -> int:
+    from engine.acdso_bounty_ml import train_and_save_bounty_ml_model
+
+    dry_run = bool(ns.dry_run if ns.dry_run is not None else stdin_data.get("dry_run", False))
+    acdso_src = _coalesce_str(ns.acdso_src_path, stdin_data, "acdso_src_path", "acdsoSrcPath")
+    rl_state = _coalesce_str(ns.rl_state_path, stdin_data, "rl_state_path", "rlStatePath")
+    res = train_and_save_bounty_ml_model(
+        rl_state_path=rl_state or None,
+        acdso_src_path=acdso_src or None,
+        dry_run=dry_run,
+        run_benchmark=True,
+    )
+    payload = {"ok": True, "action": "bounty-ml-train", **res}
+    print(json.dumps(payload, indent=2, default=str))
+    return 0
+
+
+def _cmd_bounty_money_targets(
+    ns: argparse.Namespace,
+    rfchunt_root: Path,
+    stdin_data: Mapping[str, Any],
+) -> int:
+    from engine.bounty_money_engine import select_paid_cash_targets
+
+    cash_only = bool(ns.cash_only if ns.cash_only is not None else stdin_data.get("cash_only", True))
+    rl_state = _coalesce_str(ns.rl_state_path, stdin_data, "rl_state_path", "rlStatePath")
+    res = select_paid_cash_targets(rl_state_path=rl_state or None, cash_only=cash_only)
+    payload = {"ok": True, "action": "bounty-money-targets", **res}
+    print(json.dumps(payload, indent=2, default=str))
+    return 0
+
+
+def _cmd_bounty_money_triage(
+    ns: argparse.Namespace,
+    rfchunt_root: Path,
+    stdin_data: Mapping[str, Any],
+) -> int:
+    from engine.bounty_money_engine import BountyMoneyEngine
+
+    drafts_file = _coalesce_str(ns.drafts_file, stdin_data, "drafts_file", "draftsFile")
+    drafts_list: List[Dict[str, Any]] = []
+    if drafts_file:
+        p = Path(drafts_file).expanduser().resolve()
+        loaded = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(loaded, list):
+            drafts_list = [d for d in loaded if isinstance(d, dict)]
+        elif isinstance(loaded, dict) and isinstance(loaded.get("drafts"), list):
+            drafts_list = [d for d in loaded["drafts"] if isinstance(d, dict)]
+    elif isinstance(stdin_data.get("drafts"), list):
+        drafts_list = [d for d in stdin_data["drafts"] if isinstance(d, dict)]
+
+    dry_run = bool(ns.dry_run if ns.dry_run is not None else stdin_data.get("dry_run", False))
+    save_local = bool(ns.save_local if ns.save_local is not None else stdin_data.get("save_local", False))
+    push_portal = bool(ns.push_portal if ns.push_portal is not None else stdin_data.get("push_portal", False))
+    cash_only = bool(ns.cash_only if ns.cash_only is not None else stdin_data.get("cash_only", True))
+    cdp_url = _coalesce_str(ns.cdp_url, stdin_data, "cdp_url", "cdpUrl") or "http://127.0.0.1:9222"
+    reports_dir_str = _coalesce_str(ns.reports_dir, stdin_data, "reports_dir", "reportsDir")
+    reports_dir = _resolve_reports_dir(reports_dir_str, rfchunt_root) if reports_dir_str else (rfchunt_root / "reports").resolve()
+
+    eng = BountyMoneyEngine(reports_dir=reports_dir, cash_only=cash_only)
+    res = eng.process_candidates_save_and_push(
+        drafts_list,
+        save_local=save_local,
+        push_portal_drafts=push_portal,
+        cdp_url=cdp_url,
+        dry_run=dry_run,
+        auto_submit=False,
+        confirm_submit=False,
+    )
+    payload = {"ok": True, "action": "bounty-money-triage", **res}
+    print(json.dumps(payload, indent=2, default=str))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -936,6 +1017,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_dg.add_argument("--reports-dir", default=None, help="Reports directory for discovered email rules.")
     p_dg.add_argument("--timeout", type=float, default=None, help="Lean 4 kernel subprocess timeout in seconds.")
 
+    p_ml = sub.add_parser(
+        "bounty-ml-train",
+        parents=[common],
+        help="Train & benchmark the 4-head ACDSO Bounty ML Ensemble on real HackerOne history.",
+    )
+    p_ml.add_argument("--rl-state-path", default=None, help="Optional path to gmail_h1_rl_state.json.")
+    p_ml.add_argument("--acdso-src-path", default=None, help="Optional path to d:\\harfile\\acdso\\src.")
+    p_ml.add_argument("--dry-run", action="store_true", default=None, help="Train & benchmark without writing model artifacts.")
+
+    p_mt = sub.add_parser(
+        "bounty-money-targets",
+        parents=[common],
+        help="Rank unlocked paid cash BBP & private invite programs, blocking active testing freezes and VDPs.",
+    )
+    p_mt.add_argument("--rl-state-path", default=None, help="Optional path to gmail_h1_rl_state.json.")
+    p_mt.add_argument("--cash-only", action="store_true", default=None, help="Exclude non-paying VDPs (default: true).")
+
+    p_tr = sub.add_parser(
+        "bounty-money-triage",
+        parents=[common],
+        help="Losslessly triage drafts with ACDSO ML + Lean 4 + ProgramScopeSchema and optionally save locally / push portal drafts (Draft-Only HITL).",
+    )
+    p_tr.add_argument("--drafts-file", default=None, help="Path to JSON array or {drafts: [...]} file.")
+    p_tr.add_argument("--reports-dir", default=None, help="Reports output directory.")
+    p_tr.add_argument("--cdp-url", default=None, help="Loopback Chrome DevTools URL (default: http://127.0.0.1:9222).")
+    p_tr.add_argument("--cash-only", action="store_true", default=None, help="Exclude non-paying VDPs.")
+    p_tr.add_argument("--save-local", action="store_true", default=None, help="Save verified Tier A drafts atomically locally.")
+    p_tr.add_argument("--push-portal", action="store_true", default=None, help="Push verified drafts to HackerOne Web Portal Drafts (Draft-Only HITL).")
+    p_tr.add_argument("--dry-run", action="store_true", default=None, help="Dry-run without disk or browser side effects.")
+
     return parser
 
 
@@ -974,6 +1085,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _cmd_cyberstrike_provision(ns, rfchunt_root, stdin_data)
         if ns.subcommand == "draft-gate-verify":
             return _cmd_draft_gate_verify(ns, rfchunt_root, stdin_data)
+        if ns.subcommand == "bounty-ml-train":
+            return _cmd_bounty_ml_train(ns, rfchunt_root, stdin_data)
+        if ns.subcommand == "bounty-money-targets":
+            return _cmd_bounty_money_targets(ns, rfchunt_root, stdin_data)
+        if ns.subcommand == "bounty-money-triage":
+            return _cmd_bounty_money_triage(ns, rfchunt_root, stdin_data)
         raise ValueError(f"Unsupported subcommand: {ns.subcommand}")
     except Exception as exc:
         err_payload = {
