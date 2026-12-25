@@ -231,6 +231,7 @@ class TestRfchuntBridgeCliEndToEnd(unittest.TestCase):
             self.assertTrue(built["ok"])
             self.assertEqual(built["program_handle"], "shopify")
             self.assertTrue(built["persisted"])
+            self.assertFalse(built["dry_run"])
             self.assertEqual(len(built["schema_sha256"]), 64)
             self.assertTrue(Path(built["schema_path"]).is_file())
             self.assertEqual(built["schema"]["program_name"], "Shopify Bug Bounty")
@@ -245,6 +246,7 @@ class TestRfchuntBridgeCliEndToEnd(unittest.TestCase):
             )
             self.assertEqual(rc_re, 0, f"stderr={stderr_re}\nres={reloaded}")
             self.assertFalse(reloaded["persisted"])
+            self.assertTrue(reloaded["dry_run"])
             self.assertEqual(reloaded["schema_sha256"], built["schema_sha256"])
             self.assertEqual(reloaded["schema"]["program_name"], "Shopify Bug Bounty")
             self.assertTrue(reloaded["schema"]["testing_constraints"]["ai_disclosure_required"])
@@ -389,7 +391,23 @@ class TestRfchuntBridgeCliEndToEnd(unittest.TestCase):
             self.assertEqual(rc_frz, 0)
             self.assertFalse(ev_frz["allowed"])
 
-            # 3. Fail-closed invalid handle (leading hyphen, traversal) and SSRF URLs
+            # 3. Unparsed program handle with explicit target fails closed
+            rc_unp, ev_unp, _ = _run_bridge(
+                "program-schema-evaluate",
+                self.rfchunt_root,
+                extra_args=[
+                    "--handle", "unparsed_program_zzz_999",
+                    "--target-url", "https://example.com/api",
+                    "--reports-dir", reports_dir,
+                    "--dry-run",
+                ],
+            )
+            self.assertEqual(rc_unp, 0)
+            self.assertFalse(ev_unp["allowed"])
+            self.assertFalse(ev_unp["schema_parsed"])
+            self.assertIn("missing_program_scope_schema", ev_unp["violated_rules"])
+
+            # 4. Fail-closed invalid handle (leading hyphen, traversal) and SSRF URLs
             rc_bad_h, res_bad_h, _ = _run_bridge(
                 "program-schema-build",
                 self.rfchunt_root,
