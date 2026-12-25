@@ -205,6 +205,9 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'runHackerOneApiActionAsync' in content
         and 'runPackagePocArchiveAsync' in content
         and 'runSavePortalDraftsAsync' in content
+        and 'runInspectScopeSchemaCommandAsync' in content
+        and 'inspect-scope' in content
+        and 'scope-schema' in content
         and 'save-portal-drafts' in content
         and 'sync-drafts' in content
         and 'includeVdp' in content
@@ -622,6 +625,21 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  return {{ metadata: {{ command: cmd || \"rfchunt-ensemble\", status: res.status }} }};\n"
         f"                }}\n"
         f"                if (\n"
+        f"                  cmd === \"inspect-scope\" ||\n"
+        f"                  cmd === \"scope-schema\" ||\n"
+        f"                  (participantRole === \"hackerone\" && /^\\/?(?:inspect-scope|scope-schema)\\b/i.test(prompt)) ||\n"
+        f"                  (participantRole === \"rfchunt\" && /^\\/?(?:inspect-scope|scope-schema)\\b/i.test(prompt))\n"
+        f"                ) {{\n"
+        f"                  stream.progress(\"Parsing & inspecting ProgramScopeSchema (policy_scopes, conditional chains, deprecated assets, freeze status)...\");\n"
+        f"                  const res = await _bridge.runInspectScopeSchemaCommandAsync({{\n"
+        f"                    command: cmd,\n"
+        f"                    prompt,\n"
+        f"                    goal: prompt,\n"
+        f"                  }});\n"
+        f"                  stream.markdown(res.markdown);\n"
+        f"                  return {{ metadata: {{ command: cmd || \"inspect-scope\", status: res.status, schema_sha256: res.schema_sha256 || \"\" }} }};\n"
+        f"                }}\n"
+        f"                if (\n"
         f"                  participantRole === \"hackerone\" ||\n"
         f"                  [\"inspect_scope\", \"check_inbox\", \"stage_draft\", \"computer-use\", \"hackerone\", \"hackerone-interactive\"].includes(cmd) ||\n"
         f"                  /\\b(?:hackerone|inspect_scope|check_inbox|stage_draft)\\b/i.test(prompt)\n"
@@ -651,6 +669,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  \"- \\`@rfchunt /autoprovision\\` — Provision RFCHunt security scanners & isolated Cisco MCP/Skill auditors\",\n"
         f"                  \"- \\`@rfchunt /rfchunt-all\\` / \\`@rfchunt /rfchunt-ensemble\\` — Run \\`rfc_hunt_swarm.py --all --ensemble --proxy\\`\",\n"
         f"                  \"- \\`@rfchunt /check_inbox\\` · \\`@rfchunt /inspect_scope\\` · \\`@rfchunt /stage_draft\\` — Live CDP HackerOne HITL workflows\",\n"
+        f"                  \"- \\`@hackerone /inspect-scope\\` · \\`@hackerone /scope-schema\\` — Parse & inspect ProgramScopeSchema rules, freezes, and SHA-256\",\n"
         f"                  \"- \\`@hackerone /save-portal-drafts\\` · \\`@director /sync-drafts\\` — Save verified drafts to HackerOne More -> Draft (Draft-Only HITL)\",\n"
         f"                ].join(\"\\n\"));\n"
         f"                return {{ metadata: {{ command: cmd || \"status\", status: \"ok\" }} }};\n"
@@ -892,6 +911,8 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
 
     h1_commands = [
         {"name": "inspect_scope", "description": "Inspect HackerOne program scope, max severities, and rules of engagement"},
+        {"name": "inspect-scope", "description": "Parse & inspect ProgramScopeSchema (policy_scopes, external criteria, conditional chains, deprecated assets, freeze status, SHA-256)"},
+        {"name": "scope-schema", "description": "Alias for /inspect-scope — build or inspect persisted ProgramScopeSchema rules"},
         {"name": "check_inbox", "description": "Triage HackerOne inbox report statuses with HITL controls"},
         {"name": "stage_draft", "description": "Validate RFCHunt staged draft JSON and populate HackerOne draft fields (HITL safe)"},
         {"name": "computer-use", "description": "Run ModelFusion UI-TARS Computer Use for interactive HackerOne workflows"},
@@ -955,10 +976,10 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @raptor, @formal, @hackerone, @agent, @vscode, @terminal)"},
         {"name": "hunt247", "description": "Show @hunt247 24/7 autonomous hunter commands, flags, CDP :9222 reuse, and log tips"},
         {"name": "director", "description": "Show @director 7-stage Threat Hunt Director commands, local_only=true note, and log tips"},
-        {"name": "rfchunt", "description": "Show @rfchunt 17 security scanner commands (incl. /cyberstrike, /leangate) and CLI/ensemble flags"},
+        {"name": "rfchunt", "description": "Show @rfchunt 19 security scanner commands (incl. /inspect-scope, /scope-schema, /cyberstrike, /leangate) and CLI/ensemble flags"},
         {"name": "raptor", "description": "Show @raptor 16 RAPTOR audit commands, auto-routing, and --authorized/--no-exploits safety notes"},
         {"name": "formal", "description": "Show @formal 14 multi-prover formal verification, diff-fuzzer, and Signal Shield commands"},
-        {"name": "hackerone", "description": "Show @hackerone 17 HackerOne HITL workflow commands, /cyberstrike, /leangate, /api, /package-poc, and /save-portal-drafts"},
+        {"name": "hackerone", "description": "Show @hackerone 19 HackerOne HITL workflow commands, /inspect-scope, /scope-schema, /cyberstrike, /leangate, /api, /package-poc, and /save-portal-drafts"},
         {"name": "agent", "description": "Show @agent Computer Use, UI-TARS, Exam Solver, Decision Engine, and update slash commands"},
         {"name": "cli", "description": "Show Master CLI binaries (cli.exe/cliide.exe/clibrowser.exe/climcp.exe), flags, and WDSI commands"},
         {"name": "shortcuts", "description": "Cheat sheet of common HugOS IDE & bug bounty workflows"},
@@ -1090,6 +1111,8 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
         {"name": "cyberstrike", "description": "Run defensive read-only CyberStrikeAI auditor or inspect full-clone status (zero C2/webshell)"},
         {"name": "leangate", "description": "Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle"},
+        {"name": "inspect-scope", "description": "Parse & inspect HackerOne ProgramScopeSchema rules, freezes, and schema SHA-256"},
+        {"name": "scope-schema", "description": "Alias for /inspect-scope — build or inspect persisted ProgramScopeSchema rules"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
     for p in participants:

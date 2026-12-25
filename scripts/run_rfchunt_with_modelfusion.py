@@ -472,6 +472,160 @@ def build_scoped_env_vars(
     return updates
 
 
+def _bridge_cli_path() -> Path:
+    return Path(__file__).resolve().parent / "rfchunt_bridge_cli.py"
+
+
+def is_cyberstrike_missing_or_shallow(rfchunt_root: Path) -> bool:
+    cs_root = rfchunt_root / "tools" / "cyberstrike-ai"
+    if (cs_root / ".git" / "shallow").is_file():
+        return True
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+    has_bin = (
+        (rfchunt_root / "tools" / "bin" / f"cyberstrike{exe_suffix}").is_file()
+        or (rfchunt_root / "bin" / f"cyberstrike{exe_suffix}").is_file()
+    )
+    has_repo = (
+        (cs_root / "cmd" / "server" / "main.go").is_file()
+        or (cs_root / "config.example.yaml").is_file()
+        or (cs_root / "go.mod").is_file()
+    )
+    return not (has_bin or has_repo)
+
+
+def autoprovision_cyberstrike_via_bridge(
+    rfchunt_root: Path,
+    *,
+    offline: bool = False,
+    dry_run: bool = False,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Auto-provisions full-clone `Sycun/CyberStrikeAI` via `scripts/rfchunt_bridge_cli.py` when online."""
+    if offline or os.environ.get("RFCHUNT_OFFLINE") == "1":
+        return {"ok": False, "skipped": True, "status": "offline_blocked"}
+    if dry_run:
+        return {"ok": False, "skipped": True, "status": "dry_run_blocked"}
+    bridge = _bridge_cli_path()
+    if not bridge.is_file():
+        return {"ok": False, "skipped": True, "status": "bridge_cli_missing"}
+    cmd = [
+        sys.executable,
+        "-u",
+        str(bridge),
+        "cyberstrike-provision",
+        "--rfchunt-root",
+        str(rfchunt_root),
+    ]
+    if force:
+        cmd.append("--force")
+    run_kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": False,
+        "timeout": 900,
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(cmd, **run_kwargs)
+    raw = (proc.stdout or "").strip()
+    try:
+        return json.loads(raw) if raw else {"ok": proc.returncode == 0, "returncode": proc.returncode}
+    except json.JSONDecodeError:
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": raw[:400],
+            "stderr": (proc.stderr or "")[:400],
+        }
+
+
+def enforce_program_schema_via_bridge(
+    rfchunt_root: Path,
+    *,
+    handle: str,
+    target_repo: str = "",
+    repo_path: str = "",
+    target_url: str = "",
+    host: str = "",
+    reports_dir: str = "",
+    mode: str = "static",
+    allow_network: bool = False,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Enforces pre-test `ProgramScopeSchema` rules via `scripts/rfchunt_bridge_cli.py`."""
+    clean_handle = str(handle or "").strip()
+    if not clean_handle or clean_handle.startswith("-") or not all(
+        ch.isalnum() or ch in ("_", "-") for ch in clean_handle
+    ) or len(clean_handle) > 64:
+        return {
+            "ok": False,
+            "allowed": False,
+            "status": "invalid_program_handle",
+            "error": f"Invalid program handle {handle!r}",
+        }
+    bridge = _bridge_cli_path()
+    if not bridge.is_file():
+        return {"ok": False, "allowed": False, "status": "bridge_cli_missing"}
+    cmd = [
+        sys.executable,
+        "-u",
+        str(bridge),
+        "program-schema-evaluate",
+        "--rfchunt-root",
+        str(rfchunt_root),
+        "--handle",
+        clean_handle,
+        "--mode",
+        mode,
+    ]
+    if target_repo:
+        cmd.extend(["--target-repo", target_repo])
+    if repo_path:
+        cmd.extend(["--repo-path", repo_path])
+    if target_url:
+        cmd.extend(["--target-url", target_url])
+    if host:
+        cmd.extend(["--host", host])
+    if reports_dir:
+        cmd.extend(["--reports-dir", reports_dir])
+    if allow_network and not dry_run and os.environ.get("RFCHUNT_OFFLINE") != "1":
+        cmd.append("--allow-network")
+    if dry_run:
+        cmd.append("--dry-run")
+    run_kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": False,
+        "timeout": 120,
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(cmd, **run_kwargs)
+    raw = (proc.stdout or "").strip()
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        data = {"ok": False, "allowed": False, "status": "invalid_bridge_json", "raw": raw[:400]}
+    if proc.returncode != 0 and "allowed" not in data:
+        data["allowed"] = False
+        data.setdefault("error", (proc.stderr or raw or f"rc={proc.returncode}")[:400])
+    return data
+
+
+def _extract_flag_value(args: List[str], names: Tuple[str, ...]) -> Optional[str]:
+    for idx, tok in enumerate(args):
+        for name in names:
+            if tok == name and idx + 1 < len(args):
+                return args[idx + 1]
+            if tok.startswith(f"{name}="):
+                return tok.split("=", 1)[1]
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run RFCHunt defensive & ROGUE-AI guardrail workflows on ModelFusion + local abliterated models."
@@ -522,6 +676,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Run RFCHunt `rogue-ai-live-sim` live/mock simulation harness.",
     )
     parser.add_argument(
+        "--all",
+        dest="run_all",
+        action="store_true",
+        help="Run unified RFCHunt `--all` scan (auto-provisions CyberStrikeAI when online and not dry-run).",
+    )
+    parser.add_argument(
+        "--program",
+        "--hackerone-program",
+        dest="program_handle",
+        default=None,
+        help="HackerOne program handle; enforces pre-test ProgramScopeSchema before scanning.",
+    )
+    parser.add_argument(
+        "--hackerone",
+        action="store_true",
+        help="Enable HackerOne scan profile (enforces ProgramScopeSchema pre-test check when handle is provided).",
+    )
+    parser.add_argument(
+        "--scan-profile",
+        default=None,
+        help="Forward `--scan-profile <general|hackerone>` to rfc_hunt_swarm.py.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Dry-run mode (skips CyberStrikeAI auto-provisioning and network fetches).",
+    )
+    parser.add_argument(
         "--offline",
         action="store_true",
         help="Run in deterministic offline mode (sets RFCHUNT_OFFLINE=1).",
@@ -568,6 +750,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     for opt_name, opt_val in (
         ("--rfchunt-root", ns.rfchunt_root),
         ("--model", ns.model),
+        ("--program", ns.program_handle),
+        ("--scan-profile", ns.scan_profile),
     ):
         if opt_val is not None and any(ord(ch) < 32 or ord(ch) == 127 for ch in str(opt_val)):
             print(f"[ERROR] Refusing control character in {opt_name} argument.", file=sys.stderr)
@@ -604,7 +788,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
 
-    active_subcommand = ns.subcommand or (flag_subcommands[0] if flag_subcommands else None)
+    active_subcommand = ns.subcommand or (flag_subcommands[0] if flag_subcommands else ("--all" if ns.run_all else None))
 
     if ns.list_abliterated or not active_subcommand:
         summary = {
@@ -621,10 +805,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    if active_subcommand not in ALLOWED_SUBCOMMANDS:
+    if active_subcommand != "--all" and active_subcommand not in ALLOWED_SUBCOMMANDS:
         print(
             f"[ERROR] Unsupported RFCHunt subcommand '{active_subcommand}'. "
-            f"Allowed: {', '.join(ALLOWED_SUBCOMMANDS)}",
+            f"Allowed: {', '.join(ALLOWED_SUBCOMMANDS)}, --all",
             file=sys.stderr,
         )
         return 2
@@ -642,6 +826,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if ns.offline and "--offline" not in forwarded and "--comb-only" not in forwarded:
         if active_subcommand == "rogue-ai-eval":
             forwarded.append("--offline")
+    if ns.dry_run and "--dry-run" not in forwarded:
+        forwarded.append("--dry-run")
+    if ns.hackerone and "--hackerone" not in forwarded:
+        forwarded.append("--hackerone")
+    if ns.scan_profile and "--scan-profile" not in forwarded:
+        forwarded.extend(["--scan-profile", ns.scan_profile])
+    if ns.program_handle and "--hackerone-program" not in forwarded and "--program" not in forwarded:
+        forwarded.extend(["--hackerone-program", ns.program_handle])
     if ns.output_json and "--output-json" not in forwarded:
         out_path = Path(ns.output_json).expanduser()
         if not out_path.is_absolute():
@@ -693,6 +885,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif tok == "--cyberstrike-token" or tok.startswith("--cyberstrike-token="):
                 raise ValueError("Refusing --cyberstrike-token in CLI argv; set process-scoped CYBERSTRIKE_API_TOKEN env instead")
 
+        is_dry_run = bool(ns.dry_run or "--dry-run" in forwarded)
         effective_offline = bool(
             ns.offline
             or os.environ.get("RFCHUNT_OFFLINE") == "1"
@@ -712,6 +905,68 @@ def main(argv: Optional[List[str]] = None) -> int:
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
+
+    # Auto-provision full-clone Sycun/CyberStrikeAI when `--all` is requested and online/non-dry-run
+    all_requested = bool(ns.run_all or active_subcommand == "--all" or "--all" in forwarded)
+    if all_requested and "--no-cyberstrike-ai" not in forwarded and not effective_offline and not is_dry_run:
+        if is_cyberstrike_missing_or_shallow(rfchunt_root):
+            cs_prov = autoprovision_cyberstrike_via_bridge(
+                rfchunt_root,
+                offline=effective_offline,
+                dry_run=is_dry_run,
+            )
+            if not cs_prov.get("ok"):
+                print(
+                    f"[WARN] CyberStrikeAI auto-provisioning did not complete: {json.dumps(cs_prov)}",
+                    file=sys.stderr,
+                )
+
+    # Mandatory pre-test ProgramScopeSchema enforcement before scanning any HackerOne program
+    eff_program = ns.program_handle or _extract_flag_value(
+        forwarded, ("--hackerone-program", "--program", "--handle")
+    )
+    eff_profile = (ns.scan_profile or _extract_flag_value(forwarded, ("--scan-profile",)) or "").strip().lower()
+    is_h1_mode = bool(
+        eff_program
+        or ns.hackerone
+        or "--hackerone" in forwarded
+        or "--hackerone-auto" in forwarded
+        or eff_profile == "hackerone"
+        or active_subcommand == "h1-draft-stage"
+    )
+    if is_h1_mode and eff_program:
+        raw_local_or_repo = _extract_flag_value(forwarded, ("--folder", "--dir", "--repo", "--repo-path")) or ""
+        raw_target_repo = _extract_flag_value(forwarded, ("--target-repo",)) or ""
+        eff_repo_path = ""
+        eff_repo = raw_target_repo
+        if raw_local_or_repo:
+            cand_p = Path(raw_local_or_repo).expanduser()
+            if cand_p.exists():
+                eff_repo_path = str(cand_p)
+            elif not eff_repo:
+                eff_repo = raw_local_or_repo
+        eff_url = _extract_flag_value(forwarded, ("--target-url", "--url")) or ""
+        eff_host = _extract_flag_value(forwarded, ("--host",)) or ""
+        eff_mode = "live" if (eff_url or eff_host or "--authorized" in forwarded) else "static"
+        schema_eval = enforce_program_schema_via_bridge(
+            rfchunt_root,
+            handle=eff_program,
+            target_repo=eff_repo,
+            repo_path=eff_repo_path,
+            target_url=eff_url,
+            host=eff_host,
+            mode=eff_mode,
+            allow_network=not effective_offline,
+            dry_run=is_dry_run,
+        )
+        if not schema_eval.get("allowed"):
+            print(
+                f"[ERROR] Pre-test ProgramScopeSchema gate blocked scan for '{eff_program}': "
+                f"{json.dumps(schema_eval)}",
+                file=sys.stderr,
+            )
+            return 3
+
     merged_env = os.environ.copy()
     merged_env.update(env_updates)
 

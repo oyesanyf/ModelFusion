@@ -154,8 +154,38 @@ function resolvePythonExecutable(rfchuntRoot) {
   }
   const venvPy = path.join(rfchuntRoot, '.venv', 'Scripts', 'python.exe');
   if (fs.existsSync(venvPy)) return venvPy;
+  const localApp = (process.env.LOCALAPPDATA && process.env.LOCALAPPDATA.trim()) || path.join(os.homedir(), 'AppData', 'Local');
+  const corePy = path.join(localApp, 'Python', 'pythoncore-3.14-64', 'python.exe');
+  if (fs.existsSync(corePy)) return corePy;
   if (fs.existsSync('C:\\Python314\\python.exe')) return 'C:\\Python314\\python.exe';
   return 'python';
+}
+
+function resolveBridgeCliScript(explicitRoot = null, options = {}) {
+  const optPath = options && (options.bridgeCliPath || options.bridge_cli_path);
+  if (optPath && String(optPath).trim()) {
+    return path.resolve(String(optPath).trim());
+  }
+  const rfchuntRoot = resolveRfcHuntRoot(explicitRoot || (options && options.rfchuntRoot));
+  const exeDir = process.execPath ? path.dirname(process.execPath) : '';
+  const candidates = [
+    path.resolve(__dirname, '..', 'scripts', 'rfchunt_bridge_cli.py'),
+    path.resolve(__dirname, '..', '..', '..', '..', '..', 'scripts', 'rfchunt_bridge_cli.py'),
+    path.resolve(rfchuntRoot, '..', '..', 'scripts', 'rfchunt_bridge_cli.py'),
+    path.join(process.cwd(), 'scripts', 'rfchunt_bridge_cli.py'),
+    ...(exeDir ? [
+      path.join(exeDir, 'scripts', 'rfchunt_bridge_cli.py'),
+      path.join(exeDir, 'resources', 'app', 'scripts', 'rfchunt_bridge_cli.py'),
+    ] : []),
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch (_) {}
+  }
+  return candidates[0];
 }
 
 function isTempOrPytestArtifactPath(rawPath, opts = {}) {
@@ -2611,7 +2641,86 @@ function runRfcHuntAllEnsembleProxy(options = {}) {
   return result;
 }
 
+async function ensureCyberStrikeProvisionedIfNeededAsync(rfchuntRoot, options = {}) {
+  const root = resolveRfcHuntRoot(rfchuntRoot || options.rfchuntRoot);
+  const enableCs = (
+    options.noCyberStrikeAi !== true &&
+    options.enableCyberStrikeAi !== false &&
+    options.enable_cyberstrike_ai !== false
+  );
+  const dryRun = Boolean(options.dryRun || options.dry_run);
+  const isOffline = isOfflineEnvironment();
+  const installBefore = inspectCyberStrikeInstallation(root);
+  const needsProvision = !installBefore.installed || Boolean(installBefore.is_shallow_clone);
+
+  if (!enableCs) {
+    return { attempted: false, reason: 'disabled', installation: installBefore };
+  }
+  if (!needsProvision) {
+    return { attempted: false, reason: 'already_installed_full_clone', installation: installBefore };
+  }
+  if (isOffline || dryRun) {
+    return {
+      attempted: false,
+      reason: isOffline ? 'offline_skipped' : 'dry_run_skipped',
+      installation: installBefore,
+    };
+  }
+
+  const lockHandle = acquireAutoProvisionLock(root, 'cyberstrike_provision');
+  if (!lockHandle.acquired) {
+    return {
+      attempted: false,
+      reason: 'autoprovision_lock_active',
+      holder: lockHandle.holder,
+      installation: installBefore,
+    };
+  }
+  releaseAutoProvisionLock(lockHandle);
+
+  const router = getBridgeLogRouter();
+  if (router) {
+    router.info('provision', 'cyberstrike', `Auto-provisioning full-clone CyberStrikeAI under ${root} (shallow=${installBefore.is_shallow_clone}, installed=${installBefore.installed})`);
+  }
+
+  try {
+    const provRes = await runBridgeCliJsonAsync(
+      'cyberstrike-provision',
+      {
+        rfchunt_root: root,
+        force: Boolean(installBefore.is_shallow_clone || options.force),
+      },
+      {
+        rfchuntRoot: root,
+        pythonExecutable: options.pythonExecutable,
+        bridgeCliPath: options.bridgeCliPath || options.bridge_cli_path,
+        timeoutMs: Number(options.provisionTimeoutMs || 300000),
+        logChannel: 'provision',
+        logLabel: 'cyberstrike-provision',
+        invokeBridgeCliOverride: options.invokeBridgeCliOverride,
+        extraArgs: installBefore.is_shallow_clone || options.force ? ['--force'] : [],
+      }
+    );
+    const installAfter = inspectCyberStrikeInstallation(root);
+    return {
+      attempted: true,
+      status: (provRes && provRes.status) || 'ok',
+      result: provRes,
+      installation: installAfter,
+    };
+  } catch (err) {
+    return {
+      attempted: true,
+      status: 'error',
+      error: err && err.message ? err.message : String(err),
+      installation: inspectCyberStrikeInstallation(root),
+    };
+  }
+}
+
 async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
+  const preRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const cyberStrikeProvision = await ensureCyberStrikeProvisionedIfNeededAsync(preRoot, options);
   const { rfchuntRoot, scriptPath, pythonExe, argv, target, proxy, program, outputDir, secretEnv } = buildRfcHuntEnsembleArgs(options);
   const timeoutMs = (
     options.timeoutMs !== undefined
@@ -2648,6 +2757,7 @@ async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
     program: program || null,
     output_dir: outputDir || null,
     dry_run: Boolean(options.dryRun),
+    cyberstrike_provision: cyberStrikeProvision,
     stdout_tail: stdoutStr.slice(-4000),
     stderr_tail: stderrStr.slice(-2000),
   };
@@ -2657,7 +2767,7 @@ async function runRfcHuntAllEnsembleProxyAsync(options = {}) {
 
 async function runCyberStrikeAuditAsync(options = {}) {
   const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
-  const install = inspectCyberStrikeInstallation(rfchuntRoot);
+  let install = inspectCyberStrikeInstallation(rfchuntRoot);
   const action = String(options.action || 'audit').trim().toLowerCase();
   if (action === 'status') {
     const markdown = [
@@ -2708,6 +2818,21 @@ async function runCyberStrikeAuditAsync(options = {}) {
       c2_webshell_blocked: true,
       markdown,
     };
+  }
+
+  let cyberStrikeProvision = null;
+  if (
+    options.autoProvision !== false &&
+    options.enable_cyberstrike_ai !== false &&
+    options.enableCyberStrikeAi !== false &&
+    (!install.installed || install.is_shallow_clone) &&
+    !isOfflineEnvironment() &&
+    (mode !== 'audit' || fs.existsSync(resolveBridgeCliScript(rfchuntRoot, options)) || typeof options.invokeBridgeCliOverride === 'function')
+  ) {
+    cyberStrikeProvision = await ensureCyberStrikeProvisionedIfNeededAsync(rfchuntRoot, options);
+    if (cyberStrikeProvision && cyberStrikeProvision.installation) {
+      install = cyberStrikeProvision.installation;
+    }
   }
 
   const bridgePy = path.join(rfchuntRoot, 'engine', 'cyberstrike_ai_bridge.py');
@@ -2782,6 +2907,571 @@ async function runCyberStrikeAuditAsync(options = {}) {
     stderr_tail: safeStderr.slice(-800),
     markdown,
   };
+}
+
+const PROGRAM_HANDLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
+
+function isOfflineEnvironment() {
+  const raw = String(process.env.RFCHUNT_OFFLINE || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+function validateProgramHandle(rawHandle) {
+  const h = String(rawHandle || '').trim();
+  if (!h || !PROGRAM_HANDLE_RE.test(h)) {
+    throw new Error(`Invalid program handle '${rawHandle}': must match ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$`);
+  }
+  return h;
+}
+
+function validateExternalPolicyUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s || s.length > 2048 || /[\s\\\x00-\x1f\x7f]/.test(s)) {
+    throw new Error('Invalid external policy URL: must be a non-empty HTTPS URL without whitespace, backslashes, or control characters');
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_) {
+    throw new Error(`Invalid external policy URL '${s}'`);
+  }
+  const scheme = String(parsed.protocol || '').toLowerCase();
+  if (scheme !== 'https:') {
+    throw new Error(`Rejected external policy URL '${s}': strictly https:// required`);
+  }
+  const afterScheme = s.slice(scheme.length + 2);
+  const restStartIdx = afterScheme.search(/[/?#]/);
+  const rawAuthority = restStartIdx === -1 ? afterScheme : afterScheme.slice(0, restStartIdx);
+  if (!rawAuthority || parsed.username || parsed.password || rawAuthority.includes('@')) {
+    throw new Error('Invalid external policy URL: empty host or embedded credentials forbidden');
+  }
+  const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    _isIpv6Loopback(host) ||
+    _isBlockedSsrfHost(host)
+  ) {
+    throw new Error(`Rejected SSRF/private/loopback host in external policy URL: '${host || parsed.hostname}'`);
+  }
+  return s;
+}
+
+function writeProgramSchemaAtomic(reportsDir, handle, schemaObj) {
+  const validHandle = validateProgramHandle(handle);
+  const dir = path.join(path.resolve(String(reportsDir || 'reports')), 'program_schemas');
+  fs.mkdirSync(dir, { recursive: true });
+  const schemaPath = path.join(dir, `${validHandle.toLowerCase()}.json`);
+  const tmpPath = `${schemaPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(schemaObj, null, 2) + '\n', 'utf8');
+  try {
+    fs.renameSync(tmpPath, schemaPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch (_) {}
+    throw err;
+  }
+  return schemaPath;
+}
+
+function _parseLastJsonObject(stdoutText) {
+  const txt = String(stdoutText || '').trim();
+  if (!txt) return null;
+  try {
+    const whole = JSON.parse(txt);
+    if (whole && typeof whole === 'object') return whole;
+  } catch (_) {}
+  const lines = txt.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch (_) {}
+    }
+  }
+  return null;
+}
+
+function runBridgeCliJsonAsync(subcommand, payloadObj = {}, options = {}) {
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  if (typeof options.invokeBridgeCliOverride === 'function') {
+    return Promise.resolve(options.invokeBridgeCliOverride(subcommand, payloadObj, options));
+  }
+  const bridgeCli = resolveBridgeCliScript(rfchuntRoot, options);
+  if (!fs.existsSync(bridgeCli)) {
+    return Promise.reject(new Error(`ModelFusion bridge CLI not found at ${bridgeCli}`));
+  }
+  const pythonExe = options.pythonExecutable || resolvePythonExecutable(rfchuntRoot);
+  const extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
+  const argv = [bridgeCli, subcommand, '--stdin', ...extraArgs];
+  const timeoutMs = Number(options.timeoutMs || 60000);
+  const isOffline = isOfflineEnvironment();
+  const childEnv = Object.assign({}, process.env, {
+    PYTHONPATH: rfchuntRoot,
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUNBUFFERED: '1',
+    RFCHUNT_ROOT: rfchuntRoot,
+    RFCHUNT_OFFLINE: isOffline ? '1' : (process.env.RFCHUNT_OFFLINE || '0'),
+  });
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(pythonExe, argv, {
+      cwd: rfchuntRoot,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: childEnv,
+    });
+    const router = options.logChannel ? getBridgeLogRouter() : null;
+    const detachLogs = router ? router.attachChildProcess(options.logChannel, child, options.logLabel || subcommand) : null;
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          if (detachLogs) detachLogs();
+          if (process.platform === 'win32' && child.pid) {
+            try {
+              spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+                shell: false,
+                windowsHide: true,
+                stdio: 'ignore',
+                timeout: 3000,
+              });
+            } catch (_) {}
+          }
+          try { child.kill(); } catch (_) {}
+          reject(new Error(`rfchunt_bridge_cli.py '${subcommand}' timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs)
+      : null;
+
+    if (child.stdout) {
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (c) => { stdout += c; });
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (c) => { stderr += c; });
+    }
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      if (detachLogs) detachLogs();
+      if (!settled) { settled = true; reject(err); }
+    });
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      if (detachLogs) detachLogs();
+      if (settled) return;
+      settled = true;
+      const parsed = _parseLastJsonObject(stdout);
+      if (code !== 0 && (!parsed || parsed.error)) {
+        const msg = (parsed && parsed.error) || stderr.trim() || stdout.trim() || `exit=${code}`;
+        reject(new Error(`rfchunt_bridge_cli.py '${subcommand}' failed (rc=${code}): ${msg.slice(0, 600)}`));
+        return;
+      }
+      if (!parsed) {
+        reject(new Error(`rfchunt_bridge_cli.py '${subcommand}' returned invalid JSON: ${stdout.slice(0, 300)}`));
+        return;
+      }
+      resolve(parsed);
+    });
+    if (child.stdin) {
+      child.stdin.end(JSON.stringify(payloadObj || {}) + '\n', 'utf8');
+    }
+  });
+}
+
+function _formatProgramScopeSchemaMarkdown(schemaObj, schemaPath = '', extraNote = '') {
+  const s = schemaObj && typeof schemaObj === 'object' ? schemaObj : {};
+  const handle = s.program_handle || 'unknown';
+  const sha = s.schema_sha256 || '';
+  const inAssets = Array.isArray(s.in_scope_assets) ? s.in_scope_assets : [];
+  const outAssets = Array.isArray(s.out_of_scope_assets) ? s.out_of_scope_assets : [];
+  const condRules = Array.isArray(s.conditional_vuln_rules) ? s.conditional_vuln_rules : [];
+  const excludedClasses = Array.isArray(s.excluded_vuln_classes) ? s.excluded_vuln_classes : [];
+  const deprecated = Array.isArray(s.deprecated_components) ? s.deprecated_components : [];
+  const tc = (s.testing_constraints && typeof s.testing_constraints === 'object') ? s.testing_constraints : {};
+  const freezeActive = Boolean(tc.testing_freeze_active);
+  const freezeDetail = tc.testing_freeze && typeof tc.testing_freeze === 'object'
+    ? (tc.testing_freeze.reason || `${tc.testing_freeze.freeze_start_utc || ''} -> ${tc.testing_freeze.freeze_end_utc || ''}`.trim())
+    : '';
+
+  const lines = [
+    `### 📋 ProgramScopeSchema (\`@hackerone /inspect-scope\` · \`${handle}\`)`,
+    '',
+    `- **Schema SHA-256:** \`${sha || 'unavailable'}\``,
+    `- **Testing Freeze Status:** \`${freezeActive ? `ACTIVE${freezeDetail ? ` (${freezeDetail})` : ''}` : 'clear'}\``,
+    `- **Automation / RoE:** tier=\`${tc.automation_tier || 'in_scope_only'}\` · max_rps=\`${tc.max_rps != null ? tc.max_rps : 'n/a'}\` · min_severity=\`${tc.min_severity_floor || 'high'}\` · latest_upstream_required=\`${tc.require_latest_upstream_sync !== false}\``,
+  ];
+  if (schemaPath) {
+    lines.push(`- **Persisted Schema:** \`${schemaPath}\``);
+  }
+  if (Array.isArray(tc.required_headers) && tc.required_headers.length > 0) {
+    lines.push(`- **Required Headers:** ${tc.required_headers.map((h) => `\`${h}\``).join(', ')}`);
+  }
+  lines.push('', `#### Parsed Assets (\`${inAssets.length}\` in-scope · \`${outAssets.length}\` out-of-scope)`);
+  if (inAssets.length > 0) {
+    for (const a of inAssets.slice(0, 12)) {
+      const ident = a && a.asset_identifier ? a.asset_identifier : String(a);
+      const aType = (a && a.asset_type) || 'OTHER';
+      const bounty = a && a.eligible_for_bounty ? 'bounty' : 'no-bounty';
+      const maxSev = a && a.max_severity ? `, max=${a.max_severity}` : '';
+      lines.push(`- ✅ \`${ident}\` (\`${aType}\`, ${bounty}${maxSev})`);
+    }
+    if (inAssets.length > 12) lines.push(`- _...and ${inAssets.length - 12} more in-scope asset(s)_`);
+  } else {
+    lines.push('- *(No structured in-scope assets parsed)*');
+  }
+  if (outAssets.length > 0) {
+    lines.push('', '**Out-of-Scope / Ineligible Assets:**');
+    for (const a of outAssets.slice(0, 10)) {
+      const ident = a && a.asset_identifier ? a.asset_identifier : String(a);
+      lines.push(`- ⛔ \`${ident}\`${a && a.deprecated ? ' (deprecated)' : ''}`);
+    }
+    if (outAssets.length > 10) lines.push(`- _...and ${outAssets.length - 10} more out-of-scope asset(s)_`);
+  }
+
+  lines.push('', `#### Conditional Chain Rules (\`${condRules.length}\`)`);
+  if (condRules.length > 0) {
+    for (const r of condRules) {
+      const reqChain = Array.isArray(r.required_chain_classes) && r.required_chain_classes.length > 0
+        ? r.required_chain_classes.join(', ')
+        : 'higher impact';
+      lines.push(`- 🔗 \`${r.vuln_class}\` (\`${(r.cwes || []).join(', ') || r.rule_id}\`): requires chaining with \`${reqChain}\``);
+    }
+  } else {
+    lines.push('- *(None)*');
+  }
+
+  lines.push('', `#### Deprecated Components (\`${deprecated.length}\`)`);
+  if (deprecated.length > 0) {
+    lines.push(...deprecated.slice(0, 12).map((d) => `- ⚠️ \`${d}\``));
+  } else {
+    lines.push('- *(None)*');
+  }
+
+  if (excludedClasses.length > 0) {
+    lines.push('', `#### Excluded Vulnerability Classes (\`${excludedClasses.length}\`)`);
+    lines.push(`- ${excludedClasses.map((c) => `\`${c}\``).join(', ')}`);
+  }
+  if (extraNote) {
+    lines.push('', `> ${extraNote}`);
+  }
+  return lines.join('\n');
+}
+
+async function buildOrLoadProgramScopeSchemaAsync(options = {}) {
+  const rawHandle = options.programHandle || options.program_handle || options.program || options.handle || 'generic';
+  const handle = validateProgramHandle(rawHandle);
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const reportsDir = path.resolve(String(options.reportsDir || options.reports_dir || path.join(rfchuntRoot, 'reports')));
+  const isOffline = isOfflineEnvironment();
+  const dryRun = Boolean(options.dryRun || options.dry_run);
+  const persist = options.persist !== false;
+  const allowNetwork = Boolean(options.allowNetwork ?? options.allow_network) && !isOffline && !dryRun;
+
+  let policyScopesUrl = '';
+  const rawPolicyUrl = options.policyScopesUrl || options.policy_scopes_url || '';
+  if (rawPolicyUrl && String(rawPolicyUrl).trim()) {
+    policyScopesUrl = validateExternalPolicyUrl(rawPolicyUrl);
+  } else if (handle.toLowerCase() !== 'generic') {
+    policyScopesUrl = `https://hackerone.com/${encodeURIComponent(handle.toLowerCase())}/policy_scopes`;
+  }
+
+  const rawExtList = options.externalPolicyUrls || options.external_policy_urls || options.externalUrls || [];
+  const externalPolicyUrls = [];
+  for (const u of (Array.isArray(rawExtList) ? rawExtList : [rawExtList])) {
+    const trimmed = String(u || '').trim();
+    if (!trimmed) continue;
+    const valid = validateExternalPolicyUrl(trimmed);
+    if (!externalPolicyUrls.includes(valid)) externalPolicyUrls.push(valid);
+  }
+
+  const payload = {
+    program_handle: handle,
+    program_name: String(options.programName || options.program_name || ''),
+    policy_scopes_url: policyScopesUrl,
+    external_policy_urls: externalPolicyUrls,
+    structured_scopes: Array.isArray(options.structuredScopes || options.structured_scopes)
+      ? (options.structuredScopes || options.structured_scopes)
+      : undefined,
+    scope_exclusions: Array.isArray(options.scopeExclusions || options.scope_exclusions)
+      ? (options.scopeExclusions || options.scope_exclusions)
+      : undefined,
+    weaknesses: Array.isArray(options.weaknesses) ? options.weaknesses : undefined,
+    policy_text: String(options.policyText || options.policy_text || ''),
+    policy_scopes_html: String(options.policyScopesHtml || options.policy_scopes_html || ''),
+    policy_scopes_path: options.policyScopesPath || options.policy_scopes_path || undefined,
+    external_policy_docs: options.externalPolicyDocs || options.external_policy_docs || undefined,
+    program_meta: options.programMeta || options.program_meta || undefined,
+    discovered_email_rules: options.discoveredEmailRules || options.discovered_email_rules || undefined,
+    researcher_username: String(options.researcherUsername || options.researcher_username || ''),
+    reports_dir: reportsDir,
+    allow_network: allowNetwork,
+    dry_run: dryRun,
+    persist,
+  };
+
+  const extraArgs = [
+    '--handle', handle,
+    '--reports-dir', reportsDir,
+    ...(allowNetwork ? ['--allow-network'] : []),
+    ...(dryRun ? ['--dry-run'] : []),
+  ];
+
+  const rawRes = await runBridgeCliJsonAsync('program-schema-build', payload, {
+    rfchuntRoot,
+    pythonExecutable: options.pythonExecutable,
+    bridgeCliPath: options.bridgeCliPath || options.bridge_cli_path,
+    timeoutMs: Number(options.timeoutMs || 60000),
+    logChannel: 'director',
+    logLabel: 'program-schema-build',
+    invokeBridgeCliOverride: options.invokeBridgeCliOverride,
+    extraArgs,
+  });
+
+  const schemaObj = (rawRes && rawRes.schema && typeof rawRes.schema === 'object')
+    ? rawRes.schema
+    : ((rawRes && rawRes.program_handle) ? rawRes : null);
+  let schemaPath = (rawRes && rawRes.schema_path) ? String(rawRes.schema_path) : path.join(reportsDir, 'program_schemas', `${handle.toLowerCase()}.json`);
+
+  if (persist && !dryRun && handle.toLowerCase() !== 'generic' && schemaObj && !fs.existsSync(schemaPath)) {
+    schemaPath = writeProgramSchemaAtomic(reportsDir, handle, schemaObj);
+  }
+
+  const schemaSha256 = String((schemaObj && schemaObj.schema_sha256) || (rawRes && rawRes.schema_sha256) || '');
+  return {
+    status: (rawRes && rawRes.status) || 'ok',
+    program_handle: (schemaObj && schemaObj.program_handle) || handle.toLowerCase(),
+    schema: schemaObj,
+    schema_path: (!dryRun && handle.toLowerCase() !== 'generic') ? schemaPath : null,
+    schema_sha256: schemaSha256,
+    allow_network: allowNetwork,
+    dry_run: dryRun,
+    markdown: _formatProgramScopeSchemaMarkdown(schemaObj, (!dryRun && handle.toLowerCase() !== 'generic') ? schemaPath : ''),
+  };
+}
+
+async function evaluateTargetAgainstProgramSchemaAsync(options = {}) {
+  const rawHandle = options.programHandle || options.program_handle || options.program || options.handle || 'generic';
+  const handle = validateProgramHandle(rawHandle);
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const reportsDir = path.resolve(String(options.reportsDir || options.reports_dir || path.join(rfchuntRoot, 'reports')));
+  const isOffline = isOfflineEnvironment();
+  const dryRun = Boolean(options.dryRun || options.dry_run);
+  const allowNetwork = Boolean(options.allowNetwork ?? options.allow_network) && !isOffline && !dryRun;
+  const mode = String(options.mode || 'static').trim().toLowerCase() === 'live' ? 'live' : 'static';
+
+  for (const [k, v] of [
+    ['targetRepo', options.targetRepo || options.target_repo],
+    ['repoPath', options.repoPath || options.repo_path],
+    ['targetUrl', options.targetUrl || options.target_url],
+    ['host', options.host],
+    ['assetIdentifier', options.assetIdentifier || options.asset_identifier],
+  ]) {
+    const s = String(v || '').trim();
+    if (s && (s.startsWith('-') || /[\x00-\x1f\x7f]/.test(s))) {
+      throw new Error(`Invalid ${k} '${s}': must not start with '-' or contain control characters`);
+    }
+  }
+
+  let policyScopesUrl = '';
+  const rawPolicyUrl = options.policyScopesUrl || options.policy_scopes_url || '';
+  if (rawPolicyUrl && String(rawPolicyUrl).trim()) {
+    policyScopesUrl = validateExternalPolicyUrl(rawPolicyUrl);
+  }
+  const externalPolicyUrls = [];
+  for (const u of (Array.isArray(options.externalPolicyUrls || options.external_policy_urls) ? (options.externalPolicyUrls || options.external_policy_urls) : [])) {
+    const trimmed = String(u || '').trim();
+    if (trimmed) externalPolicyUrls.push(validateExternalPolicyUrl(trimmed));
+  }
+
+  const payload = {
+    program_handle: handle,
+    target_repo: String(options.targetRepo || options.target_repo || ''),
+    repo_path: options.repoPath || options.repo_path ? String(options.repoPath || options.repo_path) : undefined,
+    target_url: String(options.targetUrl || options.target_url || ''),
+    host: String(options.host || ''),
+    asset_identifier: String(options.assetIdentifier || options.asset_identifier || ''),
+    mode,
+    target_synced_to_latest: options.targetSyncedToLatest !== undefined
+      ? options.targetSyncedToLatest
+      : (options.target_synced_to_latest !== undefined ? options.target_synced_to_latest : null),
+    policy_scopes_url: policyScopesUrl || undefined,
+    external_policy_urls: externalPolicyUrls,
+    structured_scopes: options.structuredScopes || options.structured_scopes || undefined,
+    scope_exclusions: options.scopeExclusions || options.scope_exclusions || undefined,
+    policy_text: options.policyText || options.policy_text || undefined,
+    program_meta: options.programMeta || options.program_meta || undefined,
+    discovered_email_rules: options.discoveredEmailRules || options.discovered_email_rules || undefined,
+    reports_dir: reportsDir,
+    allow_network: allowNetwork,
+    dry_run: dryRun,
+  };
+
+  const extraArgs = [
+    '--handle', handle,
+    '--reports-dir', reportsDir,
+    '--mode', mode,
+    ...(allowNetwork ? ['--allow-network'] : []),
+    ...(dryRun ? ['--dry-run'] : []),
+  ];
+
+  const rawRes = await runBridgeCliJsonAsync('program-schema-evaluate', payload, {
+    rfchuntRoot,
+    pythonExecutable: options.pythonExecutable,
+    bridgeCliPath: options.bridgeCliPath || options.bridge_cli_path,
+    timeoutMs: Number(options.timeoutMs || 60000),
+    logChannel: 'director',
+    logLabel: 'program-schema-evaluate',
+    invokeBridgeCliOverride: options.invokeBridgeCliOverride,
+    extraArgs,
+  });
+
+  const checkObj = (rawRes && rawRes.check && typeof rawRes.check === 'object') ? rawRes.check : rawRes;
+  const schemaObj = (rawRes && rawRes.schema && typeof rawRes.schema === 'object') ? rawRes.schema : null;
+  const allowed = Boolean(checkObj && checkObj.allowed);
+  const schemaParsed = Boolean(checkObj && checkObj.schema_parsed);
+  const violatedRules = Array.isArray(checkObj && checkObj.violated_rules) ? checkObj.violated_rules : [];
+  const schemaSha = String((checkObj && checkObj.schema_sha256) || (schemaObj && schemaObj.schema_sha256) || '');
+
+  return {
+    status: allowed ? 'ok' : (checkObj && checkObj.status ? String(checkObj.status) : 'blocked'),
+    allowed,
+    program_handle: (checkObj && checkObj.program_handle) || handle.toLowerCase(),
+    schema_parsed: schemaParsed,
+    programSchemaParsed: schemaParsed,
+    violatesProgramSchemaRule: !allowed,
+    schema_sha256: schemaSha,
+    violated_rules: violatedRules,
+    recommended_action: (checkObj && checkObj.recommended_action) || '',
+    rationale: (checkObj && checkObj.rationale) || '',
+    check: checkObj,
+    schema: schemaObj,
+  };
+}
+
+async function verifyDraftQualityWithLean4Async(options = {}) {
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const candidateFacts = (
+    options.candidateFacts ||
+    options.candidate_facts ||
+    options.candidate ||
+    options.facts ||
+    {}
+  );
+  const leanDir = String(options.leanDir || options.lean_dir || path.join(rfchuntRoot, 'formal', 'lean4'));
+
+  const payload = Object.assign({}, candidateFacts, {
+    candidate_facts: candidateFacts,
+    lean_dir: leanDir,
+  });
+
+  let rawRes;
+  try {
+    rawRes = await runBridgeCliJsonAsync('draft-gate-verify', payload, {
+      rfchuntRoot,
+      pythonExecutable: options.pythonExecutable,
+      bridgeCliPath: options.bridgeCliPath || options.bridge_cli_path,
+      timeoutMs: Number(options.timeoutMs || 60000),
+      logChannel: 'rfchunt',
+      logLabel: 'draft-gate-verify',
+      invokeBridgeCliOverride: options.invokeBridgeCliOverride,
+    });
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : String(err);
+    return {
+      status: 'error',
+      passed: false,
+      kernel_checked: false,
+      theorem: 'DraftQualityGate.draft_gate_sound',
+      reasons: ['draft_gate_verify_failed', errMsg],
+      facts: candidateFacts,
+      error: errMsg,
+      markdown: `### ⚖️ Lean 4 \`DraftQualityGate\` Verification Failed\n\n- **Passed:** \`false\`\n- **Error:** ${errMsg}`,
+    };
+  }
+
+  const passed = Boolean(rawRes && rawRes.passed === true);
+  const kernelChecked = Boolean(rawRes && rawRes.kernel_checked === true);
+  const reasons = Array.isArray(rawRes && rawRes.reasons) ? rawRes.reasons : [];
+  const theorem = String((rawRes && rawRes.theorem) || 'DraftQualityGate.draft_gate_sound');
+  const markdown = [
+    `### ⚖️ Lean 4 \`DraftQualityGate\` (${passed ? 'APPROVED' : 'REJECTED'})`,
+    '',
+    `- **Passed:** \`${passed}\` · **Kernel Checked:** \`${kernelChecked}\` · **Theorem:** \`${theorem}\``,
+    `- **Rejection Reasons:** ${reasons.length > 0 ? reasons.map((r) => `\`${r}\``).join(', ') : '`none`'}`,
+  ].join('\n');
+
+  return {
+    status: passed ? 'ok' : 'rejected',
+    passed,
+    kernel_checked: kernelChecked,
+    theorem,
+    reasons,
+    facts: (rawRes && rawRes.facts) || candidateFacts,
+    lake_version: (rawRes && rawRes.lake_version) || null,
+    elapsed_ms: rawRes && rawRes.elapsed_ms,
+    markdown,
+  };
+}
+
+async function runInspectScopeSchemaCommandAsync(options = {}) {
+  const rawPrompt = String(options.prompt || options.goal || '').trim();
+  const cleanPrompt = rawPrompt.replace(/^\/?(?:inspect-scope|scope-schema)\b/i, '').trim();
+  const progFlagM = cleanPrompt.match(/--program(?:=|\s+)([A-Za-z0-9_][A-Za-z0-9_-]{0,63})/i);
+  const urlFlagM = cleanPrompt.match(/--(?:policy-scopes-url|url)(?:=|\s+)([^\s"']+)/i);
+  const criteriaFlagM = cleanPrompt.match(/--(?:criteria-url|external-url)(?:=|\s+)([^\s"']+)/i);
+  const h1PolicyUrlM = cleanPrompt.match(/https:\/\/(?:www\.)?hackerone\.com\/([A-Za-z0-9_][A-Za-z0-9_-]{0,63})(?:\/policy_scopes)?/i);
+
+  let programHandle = options.programHandle || options.program_handle || options.program || '';
+  if (!programHandle && progFlagM) programHandle = progFlagM[1];
+  if (!programHandle && h1PolicyUrlM) programHandle = h1PolicyUrlM[1];
+  if (!programHandle && cleanPrompt) {
+    const cleanedTokens = cleanPrompt
+      .replace(/--(?:program|policy-scopes-url|url|criteria-url|external-url)(?:=|\s+)[^\s]+/gi, '')
+      .replace(/--(?:allow-network|dry-run)\b/gi, '')
+      .replace(/https?:\/\/[^\s]+/gi, '')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t && !t.startsWith('-'));
+    if (cleanedTokens[0]) programHandle = cleanedTokens[0];
+  }
+  if (!programHandle) {
+    throw new Error('Missing program handle for @hackerone /inspect-scope (e.g., @hackerone /inspect-scope shopify or https://hackerone.com/okg/policy_scopes)');
+  }
+
+  const externalUrls = [];
+  if (criteriaFlagM && criteriaFlagM[1]) externalUrls.push(criteriaFlagM[1]);
+  const allHttpsMatches = cleanPrompt.match(/https:\/\/[^\s"'<>)\]]+/gi) || [];
+  for (const u of allHttpsMatches) {
+    if (!/^https:\/\/(?:www\.)?hackerone\.com\//i.test(u) && !externalUrls.includes(u)) {
+      externalUrls.push(u);
+    }
+  }
+  if (Array.isArray(options.externalPolicyUrls)) {
+    for (const u of options.externalPolicyUrls) {
+      if (u && !externalUrls.includes(u)) externalUrls.push(u);
+    }
+  }
+
+  const policyScopesUrl = options.policyScopesUrl || options.policy_scopes_url || (urlFlagM ? urlFlagM[1] : '') || (h1PolicyUrlM ? h1PolicyUrlM[0] : '');
+  const allowNetwork = Boolean(options.allowNetwork || options.allow_network || /--allow-network\b/i.test(cleanPrompt));
+  const dryRun = Boolean(options.dryRun || options.dry_run || /--dry-run\b/i.test(cleanPrompt));
+
+  return buildOrLoadProgramScopeSchemaAsync(Object.assign({}, options, {
+    programHandle,
+    policyScopesUrl: policyScopesUrl || undefined,
+    externalPolicyUrls: externalUrls,
+    allowNetwork,
+    dryRun,
+  }));
 }
 
 function canonicalizeLeanGateStep(step) {
@@ -5996,6 +6686,8 @@ const FALLBACK_DIRECTOR_COMMANDS = Object.freeze([
 
 const FALLBACK_H1_RFCHUNT_COMMANDS = Object.freeze([
   { name: 'inspect_scope', description: 'Inspect HackerOne program scope, max severities, and rules of engagement' },
+  { name: 'inspect-scope', description: 'Parse & inspect ProgramScopeSchema (policy_scopes, external criteria, conditional chains, deprecated assets, freeze status, SHA-256)' },
+  { name: 'scope-schema', description: 'Alias for /inspect-scope — build or inspect persisted ProgramScopeSchema rules' },
   { name: 'check_inbox', description: 'Triage HackerOne inbox report statuses with HITL controls' },
   { name: 'stage_draft', description: 'Validate RFCHunt staged draft JSON and populate HackerOne draft fields (HITL safe)' },
   { name: 'computer-use', description: 'Run ModelFusion UI-TARS Computer Use for interactive HackerOne workflows' },
@@ -6527,6 +7219,16 @@ module.exports = {
   resolveRfcHuntRoot,
   resolveWritableDbPath,
   resolvePythonExecutable,
+  resolveBridgeCliScript,
+  isOfflineEnvironment,
+  validateProgramHandle,
+  validateExternalPolicyUrl,
+  writeProgramSchemaAtomic,
+  buildOrLoadProgramScopeSchemaAsync,
+  evaluateTargetAgainstProgramSchemaAsync,
+  verifyDraftQualityWithLean4Async,
+  runInspectScopeSchemaCommandAsync,
+  ensureCyberStrikeProvisionedIfNeededAsync,
   detectCaptchaOrTwoFactor,
   parseHackerOneInteractiveGoal,
   invokeRfcHuntMcpTool,

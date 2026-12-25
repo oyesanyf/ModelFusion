@@ -240,6 +240,265 @@ pub async fn ensure_cdp_browser(
     ))
 }
 
+fn resolve_general_cdp_profile_dir() -> PathBuf {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        if !local_app.trim().is_empty() {
+            return PathBuf::from(local_app)
+                .join("HugOS IDE")
+                .join("browser-profiles")
+                .join("general-cdp");
+        }
+    }
+    PathBuf::from(".hugos-general-cdp-profile")
+}
+
+fn is_obfuscated_imds_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    // Single decimal or hex integer IPv4 (e.g., 2852039166 == 169.254.169.254, 0xa9fea9fe)
+    if let Ok(num) = if let Some(hex) = h.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16)
+    } else if h.chars().all(|c| c.is_ascii_digit()) {
+        h.parse::<u32>()
+    } else {
+        Err(h.parse::<u32>().unwrap_err())
+    } {
+        let ip = std::net::Ipv4Addr::from(num);
+        let o = ip.octets();
+        return (o[0] == 169 && o[1] == 254)
+            || o == [100, 100, 100, 200]
+            || ip.is_unspecified();
+    }
+    // Partial/octal/hex dotted IPv4 targeting link-local IMDS or Alibaba IMDS
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() >= 2 && parts.len() <= 4 && parts.iter().all(|p| !p.is_empty()) {
+        let all_num = parts.iter().all(|p| {
+            (p.starts_with("0x") && p.len() > 2 && p[2..].chars().all(|c| c.is_ascii_hexdigit()))
+                || p.chars().all(|c| c.is_ascii_digit())
+        });
+        if all_num {
+            let has_octal_or_hex = parts
+                .iter()
+                .any(|p| p.starts_with("0x") || (p.len() > 1 && p.starts_with('0')));
+            if has_octal_or_hex || parts.len() < 4 {
+                let first_val = if let Some(hex) = parts[0].strip_prefix("0x") {
+                    u32::from_str_radix(hex, 16).ok()
+                } else if parts[0].starts_with('0') && parts[0].len() > 1 {
+                    u32::from_str_radix(&parts[0][1..], 8).ok()
+                } else {
+                    parts[0].parse::<u32>().ok()
+                };
+                if matches!(first_val, Some(169) | Some(100) | Some(0)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validates a general HugOS Browser URL (`http://` / `https://` only).
+/// Explicitly permits loopback (`127.0.0.1`, `localhost`, `[::1]`) for local dev and regression tests,
+/// while blocking unsafe schemes (`file://`, `javascript:`, `vbscript:`, `data:`, `chrome://`, `about:`)
+/// and cloud IMDS / metadata SSRF endpoints (`169.254.0.0/16`, `metadata.google.internal`, `100.100.100.200`,
+/// `metadata.azure`, IPv6 link-local `fe80::/10`, unspecified `0.0.0.0` / `::`).
+pub fn validate_general_browser_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Browser URL cannot be empty".to_string());
+    }
+    if trimmed.len() > 4096
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(
+            "Browser URL must not contain whitespace, backslashes, or control characters"
+                .to_string(),
+        );
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!(
+            "Rejected URL '{}': only http:// and https:// URLs are permitted",
+            trimmed
+        ));
+    }
+
+    if let Some(reason) = super::agent::SafetyClassifier::is_unsafe_url(trimmed) {
+        return Err(format!(
+            "Blocked unsafe browser URL ({}): '{}'",
+            reason, trimmed
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid browser URL '{}': {}", trimmed, e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Rejected scheme '{}' in URL '{}': only http and https are allowed",
+            parsed.scheme(),
+            trimmed
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Browser URL must not contain embedded userinfo credentials".to_string());
+    }
+
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| format!("Browser URL '{}' is missing a valid host", trimmed))?;
+    let host_clean = host_raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_clean.is_empty() || host_clean.contains('%') {
+        return Err(format!("Invalid host in browser URL '{}'", trimmed));
+    }
+
+    // Explicitly permit loopback for local dev & regression tests
+    let is_loopback = host_clean == "localhost"
+        || host_clean
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+        || host_clean
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if is_loopback {
+        return Ok(trimmed.to_string());
+    }
+
+    if matches!(
+        host_clean.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) || host_clean.starts_with("metadata.")
+        || host_clean.contains("metadata.azure")
+        || host_clean.ends_with(".internal")
+        || is_obfuscated_imds_host(&host_clean)
+    {
+        return Err(format!(
+            "Blocked metadata/IMDS host '{}' in browser URL",
+            host_raw
+        ));
+    }
+
+    if let Ok(v4) = host_clean.parse::<std::net::Ipv4Addr>() {
+        let o = v4.octets();
+        if (o[0] == 169 && o[1] == 254)
+            || o == [100, 100, 100, 200]
+            || v4.is_unspecified()
+        {
+            return Err(format!(
+                "Blocked IMDS/link-local/unspecified IPv4 '{}' in browser URL",
+                v4
+            ));
+        }
+    } else if let Ok(v6) = host_clean.parse::<std::net::Ipv6Addr>() {
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            let o = mapped.octets();
+            if (o[0] == 169 && o[1] == 254)
+                || o == [100, 100, 100, 200]
+                || mapped.is_unspecified()
+            {
+                return Err(format!(
+                    "Blocked IPv4-mapped IMDS address '{}' in browser URL",
+                    v6
+                ));
+            }
+        }
+        let segs = v6.segments();
+        let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+        let is_ipv4_compat_imds = segs[0..6] == [0, 0, 0, 0, 0, 0]
+            && ((segs[6] == 0xa9fe) || (segs[6] == 0x6464 && segs[7] == 0x64c8));
+        let is_nat64_imds = segs[0] == 0x0064
+            && segs[1] == 0xff9b
+            && (segs[6] == 0xa9fe || (segs[6] == 0x6464 && segs[7] == 0x64c8));
+        if v6.is_unspecified() || is_link_local || is_ipv4_compat_imds || is_nat64_imds {
+            return Err(format!(
+                "Blocked link-local/IMDS/unspecified IPv6 '{}' in browser URL",
+                v6
+            ));
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Attaches to an already-running loopback CDP browser on `cdp_port`, or (when `auto_launch` is true)
+/// spawns a visible HugOS Browser / Chromium window with `--remote-debugging-port=<cdp_port>`.
+/// Unlike `ensure_cdp_browser` (which remains strictly HackerOne-scoped), this general launcher
+/// accepts any validated `http://` or `https://` URL including explicit loopback targets
+/// (`127.0.0.1`, `localhost`, `[::1]`) while blocking IMDS and unsafe schemes.
+pub async fn ensure_general_cdp_browser(
+    initial_url: Option<&str>,
+    cdp_port: u16,
+    auto_launch: bool,
+) -> Result<(CdpClient, bool), String> {
+    let port = if cdp_port == 0 { 9222 } else { cdp_port };
+    let validated_url = match initial_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_general_browser_url(raw)?),
+        None => None,
+    };
+
+    let client = CdpClient::new("127.0.0.1", port);
+    if client.is_available().await {
+        return Ok((client, false));
+    }
+
+    if !auto_launch {
+        return Err(format!(
+            "No CDP browser listening on 127.0.0.1:{} and auto_launch is false",
+            port
+        ));
+    }
+
+    let browser_exe = discover_chromium_binary().ok_or_else(|| {
+        "No Chromium browser binary found (checked HUGOS_CDP_BROWSER, HugOS Browser, Chrome, Edge)"
+            .to_string()
+    })?;
+
+    let profile_dir = resolve_general_cdp_profile_dir();
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let launch_target = validated_url.as_deref().unwrap_or("about:blank");
+    let mut cmd = std::process::Command::new(&browser_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.arg(format!("--remote-debugging-port={}", port))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--new-window")
+        .arg(launch_target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch CDP browser {}: {}", browser_exe.display(), e))?;
+
+    for _ in 0..24 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if client.is_available().await {
+            return Ok((client, true));
+        }
+    }
+
+    Err(format!(
+        "Launched {} on port {}, but CDP endpoint did not become ready within 12s",
+        browser_exe.display(),
+        port
+    ))
+}
+
 /// Pure classifier for Cloudflare Turnstile, hCaptcha, reCAPTCHA, 2FA, and login prompts.
 /// Returns `(hitl_paused, challenge_type, pause_reason)`.
 pub fn classify_hackerone_page_state(
@@ -949,5 +1208,56 @@ mod tests {
             decode_base64_bytes("TW9kZWxGdXNpb24=").unwrap(),
             b"ModelFusion".to_vec()
         );
+    }
+
+    #[test]
+    fn test_validate_general_browser_url_security_and_loopback() {
+        // Public http/https allowed
+        assert!(validate_general_browser_url("https://example.com").is_ok());
+        assert!(validate_general_browser_url("http://example.com/path?q=1").is_ok());
+        // Loopback explicitly permitted for local dev & regression tests
+        assert!(validate_general_browser_url("http://127.0.0.1:8080/test").is_ok());
+        assert!(validate_general_browser_url("http://localhost:3000").is_ok());
+        assert!(validate_general_browser_url("http://[::1]:9000/app").is_ok());
+
+        // Unsafe schemes blocked
+        for bad in [
+            "file:///etc/passwd",
+            "file://C:/Windows/System32",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "chrome://settings",
+            "about:config",
+            "vbscript:msgbox(1)",
+        ] {
+            assert!(
+                validate_general_browser_url(bad).is_err(),
+                "Unsafe scheme must be blocked: {}",
+                bad
+            );
+        }
+
+        // IMDS & metadata SSRF blocked
+        for bad_imds in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://metadata.azure.com/metadata/instance",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[fe80::1]/",
+            "http://2852039166/latest/meta-data/",
+            "http://0xa9fea9fe/latest/meta-data/",
+            "http://user:pass@127.0.0.1:8080/",
+        ] {
+            assert!(
+                validate_general_browser_url(bad_imds).is_err(),
+                "IMDS/userinfo URL must be blocked: {}",
+                bad_imds
+            );
+        }
+
+        // HackerOne strict validator remains HackerOne-only
+        assert!(validate_hackerone_url("http://127.0.0.1:8080").is_err());
+        assert!(validate_hackerone_url("https://example.com").is_err());
     }
 }

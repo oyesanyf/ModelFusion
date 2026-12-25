@@ -140,6 +140,7 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert "startHunt247Daemon" in patched_ext_js
         assert "runHackerOneVisionUrlHunt" in patched_ext_js
         assert "runThreatHuntDirectorAsync" in patched_ext_js
+        assert "runInspectScopeSchemaCommandAsync" in patched_ext_js
 
         # Also verify idempotency when MCP provider was already patched with legacy output channel/commands
         already_mcp_only = (
@@ -259,6 +260,10 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
             assert "direct" in pcmds, f"Missing 'direct' command on {pid}: {pcmds}"
             assert "submit_approved_draft" not in pcmds, f"Deprecated submit_approved_draft found on {pid}"
             assert "schedule" not in pcmds and "unschedule" not in pcmds, f"Deprecated /schedule found on {pid}"
+            if pid in ("hugos.hackerone", "hugos.rfchunt"):
+                assert "inspect-scope" in pcmds, f"Missing 'inspect-scope' command on {pid}: {pcmds}"
+                assert "scope-schema" in pcmds, f"Missing 'scope-schema' command on {pid}: {pcmds}"
+                assert len(pcmds) == 19, f"Expected 19 commands on {pid}, got {len(pcmds)}: {sorted(pcmds)}"
         dir_cmds = {
             c["name"]
             for x in pkg_after["contributes"]["chatParticipants"]
@@ -282,6 +287,10 @@ def test_extension_and_package_and_mcp_json_patches() -> None:
         assert "director_orchestrator.js" in build_msi_src
         assert "director_log_router.js" in build_msi_src
         assert "patch_rfchunt_ide.py" in build_msi_src
+        assert "trackedSkillsSrc" in build_msi_src
+        verify_msi_src = (SCRIPT_DIR / "verify_msi_contents.py").read_text(encoding="utf-8")
+        assert "rfchunt-program-scope-schema" in verify_msi_src
+        assert (SCRIPT_DIR.parent / "skills" / "rfchunt-program-scope-schema" / "SKILL.md").is_file()
         patch_ide_src = (SCRIPT_DIR / "patch_rfchunt_ide.py").read_text(encoding="utf-8")
         assert "director_orchestrator.js" in patch_ide_src
         assert "director_log_router.js" in patch_ide_src
@@ -507,6 +516,172 @@ const bridge = require(process.argv[1]);
   if (!dirStatus || !dirStatus.has_report || !dirStatus.markdown.includes('@director')) {
     throw new Error('getDirectorStatus missing persisted report');
   }
+
+  // 7. ProgramScopeSchema, /inspect-scope, SSRF/handle validation, and Lean 4 DraftQualityGate
+  if (bridge.validateProgramHandle('shopify') !== 'shopify') throw new Error('validateProgramHandle valid failed');
+  if (bridge.validateProgramHandle('aws_vdp') !== 'aws_vdp') throw new Error('validateProgramHandle underscore failed');
+  for (const badHandle of ['', '-evil', '--flag', '../etc', 'bad handle', 'a/b']) {
+    let rejected = false;
+    try { bridge.validateProgramHandle(badHandle); } catch (_) { rejected = true; }
+    if (!rejected) throw new Error('validateProgramHandle must reject: ' + JSON.stringify(badHandle));
+  }
+  const shopifyCriteriaUrl = 'https://www.shopify.com/bugbounty/criteria?q=ineligible-issues';
+  if (bridge.validateExternalPolicyUrl(shopifyCriteriaUrl) !== shopifyCriteriaUrl) {
+    throw new Error('validateExternalPolicyUrl rejected valid Shopify criteria URL');
+  }
+  for (const badUrl of [
+    'http://www.shopify.com/bugbounty/criteria',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://127.0.0.1/policy',
+    'https://localhost/policy',
+    'https://user:pass@www.shopify.com/bugbounty/criteria',
+  ]) {
+    let rejected = false;
+    try { bridge.validateExternalPolicyUrl(badUrl); } catch (_) { rejected = true; }
+    if (!rejected) throw new Error('validateExternalPolicyUrl must reject: ' + badUrl);
+  }
+
+  const tmpSchemaReports = fs.mkdtempSync(path.join(os.tmpdir(), 'rfchunt-ide-schema-'));
+  try {
+    const built = await bridge.buildOrLoadProgramScopeSchemaAsync({
+      programHandle: 'shopify',
+      programName: 'Shopify Bug Bounty',
+      policyText: 'External criteria: ' + shopifyCriteriaUrl + '. AI disclosure is required. Rate limit: 1 request per second.',
+      structuredScopes: [
+        { asset_identifier: 'https://github.com/Shopify/shopify-app-js', asset_type: 'SOURCE_CODE', eligible_for_submission: true, eligible_for_bounty: true }
+      ],
+      externalPolicyUrls: [shopifyCriteriaUrl],
+      externalPolicyDocs: {
+        [shopifyCriteriaUrl]: '<h2>Ineligible Issues</h2><ul><li>Unchained open redirects without OAuth token theft or SSRF</li><li>Deprecated SDK: shopify/shopify-api-php</li></ul>'
+      },
+      reportsDir: tmpSchemaReports,
+      allowNetwork: false,
+      dryRun: false,
+      persist: true,
+    });
+    if (!built || built.status !== 'ok' || !built.schema_sha256 || built.schema_sha256.length !== 64) {
+      throw new Error('buildOrLoadProgramScopeSchemaAsync failed: ' + JSON.stringify(built));
+    }
+    if (!built.schema_path || !fs.existsSync(built.schema_path)) {
+      throw new Error('ProgramScopeSchema was not persisted to disk: ' + built.schema_path);
+    }
+    if (!built.markdown || !built.markdown.includes('ProgramScopeSchema')) {
+      throw new Error('buildOrLoadProgramScopeSchemaAsync markdown missing header');
+    }
+
+    // Dry-run reload via /inspect-scope command preserves persisted schema SHA-256
+    const inspected = await bridge.runInspectScopeSchemaCommandAsync({
+      prompt: '/inspect-scope shopify ' + shopifyCriteriaUrl + ' --dry-run',
+      reportsDir: tmpSchemaReports,
+    });
+    if (!inspected || inspected.program_handle !== 'shopify' || !inspected.schema_sha256) {
+      throw new Error('runInspectScopeSchemaCommandAsync failed: ' + JSON.stringify(inspected));
+    }
+    if (inspected.schema_sha256 !== built.schema_sha256) {
+      throw new Error('Dry-run reload drifted schema_sha256: ' + inspected.schema_sha256 + ' !== ' + built.schema_sha256);
+    }
+
+    // Pre-test target evaluation: deprecated SDK blocked, active in-scope repo allowed
+    const evalDep = await bridge.evaluateTargetAgainstProgramSchemaAsync({
+      programHandle: 'shopify',
+      targetRepo: 'shopify/shopify-api-php',
+      mode: 'static',
+      reportsDir: tmpSchemaReports,
+      dryRun: true,
+    });
+    if (evalDep.allowed !== false || evalDep.violatesProgramSchemaRule !== true) {
+      throw new Error('Deprecated shopify/shopify-api-php must be blocked: ' + JSON.stringify(evalDep));
+    }
+
+    const evalOk = await bridge.evaluateTargetAgainstProgramSchemaAsync({
+      programHandle: 'shopify',
+      targetRepo: 'Shopify/shopify-app-js',
+      mode: 'static',
+      reportsDir: tmpSchemaReports,
+      dryRun: true,
+    });
+    if (evalOk.allowed !== true || evalOk.programSchemaParsed !== true) {
+      throw new Error('Active Shopify/shopify-app-js must be allowed: ' + JSON.stringify(evalOk));
+    }
+
+    // OKG policy_scopes explicit OOS overrides wildcard
+    const okgBuilt = await bridge.buildOrLoadProgramScopeSchemaAsync({
+      programHandle: 'okg',
+      policyScopesHtml: '<html><body><h2>In Scope</h2><table><tr><th>Asset</th><th>Type</th></tr><tr><td>*.okg.com</td><td>WILDCARD</td></tr></table><h2>Out of Scope</h2><table><tr><th>Asset</th><th>Type</th></tr><tr><td>admin.okg.com</td><td>URL</td></tr></table></body></html>',
+      reportsDir: tmpSchemaReports,
+      dryRun: false,
+      persist: true,
+    });
+    if (!okgBuilt || okgBuilt.program_handle !== 'okg') throw new Error('OKG build failed');
+    const okgApi = await bridge.evaluateTargetAgainstProgramSchemaAsync({
+      programHandle: 'okg',
+      host: 'api.okg.com',
+      mode: 'live',
+      reportsDir: tmpSchemaReports,
+      dryRun: true,
+    });
+    const okgAdmin = await bridge.evaluateTargetAgainstProgramSchemaAsync({
+      programHandle: 'okg',
+      host: 'admin.okg.com',
+      mode: 'live',
+      reportsDir: tmpSchemaReports,
+      dryRun: true,
+    });
+    if (okgApi.allowed !== true) throw new Error('api.okg.com must be allowed: ' + JSON.stringify(okgApi));
+    if (okgAdmin.allowed !== false) throw new Error('admin.okg.com must be blocked: ' + JSON.stringify(okgAdmin));
+
+    // Lean 4 DraftQualityGate via bridge CLI: missing & violated schema rejected; valid candidate passes
+    const baseValidFacts = {
+      matched_structured_scope: true,
+      eligible_for_submission: true,
+      explicitly_out_of_scope: false,
+      verification_kind: 'runtimeExploit',
+      claimed_poe_level: 3,
+      claims_proven_runtime: true,
+      epistemic_status: 'PROVEN_RUNTIME',
+      has_multi_engine_corroboration: true,
+      has_z3_sat_witness: true,
+      has_runtime_boundary_test: true,
+      poc_verified_runtime: true,
+      has_independent_runtime_oracle: true,
+      verification_backend: 'docker',
+      poc_transcript: 'HTTP/1.1 200 OK\nuid=0(root)\nPASS: runtime exploit reproduced',
+      taint_path: 'req.body.cmd -> subprocess.run(cmd, shell=True)',
+      vulnerable_mechanism: 'command_injection',
+      sink_expression: 'subprocess.run(cmd, shell=True)',
+      target_synced_to_latest_upstream: true,
+      program_schema_parsed: true,
+      violates_program_schema_rule: false,
+      auto_submit_forbidden: true,
+      submission_allowed: false,
+      requires_archive: true,
+      archive_present: true,
+      archive_referenced_in_body: true,
+      is_duplicate_intent: false,
+    };
+    const dgNoSchema = await bridge.verifyDraftQualityWithLean4Async({
+      candidateFacts: Object.assign({}, baseValidFacts, { program_schema_parsed: false }),
+      timeoutMs: 90000,
+    });
+    if (dgNoSchema.passed !== false || !dgNoSchema.reasons.includes('missing_program_scope_schema')) {
+      throw new Error('Lean 4 DraftQualityGate must reject missing_program_scope_schema: ' + JSON.stringify(dgNoSchema));
+    }
+
+    const dgValid = await bridge.verifyDraftQualityWithLean4Async({
+      candidateFacts: baseValidFacts,
+      timeoutMs: 90000,
+    });
+    if (dgValid.kernel_checked) {
+      if (dgValid.passed !== true || dgValid.reasons.length !== 0) {
+        throw new Error('Lean 4 DraftQualityGate must approve valid candidate: ' + JSON.stringify(dgValid));
+      }
+    } else if (!dgValid.reasons.includes('lean4_lake_unavailable')) {
+      throw new Error('Unexpected DraftQualityGate rejection without kernel: ' + JSON.stringify(dgValid));
+    }
+  } finally {
+    try { fs.rmSync(tmpSchemaReports, { recursive: true, force: true }); } catch (_) {}
+  }
+
   console.log('IDE_BRIDGE_OK');
   bridge.disposeMcpPool();
 })().catch(e => { console.error(e); process.exit(1); });

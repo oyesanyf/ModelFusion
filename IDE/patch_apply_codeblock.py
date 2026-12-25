@@ -30,7 +30,8 @@ def patch_extension_js(file_path, force_validate=False):
         ('hadError && codeBlock2?.resource' in content or 'codeBlock2 && codeBlock2.resource' in content) and
         'this._pendingEdit.saveListener = saveListener;' in content and
         '"avo": "editAgent"' in content and
-        '_isQaOrInformationalRequest' in content
+        '_isQaOrInformationalRequest' in content and
+        'isConversationalFollowUp' in content
     )
     if already_patched:
         print(f"  [OK] Already patched: {file_path}", flush=True)
@@ -202,7 +203,7 @@ def patch_extension_js(file_path, force_validate=False):
     vsc_id = m_vsc.group(1) if m_vsc else "vscode15"
 
     try_inline_regex = re.compile(
-        r'(\n\s*)_tryInlineApply\s*\([^)]*\)\s*\{.*?(\n\s*)\_findCliBinary\s*\(\)',
+        r'(\n\s*)(?:_isQaOrInformationalRequest\s*\([^)]*\)\s*\{.*?)?_tryInlineApply\s*\([^)]*\)\s*\{.*?(\n\s*)\_findCliBinary\s*\(\)',
         re.DOTALL
     )
 
@@ -220,26 +221,25 @@ def patch_extension_js(file_path, force_validate=False):
           "explain", "summary", "summarization", "summarize",
           "sentiment", "ner", "command", "commands", "help",
           "stats", "statsd", "sysinfo", "sys-info", "keys", "api-keys",
-          "tasks", "doc", "docs", "table-question-answering",
+          "tasks", "doc", "docs", "browser", "browser-agent", "table-question-answering",
           "visual-question-answering", "document-question-answering",
           "reading-level-assessment", "bias-detection", "hallucination-detection"
         ]);
         if (cmd && qaCommands.has(cmd)) {{
           return true;
         }}
-        const qaStarters = [
-          "what ", "what's ", "whats ", "why ", "how ", "when ", "where ", "who ", "which ",
-          "can you explain", "explain ", "tell me ", "describe ", "list ", "give me ",
-          "is there ", "are there ", "is it ", "does ", "do ", "did ", "could you ",
-          "should i ", "would it ", "meaning of ", "difference between ", "pros and cons",
-          "help me understand", "show me how", "what is", "how to", "how do"
-        ];
-        const startsWithQuestion = qaStarters.some((starter) => q.startsWith(starter));
-        const infoKeywords = /\\b(variation|variations|alternative|alternatives|phrase|phrases|sentence|sentences|message|messages|wording|idea|ideas|definition|definitions|meaning|explanation|pros and cons|difference|reasons?)\\b/i;
-        const hasCodeAction = /\\b(generate|create|write|implement|build|code|fix|refactor|optimize|patch|rewrite|edit)\\b.*\\b(file|script|function|class|program|circuit|pipeline|algorithm|code|tests?)\\b/i.test(q);
-        if (startsWithQuestion && !hasCodeAction) {{
+        const isConversationalFollowUp =
+          /^(what|what's|whats|why|how|when|where|who|which|whose|whom|is|are|was|were|do|does|did|can|could|would|should|will|have|has|had|tell me|explain|describe|clarify|compare|summarize|review)\\b/i.test(q) &&
+          !/\\b(can you|could you|please)\\s+(create|write|wrie|generate|build|implement|scaffold|fix|patch|refactor|edit|modify|rewrite)\\b/i.test(q);
+        const hasExplicitCodeVerb = /\\b(generate|create|write|wrie|implement|build|scaffold|fix|refactor|optimize|patch|rewrite|edit|modify|createfile|newfile)\\b/i.test(q);
+        const hasExplicitCodeArtifact =
+          /\\b(code|file|javafile|javacode|pyfile|pythonfile|rustfile|jsfile|tsfile|cppfile|gofile|script|function|class|program|module|component|unit test|tests?)\\b/i.test(q) ||
+          /\\b[a-z0-9_-]+\\.(?:py|rs|js|ts|jsx|tsx|java|cpp|c|h|cs|go|rb|php|html|css|sql|json|yaml|yml)\\b/i.test(q);
+        const hasCodeAction = hasExplicitCodeVerb && hasExplicitCodeArtifact;
+        if (isConversationalFollowUp) {{
           return true;
         }}
+        const infoKeywords = /\\b(variation|variations|alternative|alternatives|phrase|phrases|sentence|sentences|message|messages|wording|idea|ideas|definition|definitions|meaning|explanation|pros and cons|difference|reasons?|what about)\\b/i;
         if (infoKeywords.test(q) && !hasCodeAction) {{
           return true;
         }}
@@ -257,20 +257,20 @@ def patch_extension_js(file_path, force_validate=False):
         const codeCommands = new Set([
           "evolve", "evovle", "avo", "generate", "datascience", "data-science",
           "dataanalyst", "data-analyst", "jupyter", "fix", "refactor", "tests",
-          "optimize", "security", "code-vulnerability-detection", "comment", "comments"
+          "optimize", "security", "code-vulnerability-detection", "comment", "comments",
+          "createfile", "create-file", "create_file", "newfile", "new-file", "new_file"
         ]);
         if (cmd && codeCommands.has(cmd)) {{
           return true;
         }}
-        const codeActionRegex = /\\b(generate|create|write|implement|build|make|add|fix|refactor|optimize|patch|rewrite|edit|debug|repair)\\b.*\\b(code|file|script|function|class|program|circuit|module|component|pipeline|unit test|tests?)\\b/i;
-        if (codeActionRegex.test(q)) {{
+        if (/\\b(javafile|javacode|pyfile|pythonfile|rustfile|jsfile|tsfile|cppfile|gofile|wrie|createfile|newfile)\\b/i.test(q)) {{
           return true;
         }}
-        const langFileRegex = /\\b(python|rust|javascript|typescript|c\\+\\+|cpp|c#|golang|java|html|css|sql)\\b.*\\b(code|file|script|program|function|class)\\b/i;
-        if (langFileRegex.test(q)) {{
-          return true;
-        }}
-        return false;
+        const hasExplicitCodeVerb = /\\b(generate|create|write|wrie|implement|build|scaffold|fix|refactor|optimize|patch|rewrite|edit|modify)\\b/i.test(q);
+        const hasExplicitCodeArtifact =
+          /\\b(code|file|javafile|javacode|pyfile|pythonfile|rustfile|jsfile|tsfile|script|function|class|program|module|component|pipeline|unit test|tests?)\\b/i.test(q) ||
+          /\\b[a-z0-9_-]+\\.(?:py|rs|js|ts|jsx|tsx|java|cpp|c|h|cs|go|rb|php|html|css|sql|json|yaml|yml)\\b/i.test(q);
+        return hasExplicitCodeVerb && hasExplicitCodeArtifact;
       }}
       _tryInlineApply(responseText, userQuery, slashCommand) {{
         if (!responseText || this._inlineDiff.hasPendingEdit) {{
@@ -368,7 +368,7 @@ def patch_extension_js(file_path, force_validate=False):
         }}
       }}{suffix}_findCliBinary()'''
 
-    if '_isQaOrInformationalRequest' in content:
+    if '_isQaOrInformationalRequest' in content and 'isConversationalFollowUp' in content:
         print(f"  [INFO] _tryInlineApply already QA-excluded in {file_path}", flush=True)
     elif '_tryInlineApply' in content and '_findCliBinary' in content and try_inline_regex.search(content):
         new_content = try_inline_regex.sub(replace_try_inline, content)

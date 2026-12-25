@@ -320,6 +320,24 @@ def verify_via_msi_database(msi_path):
 
             print(f"[OK] Total file entries in MSI database: {len(files_in_msi)}")
 
+            # Also inspect Directory table for migrated skill folders
+            dirs_in_msi = set()
+            hDirView = wintypes.HANDLE()
+            if msi.MsiDatabaseOpenViewW(hDb, "SELECT DefaultDir FROM Directory", ctypes.byref(hDirView)) == 0 and hDirView.value:
+                try:
+                    if msi.MsiViewExecute(hDirView, None) == 0:
+                        hDirRec = wintypes.HANDLE()
+                        while msi.MsiViewFetch(hDirView, ctypes.byref(hDirRec)) == 0:
+                            dbuf = ctypes.create_unicode_buffer(512)
+                            dsz = wintypes.DWORD(512)
+                            msi.MsiRecordGetStringW(hDirRec, 1, dbuf, ctypes.byref(dsz))
+                            dname = dbuf.value.split("|")[-1].lower()
+                            if dname:
+                                dirs_in_msi.add(dname)
+                            msi.MsiCloseHandle(hDirRec)
+                finally:
+                    msi.MsiCloseHandle(hDirView)
+
             critical_files = [
                 ("cli.exe", 10_000_000),
                 ("hf_models.db", 50_000),
@@ -331,6 +349,11 @@ def verify_via_msi_database(msi_path):
                 ("critic_evaluator.py", 500),
                 ("rest_rl_daemon.py", 1000),
                 ("sandbox.py", 1000),
+                ("program_scope_schema.py", 1000),
+                ("DraftQualityGate.lean", 500),
+                ("ExplorablePathAccuracyInvariants.lean", 500),
+                ("rfchunt_bridge_cli.py", 500),
+                ("SKILL.md", 100),
             ]
 
             missing = []
@@ -349,6 +372,16 @@ def verify_via_msi_database(msi_path):
                 else:
                     print(f"  [PASS] {fname} verified in MSI database ({files_in_msi[fname.lower()]} bytes)")
 
+            for req_skill_dir in (
+                "rfchunt-program-scope-schema",
+                "rfchunt-codebase-grounding",
+                "rfchunt-evidence-verification",
+            ):
+                if req_skill_dir.lower() not in dirs_in_msi:
+                    missing.append(f"Missing migrated skill directory in MSI: {req_skill_dir}")
+                else:
+                    print(f"  [PASS] Skill directory '{req_skill_dir}' verified in MSI Directory table")
+
             if missing:
                 print(f"\n[FAIL] MSI Database Verification FAILED with {len(missing)} error(s):")
                 for m in missing:
@@ -364,12 +397,69 @@ def verify_via_msi_database(msi_path):
     finally:
         msi.MsiCloseHandle(hDb)
 
+
+def verify_staging_directory(pack_dir):
+    """Verify staged RFCHunt, ProgramScopeSchema, Lean 4 gates, bridge CLI, and skills on disk."""
+    pack_abs = os.path.abspath(pack_dir)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    failures = []
+
+    required_paths = [
+        os.path.join(repo_root, "mcp", "rfchunt", "engine", "program_scope_schema.py"),
+        os.path.join(repo_root, "mcp", "rfchunt", "formal", "lean4", "DraftQualityGate.lean"),
+        os.path.join(repo_root, "mcp", "rfchunt", "formal", "lean4", "ExplorablePathAccuracyInvariants.lean"),
+        os.path.join(repo_root, "scripts", "rfchunt_bridge_cli.py"),
+        os.path.join(repo_root, "scripts", "sync_rfchunt_local.py"),
+        os.path.join(repo_root, "skills", "rfchunt-program-scope-schema", "SKILL.md"),
+        os.path.join(repo_root, "skills", "rfchunt-codebase-grounding", "SKILL.md"),
+    ]
+    if os.path.isdir(pack_abs):
+        vdir = find_versioned_dir(pack_abs)
+        app_bases = [os.path.join(pack_abs, "resources", "app")]
+        if vdir:
+            app_bases.append(os.path.join(pack_abs, vdir, "resources", "app"))
+        for app_base in app_bases:
+            required_paths.extend([
+                os.path.join(app_base, "mcp", "rfchunt", "engine", "program_scope_schema.py"),
+                os.path.join(app_base, "mcp", "rfchunt", "formal", "lean4", "DraftQualityGate.lean"),
+                os.path.join(app_base, "scripts", "rfchunt_bridge_cli.py"),
+            ])
+            skills_root = os.path.join(app_base, "extensions", "copilot", "assets", "prompts", "skills")
+            if os.path.isdir(skills_root):
+                for sname in ("rfchunt-program-scope-schema", "rfchunt-codebase-grounding"):
+                    required_paths.append(os.path.join(skills_root, sname, "SKILL.md"))
+
+    for req_p in required_paths:
+        if not os.path.isfile(req_p):
+            failures.append(f"Missing staged artifact: {req_p}")
+        else:
+            print(f"  [PASS] Staged artifact verified: {req_p}")
+
+    if failures:
+        print(f"\n[FAIL] Staging verification FAILED with {len(failures)} error(s):")
+        for f in failures:
+            print(f"  - {f}")
+        sys.exit(1)
+    print("\n[SUCCESS] Staging directory verification passed!")
+    sys.exit(0)
+
+
 def main():
     print("============================================================")
     print("[VERIFY] HugOS MSI Payload & Configuration Suite")
     print("============================================================")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
+    if "--staging" in sys.argv:
+        idx = sys.argv.index("--staging")
+        pack_dir = (
+            sys.argv[idx + 1]
+            if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("--")
+            else os.path.join(script_dir, "VSCode-win32-x64")
+        )
+        verify_staging_directory(pack_dir)
+        return
+
     msi_path = (
         os.path.abspath(sys.argv[1].strip().strip('\"\''))
         if len(sys.argv) > 1 and not sys.argv[1].startswith("--")

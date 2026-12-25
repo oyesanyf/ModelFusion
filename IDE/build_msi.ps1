@@ -332,6 +332,27 @@ if (Test-Path $scriptsSrcPath) {
     Write-Host "[OK] Copied python helper scripts to: $scriptsDestDir" -ForegroundColor Green
 }
 
+# 4.61 Stage ModelFusion <-> RFCHunt bridge CLI scripts into packaged folder
+$rootScriptsDir = Join-Path (Split-Path $PSScriptRoot -Parent) "scripts"
+$bridgeCliSrc = Join-Path $rootScriptsDir "rfchunt_bridge_cli.py"
+$syncLocalSrc = Join-Path $rootScriptsDir "sync_rfchunt_local.py"
+$packRootScriptsDir = Join-Path $vsCodePackDir "scripts"
+$packAppScriptsDir = Join-Path $vsCodePackDir "resources\app\scripts"
+foreach ($sTargetDir in @($packRootScriptsDir, $packAppScriptsDir)) {
+    if (-not (Test-Path $sTargetDir)) {
+        New-Item -ItemType Directory -Force -Path $sTargetDir | Out-Null
+    }
+    if (Test-Path $bridgeCliSrc) {
+        Copy-Item -Path $bridgeCliSrc -Destination (Join-Path $sTargetDir "rfchunt_bridge_cli.py") -Force
+    }
+    if (Test-Path $syncLocalSrc) {
+        Copy-Item -Path $syncLocalSrc -Destination (Join-Path $sTargetDir "sync_rfchunt_local.py") -Force
+    }
+}
+if (Test-Path $bridgeCliSrc) {
+    Write-Host "[OK] Staged rfchunt_bridge_cli.py into packaged scripts/ and resources/app/scripts/" -ForegroundColor Green
+}
+
 # 4.65 Copy ReST-RL subsystem and config into packaged folders (root and all versioned runtimes)
 $restRlSrc = Join-Path $PSScriptRoot "rest_rl"
 if (Test-Path $restRlSrc) {
@@ -587,6 +608,18 @@ foreach ($tDir in $targetExtDirs) {
     if (Test-Path $pkgSrc) {
         Copy-Item -Path $pkgSrc -Destination (Join-Path $tDir "package.json") -Force
     }
+    # Sync assets/prompts/skills/ (both extension-local and git-tracked repo skills/)
+    $skillsDst = Join-Path $tDir "assets\prompts\skills"
+    $skillsSrc = Join-Path $srcExtDir "assets\prompts\skills"
+    if (Test-Path $skillsSrc) {
+        if (-not (Test-Path $skillsDst)) { New-Item -ItemType Directory -Force -Path $skillsDst | Out-Null }
+        Copy-Item -Path "$skillsSrc\*" -Destination $skillsDst -Recurse -Force
+    }
+    $trackedSkillsSrc = Join-Path (Split-Path $PSScriptRoot -Parent) "skills"
+    if (Test-Path $trackedSkillsSrc) {
+        if (-not (Test-Path $skillsDst)) { New-Item -ItemType Directory -Force -Path $skillsDst | Out-Null }
+        Copy-Item -Path "$trackedSkillsSrc\*" -Destination $skillsDst -Recurse -Force
+    }
     # Sync avo/
     $avoSrc = Join-Path $srcExtDir "avo"
     $avoDst = Join-Path $tDir "avo"
@@ -814,6 +847,14 @@ if (Test-Path $srcRfcHuntDir) {
         Copy-Item -Path $srcLeanOracle -Destination (Join-Path $dstToolsBin "rfchunt-lean-oracle.exe") -Force
         Write-Host "[OK] Staged compiled LeanGate oracle rfchunt-lean-oracle.exe into packaged mcp\rfchunt" -ForegroundColor Green
     }
+    foreach ($reqRfcFile in @("engine\program_scope_schema.py", "formal\lean4\DraftQualityGate.lean", "formal\lean4\ExplorablePathAccuracyInvariants.lean")) {
+        $reqRfcPath = Join-Path $dstRfcHuntDir $reqRfcFile
+        if (-not (Test-Path $reqRfcPath)) {
+            Write-Host "[ERROR] Required staged mcp\rfchunt artifact missing: $reqRfcPath" -ForegroundColor Red
+            Exit 1
+        }
+    }
+    Write-Host "[OK] Verified staged ProgramScopeSchema & Lean 4 gates in $dstRfcHuntDir" -ForegroundColor Green
 } else {
     Write-Host "[WARN] Bundled mcp\rfchunt not found at $srcRfcHuntDir" -ForegroundColor Yellow
 }
@@ -866,6 +907,16 @@ foreach ($vDir in $versionedDirs) {
     $srcPkg = Join-Path $vsCodePackDir "resources\app\extensions\copilot\package.json"
     if (Test-Path $srcPkg) {
         Copy-Item -Path $srcPkg -Destination (Join-Path $vCopilotDir "package.json") -Force
+    }
+    # 3b. Copilot assets/prompts/skills/
+    $srcCopilotSkills = Join-Path $vsCodePackDir "resources\app\extensions\copilot\assets\prompts\skills"
+    if (Test-Path $srcCopilotSkills) {
+        $vCopilotSkillsDir = Join-Path $vCopilotDir "assets\prompts\skills"
+        if (-not (Test-Path $vCopilotSkillsDir)) {
+            New-Item -ItemType Directory -Force -Path $vCopilotSkillsDir | Out-Null
+        }
+        Copy-Item -Path "$srcCopilotSkills\*" -Destination $vCopilotSkillsDir -Recurse -Force
+        Write-Host "[OK] Synced copilot assets\prompts\skills to versioned dir: $vCopilotSkillsDir" -ForegroundColor Green
     }
     
     # 4. Copilot dist/{extension.js,test-extension.js,sanity-test-extension.js,rfchunt_ide_bridge.js,director_orchestrator.js,director_log_router.js}
@@ -967,6 +1018,20 @@ foreach ($vDir in $versionedDirs) {
             New-Item -ItemType Directory -Force -Path $vLakeBinDir | Out-Null
             Copy-Item -Path $srcVOracle -Destination (Join-Path $vLakeBinDir "rfchunt-lean-oracle.exe") -Force
         }
+        foreach ($reqVRfcFile in @("engine\program_scope_schema.py", "formal\lean4\DraftQualityGate.lean")) {
+            $reqVRfcPath = Join-Path $vRfcHuntDir $reqVRfcFile
+            if (-not (Test-Path $reqVRfcPath)) {
+                Write-Host "[ERROR] Required versioned mcp\rfchunt artifact missing: $reqVRfcPath" -ForegroundColor Red
+                Exit 1
+            }
+        }
+    }
+    # 8. Bridge CLI scripts
+    $srcAppScripts = Join-Path $vsCodePackDir "resources\app\scripts\rfchunt_bridge_cli.py"
+    if (Test-Path $srcAppScripts) {
+        $vScriptsDir = Join-Path $vAppDir "scripts"
+        if (-not (Test-Path $vScriptsDir)) { New-Item -ItemType Directory -Force -Path $vScriptsDir | Out-Null }
+        Copy-Item -Path $srcAppScripts -Destination (Join-Path $vScriptsDir "rfchunt_bridge_cli.py") -Force
     }
     Write-Host "[OK] Fully synchronized versioned runtime directory: $($vDir.Name)" -ForegroundColor Green
 }

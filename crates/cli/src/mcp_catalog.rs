@@ -73,9 +73,28 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
             "cmd": "@agent browser ",
             "icon": "🌐",
             "category": "web",
-            "label": "Browser Automation",
-            "description": "Navigate, interact, and automate web workflows",
-            "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string", "description": "Input text or instructions for Browser Automation"}, "file": {"type": "string", "description": "Optional file path or target dataset"}, "gpu": {"type": "boolean", "description": "Enable GPU acceleration"}}, "required": ["prompt"]}
+            "label": "Browser Automation (/browser)",
+            "description": "Unified HugOS Browser CDP & AgentGoal automation supporting subcommands: status, launch, tabs, open <url_or_domain>, navigate <url_or_domain>, click <target>, type <target> <text>, extract, screenshot, close, and natural-language goals",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Browser subcommand or natural-language goal: status, launch, tabs, open <url_or_domain>, navigate <url_or_domain>, click <target>, type <target> <text>, extract, screenshot, close, or multi-step AgentGoal instruction"
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "launch", "tabs", "open", "navigate", "click", "type", "extract", "screenshot", "close", "goal"],
+                        "description": "Optional explicit /browser subcommand action"
+                    },
+                    "url": {"type": "string", "description": "Optional http:// or https:// URL or bare domain for open/navigate/extract"},
+                    "cdp_port": {"type": "integer", "default": 9222, "description": "Loopback Chromium remote debugging port (default 9222)"},
+                    "auto_launch": {"type": "boolean", "default": true, "description": "Automatically launch HugOS Browser when CDP is offline"},
+                    "file": {"type": "string", "description": "Optional file path or target dataset"},
+                    "gpu": {"type": "boolean", "description": "Enable GPU acceleration"}
+                },
+                "required": ["prompt"]
+            }
         }),
         serde_json::json!({
             "name": "video",
@@ -1834,5 +1853,104 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
                 }
             }
         }),
+        serde_json::json!({
+            "name": "rfchunt_program_scope_build",
+            "cmd": "@agent program-schema ",
+            "icon": "📋",
+            "category": "security",
+            "label": "RFCHunt Program Scope & Policy Schema Builder",
+            "description": "Parse a HackerOne / bug bounty program's policy_scopes, structured scopes, inline policy, email rules, and external criteria URLs into a canonical persisted ProgramScopeSchema before testing",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "program_handle": {"type": "string", "description": "Program handle matching ^[A-Za-z0-9_-]{1,64}$ (e.g. 'okg', 'shopify')"},
+                    "policy_scopes_url": {"type": "string", "description": "Optional HTTPS HackerOne policy_scopes URL (e.g. https://hackerone.com/okg/policy_scopes)"},
+                    "external_policy_urls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of SSRF-guarded HTTPS external policy/criteria URLs (e.g. https://www.shopify.com/bugbounty/criteria?q=ineligible-issues)"
+                    },
+                    "policy_text": {"type": "string", "description": "Optional inline program policy text"},
+                    "allow_network": {"type": "boolean", "default": false, "description": "Permit opt-in HTTPS fetches of policy_scopes / external criteria URLs (ignored under RFCHUNT_OFFLINE=1)"},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Parse and return schema without persisting to disk"},
+                    "reports_dir": {"type": "string", "description": "Optional reports directory where program_schemas/<handle>.json is stored"}
+                },
+                "required": ["program_handle"]
+            }
+        }),
+        serde_json::json!({
+            "name": "rfchunt_program_scope_evaluate",
+            "cmd": "@agent program-schema-check ",
+            "icon": "⚖️",
+            "category": "security",
+            "label": "RFCHunt Program Scope Schema Evaluator",
+            "description": "Evaluate a target repository, URL, asset identifier, or candidate finding JSON fail-closed against the persisted ProgramScopeSchema before testing or drafting",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "program_handle": {"type": "string", "description": "Program handle matching ^[A-Za-z0-9_-]{1,64}$"},
+                    "target_repo": {"type": "string", "description": "Optional target repository slug or URL"},
+                    "target_url": {"type": "string", "description": "Optional target URL to evaluate against structured scopes"},
+                    "asset_identifier": {"type": "string", "description": "Optional asset identifier (domain, CIDR, repo, app ID)"},
+                    "mode": {"type": "string", "enum": ["static", "live"], "default": "static", "description": "Evaluation mode: static or live"},
+                    "target_synced_to_latest": {"type": "boolean", "description": "Whether local git checkout is synced to latest upstream trunk"},
+                    "finding_json": {"type": "string", "description": "Optional candidate finding JSON payload to evaluate against program rules"}
+                },
+                "required": ["program_handle"]
+            }
+        }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_catalog_contains_program_scope_and_updated_browser_schema() {
+        let tools = get_master_mcp_tools();
+        let build_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rfchunt_program_scope_build")
+            .expect("rfchunt_program_scope_build must be registered");
+        assert!(build_tool["inputSchema"]["properties"]["program_handle"].is_object());
+        assert!(build_tool["inputSchema"]["properties"]["policy_scopes_url"].is_object());
+        assert!(build_tool["inputSchema"]["properties"]["external_policy_urls"].is_object());
+
+        let eval_tool = tools
+            .iter()
+            .find(|t| t["name"] == "rfchunt_program_scope_evaluate")
+            .expect("rfchunt_program_scope_evaluate must be registered");
+        assert!(eval_tool["inputSchema"]["properties"]["target_synced_to_latest"].is_object());
+        assert!(eval_tool["inputSchema"]["properties"]["finding_json"].is_object());
+
+        let browser_tool = tools
+            .iter()
+            .find(|t| t["name"] == "browser")
+            .expect("browser tool must be registered");
+        let desc = browser_tool["description"].as_str().unwrap_or("");
+        for kw in [
+            "status",
+            "launch",
+            "tabs",
+            "open",
+            "click",
+            "type",
+            "extract",
+            "screenshot",
+            "close",
+        ] {
+            assert!(
+                desc.contains(kw),
+                "browser description missing '{}': {}",
+                kw,
+                desc
+            );
+        }
+        assert!(browser_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "screenshot"));
+    }
 }
