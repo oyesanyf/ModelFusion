@@ -378,8 +378,104 @@ fn run_command_with_timeout(
     })
 }
 
+static COMPUTE_RES_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, SystemResourceSummary)>>> = std::sync::OnceLock::new();
+static SYSTEM_RES_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, SystemResourceSummary)>>> = std::sync::OnceLock::new();
+
+/// Fast live CPU/RAM/GPU-VRAM probe with a 5-second TTL cache (skips slow virtual/cloud disk enumeration).
+pub fn query_compute_resources() -> SystemResourceSummary {
+    let cache = COMPUTE_RES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(5) {
+                return cached.clone();
+            }
+        }
+    }
+
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::new()
+            .with_memory(sysinfo::MemoryRefreshKind::everything())
+            .with_cpu(sysinfo::CpuRefreshKind::new()),
+    );
+
+    let total_ram_gb = sys.total_memory() as f64 / 1_073_741_824.0;
+    let free_ram_gb = sys.available_memory() as f64 / 1_073_741_824.0;
+
+    let cpus = sys.cpus();
+    let logical_cores = cpus.len();
+    let cpu_name = cpus
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Generic CPU".to_string());
+
+    let mut gpu_name = "None / Integrated".to_string();
+    let mut total_vram_mb = 0u64;
+    let mut free_vram_mb = 0u64;
+    let mut has_gpu = false;
+
+    let mut nvidia_cmd = hidden_std_command("nvidia-smi");
+    nvidia_cmd.args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]);
+    if let Some(output) = run_command_with_timeout(nvidia_cmd, std::time::Duration::from_secs(2)) {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let parts: Vec<&str> = stdout.trim().split(',').map(|s| s.trim()).collect();
+            if parts.len() >= 3 {
+                gpu_name = parts[0].to_string();
+                total_vram_mb = parts[1].parse::<u64>().unwrap_or(0);
+                free_vram_mb = parts[2].parse::<u64>().unwrap_or(0);
+                has_gpu = true;
+            }
+        }
+    }
+
+    if !has_gpu && cfg!(windows) {
+        let mut wmic_cmd = hidden_std_command("wmic");
+        wmic_cmd.args(["path", "win32_videocard", "get", "name"]);
+        if let Some(output) = run_command_with_timeout(wmic_cmd, std::time::Duration::from_secs(2)) {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let lines: Vec<&str> = stdout.lines().map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "Name").collect();
+                if let Some(first_gpu) = lines.first() {
+                    gpu_name = first_gpu.to_string();
+                    let lower = gpu_name.to_lowercase();
+                    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("radeon") || lower.contains("rtx") || lower.contains("gtx") {
+                        has_gpu = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let summary = SystemResourceSummary {
+        cpu_name,
+        logical_cores,
+        total_ram_gb,
+        free_ram_gb,
+        gpu_name,
+        total_vram_mb,
+        free_vram_mb,
+        has_gpu,
+        free_disk_gb: 0.0,
+        total_disk_gb: 0.0,
+        disks: Vec::new(),
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), summary.clone()));
+    }
+    summary
+}
+
 /// Queries hardware resources (CPU, RAM, GPU VRAM, Disk) using native Rust sysinfo and bounded nvidia-smi / WMI probes.
 pub fn query_system_resources() -> SystemResourceSummary {
+    let sys_cache = SYSTEM_RES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = sys_cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(5) {
+                return cached.clone();
+            }
+        }
+    }
     let sys = sysinfo::System::new_with_specifics(
         sysinfo::RefreshKind::new()
             .with_memory(sysinfo::MemoryRefreshKind::everything())
@@ -470,7 +566,7 @@ pub fn query_system_resources() -> SystemResourceSummary {
     let total_disk_gb = total_disk_bytes as f64 / 1_073_741_824.0;
     let free_disk_gb = total_free_disk_bytes as f64 / 1_073_741_824.0;
 
-    SystemResourceSummary {
+    let full_summary = SystemResourceSummary {
         cpu_name,
         logical_cores,
         total_ram_gb,
@@ -482,7 +578,11 @@ pub fn query_system_resources() -> SystemResourceSummary {
         free_disk_gb,
         total_disk_gb,
         disks,
+    };
+    if let Ok(mut guard) = sys_cache.lock() {
+        *guard = Some((std::time::Instant::now(), full_summary.clone()));
     }
+    full_summary
 }
 
 /// Calculates the calibrated sweet spot model strictly based on GPU VRAM first, then CPU RAM.
@@ -1241,6 +1341,7 @@ pub async fn resolve_dynamic_ollama_model(
     endpoint: &str,
 ) -> String {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_millis(1500))
         .build()
         .unwrap_or_default();
@@ -1302,7 +1403,7 @@ pub async fn resolve_dynamic_ollama_model(
         }
     }
 
-    let sys = query_system_resources();
+    let sys = query_compute_resources();
     resolve_dynamic_ollama_model_from_state(requested_model, is_low_budget, &installed_models, &sys)
 }
 
@@ -1310,7 +1411,7 @@ pub async fn resolve_dynamic_ollama_model(
 /// Dynamically determine the optimal context window (num_ctx) for the chosen Ollama model.
 /// Balances context size against runtime available VRAM and RAM constraints to prevent GPU VRAM overflow and model reload stalls.
 fn select_context_window_for_model(_model: &str) -> u32 {
-    let sys_res = query_system_resources();
+    let sys_res = query_compute_resources();
     if sys_res.has_gpu && sys_res.free_vram_mb >= 16_000 {
         8192
     } else {
@@ -1651,6 +1752,7 @@ async fn generate_active_models_markdown(db_path_opt: Option<&str>) -> String {
 
     out.push_str("#### ⚡ 1. Local AI Engine (Ollama)\n");
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_millis(1500))
         .build()
         .unwrap_or_default();
@@ -7296,6 +7398,8 @@ pub async fn run_rfchunt_program_schema_action(
 
     let markdown = format_program_schema_markdown(&parsed);
     if let Some(obj) = parsed.as_object_mut() {
+        obj.insert("dry_run".to_string(), serde_json::Value::Bool(dry_run));
+        obj.insert("allow_network".to_string(), serde_json::Value::Bool(allow_network));
         obj.insert("markdown".to_string(), serde_json::Value::String(markdown));
     }
     Ok(parsed)
@@ -8136,7 +8240,11 @@ pub async fn run_rfchunt_director_action_ex(
             director_dry_run,
         )
         .await;
-        let synced_ok = freshness.target_synced_to_latest_upstream;
+        let explicit_synced_opt = normalized
+            .get("target_synced_to_latest")
+            .and_then(|v| v.as_bool());
+        let synced_ok = explicit_synced_opt.unwrap_or(freshness.target_synced_to_latest_upstream)
+            && freshness.target_synced_to_latest_upstream;
         director_target_freshness = serde_json::to_value(&freshness).unwrap_or(serde_json::Value::Null);
 
         let mut schema_parsed_ok = true;
@@ -8194,7 +8302,7 @@ pub async fn run_rfchunt_director_action_ex(
             return Err((400, format!("ProgramScopeSchema pre-test block: {}", reason)));
         }
 
-        if !director_dry_run && freshness.is_git_repo && !synced_ok {
+        if !director_dry_run && !synced_ok {
             return Err((
                 409,
                 format!(
@@ -8229,17 +8337,25 @@ pub async fn run_rfchunt_director_action_ex(
             facts.program_schema_parsed = schema_parsed_ok;
             facts.violates_program_schema_rule = schema_violated;
             facts.is_program_testing_freeze_active = false;
-            if let Ok(verdict) = run_rfchunt_draft_gate_verify_action(&facts).await {
-                if !verdict.passed {
+            match run_rfchunt_draft_gate_verify_action(&facts).await {
+                Ok(verdict) => {
+                    if !verdict.passed {
+                        return Err((
+                            409,
+                            format!(
+                                "Lean 4 DraftQualityGate blocked staging/promotion: {}",
+                                verdict.reasons.join(", ")
+                            ),
+                        ));
+                    }
+                    director_draft_gate = serde_json::to_value(&verdict).unwrap_or(serde_json::Value::Null);
+                }
+                Err((code, err_msg)) => {
                     return Err((
-                        409,
-                        format!(
-                            "Lean 4 DraftQualityGate blocked staging/promotion: {}",
-                            verdict.reasons.join(", ")
-                        ),
+                        if code == 400 { 400 } else { 409 },
+                        format!("Lean 4 DraftQualityGate verification failed closed: {}", err_msg),
                     ));
                 }
-                director_draft_gate = serde_json::to_value(&verdict).unwrap_or(serde_json::Value::Null);
             }
         }
     }
@@ -13561,13 +13677,23 @@ async fn run(args: Args) -> Result<()> {
         if let Some(task) = task_query {
             let task_clean = task.trim();
             if !task_clean.is_empty() {
-                let first_tok = task_clean.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                let lower_task = task_clean.to_ascii_lowercase();
+                let first_tok = lower_task.split_whitespace().next().unwrap_or("");
                 let is_structured_browser_cmd = matches!(
-                    first_tok.as_str(),
+                    first_tok,
                     "status" | "launch" | "start" | "tabs" | "list" | "open" | "navigate" | "goto" | "visit"
                     | "click" | "type" | "extract" | "scrape" | "screenshot" | "close" | "help" | "goal"
                 );
-                if is_structured_browser_cmd {
+                let looks_like_url_or_scheme = lower_task.contains("://")
+                    || lower_task.starts_with("file:")
+                    || lower_task.starts_with("javascript:")
+                    || lower_task.starts_with("data:")
+                    || lower_task.starts_with("chrome:")
+                    || lower_task.starts_with("about:")
+                    || lower_task.starts_with("vbscript:");
+                let is_single_token = !task_clean.contains(char::is_whitespace);
+
+                if is_structured_browser_cmd || looks_like_url_or_scheme || is_single_token {
                     let res = modelfusion_core::browser::execute_browser_command(task_clean, port, true).await;
                     println!("{}", res.markdown);
                     if let Some(err) = res.error {
@@ -13575,8 +13701,27 @@ async fn run(args: Args) -> Result<()> {
                     }
                     return Ok(());
                 }
+
+                // Multi-word natural-language goal: fail closed on any embedded IMDS / unsafe-scheme URL
+                for tok in task_clean.split_whitespace() {
+                    let tok_clean = tok.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '`' | ',' | ';' | ')'));
+                    let tok_low = tok_clean.to_ascii_lowercase();
+                    if tok_low.contains("://")
+                        || tok_low.starts_with("file:")
+                        || tok_low.starts_with("javascript:")
+                        || tok_low.starts_with("data:")
+                        || tok_low.starts_with("chrome:")
+                        || tok_low.starts_with("about:")
+                        || tok_low.starts_with("vbscript:")
+                    {
+                        if let Err(err) = modelfusion_core::browser::validate_general_browser_url(tok_clean) {
+                            anyhow::bail!("Blocked unsafe URL in browser goal: {}", err);
+                        }
+                    }
+                }
+
                 println!("🌐 [BROWSER] Executing autonomous task: \"{}\"", task_clean);
-                let is_url = task_clean.starts_with("http://") || task_clean.starts_with("https://") || task_clean.starts_with("file://");
+                let is_url = task_clean.starts_with("http://") || task_clean.starts_with("https://");
 
                 if !suite.cdp.is_available().await {
                     println!("🌐 [BROWSER] Chromium CDP session offline. Auto-launching HugOS Browser...");
@@ -14991,6 +15136,58 @@ pub fn is_technical_or_coding_followup(
 }
 
 /// Returns true ONLY when the latest user turn is non-coding prose and not a technical/coding follow-up.
+/// Extracts a standalone single-line `/browser`, `@browser`, or `@agent browser` command
+/// for instantaneous zero-overhead dispatch in `POST /orchestrate` (returns `None` on
+/// non-browser prompts or multi-command `&` / `+` chains).
+pub fn extract_direct_browser_command(latest_user: &str) -> Option<String> {
+    let trimmed = latest_user.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return None;
+    }
+    if trimmed.contains(" & ") || trimmed.contains(" + ") {
+        return None;
+    }
+    let mut s = trimmed;
+    loop {
+        let low = s.to_ascii_lowercase();
+        if low.starts_with("user:") {
+            s = s[5..].trim();
+        } else if low.starts_with("human:") {
+            s = s[6..].trim();
+        } else if low.starts_with("system:") {
+            s = s[7..].trim();
+        } else {
+            break;
+        }
+    }
+    let low = s.to_ascii_lowercase();
+    for agent_pfx in ["@agent", "@command", "@commands", "@modelfusion", "@hugos"] {
+        if low.starts_with(agent_pfx) {
+            let rest = &s[agent_pfx.len()..];
+            if rest.is_empty() {
+                return None;
+            }
+            if rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == '/') {
+                s = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+                break;
+            }
+        }
+    }
+    let low2 = s.to_ascii_lowercase();
+    for pfx in ["/browser", "@browser", "browser"] {
+        if low2 == pfx {
+            return Some(String::new());
+        }
+        if low2.starts_with(pfx) {
+            let rest = &s[pfx.len()..];
+            if rest.starts_with(char::is_whitespace) {
+                return Some(rest.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn should_apply_no_code_guard(
     latest_user: &str,
     prior_turns: &[OrchestrateChatTurn],
@@ -18827,6 +19024,9 @@ async fn run_server(port: u16, db_path: Option<String>, enable_slash_commands: b
 
     std::thread::spawn(|| {
         let _ = model_selection::memory::ensure_ffmpeg_available();
+    });
+    std::thread::spawn(|| {
+        let _ = query_compute_resources();
     });
 
     loop {
@@ -24663,6 +24863,114 @@ public class ShortcutHelper {
                             .collect::<Vec<_>>()
                             .join("\n\n");
                     }
+
+                    let req_slash_opt = request_json.get("slash_commands").and_then(|v| v.as_bool());
+                    if req_slash_opt != Some(false) {
+                        let early_latest = if let Some(uq) = request_json.get("latest_user_query").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                            extract_latest_user_query(uq)
+                        } else if let Some(last_u) = extract_latest_user_turn_from_messages(&normalized_turns) {
+                            let ex = extract_latest_user_query(&last_u);
+                            if !ex.trim().is_empty() { ex } else { last_u }
+                        } else {
+                            extract_latest_user_query(&prompt)
+                        };
+                        let explicit_sigil = early_latest.trim_start().starts_with('/') || early_latest.trim_start().starts_with('@');
+                        let allow_browser_early = req_slash_opt.unwrap_or(!is_openai_compat || slash_enabled || explicit_sigil);
+                        if allow_browser_early {
+                            if let Some(q_trim) = extract_direct_browser_command(&early_latest) {
+                            let cdp_port = request_json
+                                .get("cdp_port")
+                                .and_then(|v| v.as_u64())
+                                .map(|p| p.clamp(1, 65535) as u16)
+                                .unwrap_or(9222);
+                            let auto_launch = request_json
+                                .get("auto_launch")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            let browser_out = if q_trim.eq_ignore_ascii_case("approve") {
+                                let mut lock = get_browser_agent_lock().lock().await;
+                                if let Some(agent) = lock.as_mut() {
+                                    match agent.approve().await {
+                                        Ok(act_res) => format!(
+                                            "✅ **Safety Checkpoint Approved**\n\n- **Result**: {}\n- **Agent State**: `{:?}`\n\nResuming autonomous browser navigation...",
+                                            act_res.message,
+                                            agent.status()
+                                        ),
+                                        Err(e) => format!("⚠️ Failed to approve checkpoint: {}", e),
+                                    }
+                                } else {
+                                    "ℹ️ No active browser agent paused for approval.".to_string()
+                                }
+                            } else if q_trim.eq_ignore_ascii_case("abort") {
+                                let mut lock = get_browser_agent_lock().lock().await;
+                                if let Some(agent) = lock.as_mut() {
+                                    agent.abort("User issued /browser abort command");
+                                    "🛑 **Autonomous Browser Agent Aborted**\n\nThe active browser agent was safely stopped and control returned to user.".to_string()
+                                } else {
+                                    "ℹ️ No active browser agent running to abort.".to_string()
+                                }
+                            } else {
+                                let mut res = modelfusion_core::browser::execute_browser_command(
+                                    &q_trim,
+                                    cdp_port,
+                                    auto_launch,
+                                )
+                                .await;
+                                if q_trim.is_empty() || q_trim.eq_ignore_ascii_case("status") {
+                                    let lock = get_browser_agent_lock().lock().await;
+                                    if let Some(agent) = lock.as_ref() {
+                                        res.markdown.push_str(&format!(
+                                            "\n\n---\n🤖 **Autonomous Browser Agent**: `{:?}` (Steps: {}, Model: `{}`)",
+                                            agent.status(),
+                                            agent.history.len(),
+                                            agent.model
+                                        ));
+                                    }
+                                }
+                                res.markdown
+                            };
+
+                            let response_json = if request_path == "/v1/messages" {
+                                serde_json::json!({
+                                    "id": format!("msg-browser-{}", std::process::id()),
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": browser_out }],
+                                    "model": request_json["model"].as_str().unwrap_or("modelfusion"),
+                                    "stop_reason": "end_turn"
+                                })
+                            } else if is_openai_compat {
+                                serde_json::json!({
+                                    "id": format!("chatcmpl-browser-{}", std::process::id()),
+                                    "object": "chat.completion",
+                                    "created": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+                                    "model": request_json["model"].as_str().unwrap_or("modelfusion"),
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": { "role": "assistant", "content": browser_out },
+                                        "finish_reason": "stop"
+                                    }]
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "content": browser_out,
+                                    "response": browser_out,
+                                    "result": browser_out
+                                })
+                            };
+                            let body_str = response_json.to_string();
+                            let http_resp = format!(
+                                "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body_str.len(),
+                                body_str
+                            );
+                            let _ = socket.write_all(http_resp.as_bytes()).await;
+                            let _ = socket.flush().await;
+                            return;
+                            }
+                        }
+                    }
+
                     let mut session_repo_opt: Option<(modelfusion_core::memory::SqliteMemoryRepository, String)> = None;
                     if let Some(ref sid) = req_session_id {
                         let mem_db_path = resolve_memory_db_path(db_path_clone.as_deref());
@@ -24692,7 +25000,7 @@ public class ShortcutHelper {
                     }
                     let images_opt = request_json.get("images").and_then(|v| v.as_array());
                     let mut strategy = request_json["selection_strategy"].as_str().unwrap_or("multi_objective").to_string();
-                    let res = query_system_resources();
+                    let res = query_compute_resources();
                     let is_code_task = detect_if_coding_or_complicated(&prompt);
                     let prompt_len = prompt.len();
                     let complexity_val = if is_code_task { 0.7 } else if prompt_len > 300 { 0.6 } else { 0.3 };
@@ -26936,7 +27244,12 @@ sequenceDiagram
                         // Extract actual user message to check complexity.
                         // Always strip system XML blocks (attachments, environment info, memory, etc.)
                         // to isolate the actual query typed by the user.
-                        let user_msg_for_check = if allow_slash_commands {
+                        let user_msg_for_check = if !latest_user_segment.is_empty() {
+                            latest_user_segment.clone()
+                        } else if let Some(last_u) = extract_latest_user_turn_from_messages(&normalized_turns) {
+                            let ex = extract_latest_user_query(&last_u);
+                            if !ex.trim().is_empty() { ex } else { last_u }
+                        } else if allow_slash_commands {
                             extract_latest_user_query(&prompt)
                         } else {
                             prompt.clone()
@@ -34723,6 +35036,33 @@ public class Pr {
         assert_ne!(res.status, "ok");
         assert!(res.error.is_some());
         assert!(res.markdown.contains("/browser"));
+
+        // Direct browser command extractor for fast /orchestrate dispatch
+        assert_eq!(super::extract_direct_browser_command("/browser help").as_deref(), Some("help"));
+        assert_eq!(super::extract_direct_browser_command("@browser status").as_deref(), Some("status"));
+        assert_eq!(super::extract_direct_browser_command("@agent /browser tabs").as_deref(), Some("tabs"));
+        assert_eq!(super::extract_direct_browser_command("browser").as_deref(), Some(""));
+        assert_eq!(super::extract_direct_browser_command("What is the browser market share?"), None);
+        assert_eq!(super::extract_direct_browser_command("@agent stats & @agent browser status"), None);
+
+        // IMDS & unsafe scheme fail closed in execute_browser_command (used by CLI --browser)
+        let imds = modelfusion_core::browser::execute_browser_command(
+            "http://169.254.169.254/latest/meta-data/",
+            9222,
+            false,
+        )
+        .await;
+        assert_eq!(imds.status, "blocked");
+        assert!(imds.error.is_some());
+
+        let file_res = modelfusion_core::browser::execute_browser_command(
+            "file:///etc/passwd",
+            9222,
+            false,
+        )
+        .await;
+        assert_eq!(file_res.status, "blocked");
+        assert!(file_res.error.is_some());
     }
 
     #[tokio::test]

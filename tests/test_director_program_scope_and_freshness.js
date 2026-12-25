@@ -14,6 +14,7 @@
  */
 
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -580,6 +581,34 @@ async function main() {
       if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
       else process.env.RFCHUNT_OFFLINE = prevOffline;
       removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('7. Copilot dist/ mirrors match IDE/rfchunt_ide_bridge.js and IDE/director_orchestrator.js by SHA-256', async () => {
+    const sha256File = (filePath) =>
+      crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+
+    const pairs = [
+      [
+        path.join(REPO_ROOT, 'IDE', 'rfchunt_ide_bridge.js'),
+        path.join(REPO_ROOT, 'IDE', 'vscode', 'extensions', 'copilot', 'dist', 'rfchunt_ide_bridge.js'),
+      ],
+      [
+        path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'),
+        path.join(REPO_ROOT, 'IDE', 'vscode', 'extensions', 'copilot', 'dist', 'director_orchestrator.js'),
+      ],
+    ];
+
+    for (const [srcPath, distPath] of pairs) {
+      assert.ok(fs.existsSync(srcPath), `Missing IDE source file: ${srcPath}`);
+      assert.ok(fs.existsSync(distPath), `Missing Copilot dist mirror: ${distPath}`);
+      const srcHash = sha256File(srcPath);
+      const distHash = sha256File(distPath);
+      assert.strictEqual(
+        distHash,
+        srcHash,
+        `SHA-256 parity mismatch between ${path.relative(REPO_ROOT, srcPath)} (${srcHash}) and ${path.relative(REPO_ROOT, distPath)} (${distHash})`
+      );
     }
   });
 
