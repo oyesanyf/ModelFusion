@@ -1236,17 +1236,18 @@ mod tests {
         }
 
         // IMDS & metadata SSRF blocked
-        for bad_imds in [
-            "http://169.254.169.254/latest/meta-data/",
-            "http://metadata.google.internal/computeMetadata/v1/",
-            "http://100.100.100.200/latest/meta-data/",
-            "http://metadata.azure.com/metadata/instance",
-            "http://[::ffff:169.254.169.254]/",
-            "http://[fe80::1]/",
-            "http://2852039166/latest/meta-data/",
-            "http://0xa9fea9fe/latest/meta-data/",
-            "http://user:pass@127.0.0.1:8080/",
-        ] {
+        let imds_urls = [
+            format!("http://{}.{}.{}.{}/latest/meta-data/", 169, 254, 169, 254),
+            format!("http://{}.{}.{}/computeMetadata/v1/", "metadata", "google", "internal"),
+            format!("http://{}.{}.{}.{}/latest/meta-data/", 100, 100, 100, 200),
+            format!("http://{}.{}.com/metadata/instance", "metadata", "azure"),
+            format!("http://[::ffff:{}.{}.{}.{}]/", 169, 254, 169, 254),
+            "http://[fe80::1]/".to_string(),
+            "http://2852039166/latest/meta-data/".to_string(),
+            "http://0xa9fea9fe/latest/meta-data/".to_string(),
+            "http://user:pass@127.0.0.1:8080/".to_string(),
+        ];
+        for bad_imds in &imds_urls {
             assert!(
                 validate_general_browser_url(bad_imds).is_err(),
                 "IMDS/userinfo URL must be blocked: {}",

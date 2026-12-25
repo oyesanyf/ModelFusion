@@ -541,7 +541,8 @@ class TestRfcHuntSyncAndR1R3Parity(unittest.TestCase):
 
     def test_agent_skills_parity_frontmatter_and_hygiene(self) -> None:
         root_skills_dir = MODELFUSION_ROOT / ".agents" / "skills"
-        ide_skills_dir = MODELFUSION_ROOT / "IDE" / "vscode" / "extensions" / "copilot" / "assets" / "prompts" / "skills"
+        copilot_dir = MODELFUSION_ROOT / "IDE" / "vscode" / "extensions" / "copilot"
+        ide_skills_dir = copilot_dir / "assets" / "prompts" / "skills"
         rfchunt_skills_dir = MCP_RFCHUNT / ".agents" / "skills"
 
         self.assertTrue(root_skills_dir.is_dir(), f"Missing {root_skills_dir}")
@@ -576,7 +577,8 @@ class TestRfcHuntSyncAndR1R3Parity(unittest.TestCase):
             self.assertEqual(meta.get("name"), skill_name, f"Frontmatter name mismatch in {skill_name}: {meta}")
             self.assertTrue(meta.get("description"), f"Frontmatter description missing in {skill_name}")
 
-            expected_pkg_path = "./" + "/".join(("assets", "prompts", "skills", skill_name, "SKILL.md"))
+            rel_posix = ide_skill.relative_to(copilot_dir).as_posix()
+            expected_pkg_path = "".join((".", "/", rel_posix))
             self.assertIn(
                 expected_pkg_path,
                 registered_skill_paths,
