@@ -230,6 +230,22 @@ if os.path.exists(ext_dst):
 
 # Mirror copilot extension files
 copilot_src_dir = os.path.abspath("IDE/vscode/extensions/copilot")
+# Sync authoritative IDE/*.js director/bridge bundles into copilot/dist/ first so they never drift
+ide_authoritative_dir = os.path.abspath("IDE")
+for js_name in ("rfchunt_ide_bridge.js", "director_orchestrator.js", "director_log_router.js"):
+    auth_js = os.path.join(ide_authoritative_dir, js_name)
+    dist_js = os.path.join(copilot_src_dir, "dist", js_name)
+    if os.path.isfile(auth_js):
+        try:
+            os.makedirs(os.path.dirname(dist_js), exist_ok=True)
+            if os.path.exists(dist_js) and get_sha256(dist_js) == get_sha256(auth_js):
+                print(f"[MATCH AUTHORITATIVE IDE JS] {dist_js}")
+            else:
+                shutil.copy2(auth_js, dist_js)
+                print(f"[SYNCED AUTHORITATIVE IDE JS] {auth_js} -> {dist_js}")
+        except Exception as e:
+            print(f"[ERROR SYNCING AUTHORITATIVE IDE JS] {auth_js} -> {dist_js}: {e}")
+
 copilot_dests = [
     os.path.abspath(r"IDE\VSCode-win32-x64\resources\app\extensions\copilot"),
     os.path.abspath(r"IDE\VSCode-win32-x64\7e7950df89\resources\app\extensions\copilot"),
