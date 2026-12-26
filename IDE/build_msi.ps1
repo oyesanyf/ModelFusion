@@ -919,8 +919,8 @@ foreach ($vDir in $versionedDirs) {
         Write-Host "[OK] Synced copilot assets\prompts\skills to versioned dir: $vCopilotSkillsDir" -ForegroundColor Green
     }
     
-    # 4. Copilot dist/{extension.js,test-extension.js,sanity-test-extension.js,rfchunt_ide_bridge.js,director_orchestrator.js,director_log_router.js}
-    foreach ($bundleName in @('extension.js', 'test-extension.js', 'sanity-test-extension.js', 'rfchunt_ide_bridge.js', 'director_orchestrator.js', 'director_log_router.js')) {
+    # 4. Copilot dist/{extension.js,test-extension.js,sanity-test-extension.js,rfchunt_ide_bridge.js,director_orchestrator.js,director_log_router.js,openfrognano_coding_loop.js}
+    foreach ($bundleName in @('extension.js', 'test-extension.js', 'sanity-test-extension.js', 'rfchunt_ide_bridge.js', 'director_orchestrator.js', 'director_log_router.js', 'openfrognano_coding_loop.js')) {
         $srcExt = Join-Path $vsCodePackDir "resources\app\extensions\copilot\dist\$bundleName"
         if (Test-Path $srcExt) {
             $dstExt = Join-Path $vCopilotDistDir $bundleName

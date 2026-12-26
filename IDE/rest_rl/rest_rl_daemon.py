@@ -448,6 +448,12 @@ class RestRLDaemon:
                     )
                     task_to_run.diff_patch = diff_patch
 
+                    leangate_report = self.verify_with_leangate(
+                        task=task_to_run.task,
+                        candidate_code=rollout_result.best_candidate,
+                    )
+                    rollout_result.metadata["leangate_verification"] = leangate_report
+
                     # Record resolution review payload
                     resolution_payload = {
                         "task_id": task_to_run.task.task_id,
@@ -456,8 +462,9 @@ class RestRLDaemon:
                         "candidate_code": rollout_result.best_candidate,
                         "original_code": task_to_run.task.original_code,
                         "diff_patch": diff_patch,
-                        "passed": rollout_result.best_reward >= 1.0,
+                        "passed": (rollout_result.best_reward >= 1.0) and bool(leangate_report.get("passed", True)),
                         "direct_advantage": adv_str,
+                        "leangate_verification": leangate_report,
                     }
 
                     with self.task_lock:
@@ -496,6 +503,73 @@ class RestRLDaemon:
                     if self.task_queue and self.task_queue[0] == task_to_run.task.task_id:
                         self.task_queue.pop(0)
                     self.current_task_id = None
+
+    def verify_with_leangate(self, task: RLTask, candidate_code: str) -> Dict[str, Any]:
+        """
+        Post-patch LeanGate verification hook executed on completed coding rollouts.
+        Checks AST/hygiene invariants and invokes native leangate.exe when configured.
+        """
+        if not self.config.get("leangate_verify_every_task", True):
+            return {"passed": True, "skipped": True, "reason": "disabled_in_config"}
+
+        issues: List[str] = []
+        code_text = candidate_code or ""
+        lower_code = code_text.lower()
+
+        # 1. Hygiene & security checks (Zero-Touch PATH/Registry, no shell=True, no sorry/admit)
+        if "shell=true" in lower_code or "shell: true" in lower_code:
+            issues.append("forbidden_shell_true")
+        if "hkcu\\environment" in lower_code or "setenvironmentvariable" in lower_code:
+            issues.append("forbidden_registry_env_mutation")
+        if task.target_file.endswith(".lean") and any(tok in code_text for tok in ("sorry", "admit", "sorryAx")):
+            issues.append("forbidden_lean_sorry")
+
+        # 2. Python AST syntax check for Python targets
+        if task.target_file.endswith(".py") and code_text.strip():
+            try:
+                import ast
+                ast.parse(code_text)
+            except SyntaxError as exc:
+                issues.append(f"python_syntax_error:{exc.msg}")
+
+        # 3. Optional native LeanGate CLI check if leangate.json exists in workspace_root
+        cli_checked = False
+        leangate_exe = os.environ.get("LEANGATE_BIN", "").strip() or r"D:\harfile\LeanGate\target\release\leangate.exe"
+        ws_root = (task.workspace_root or "").strip()
+        if ws_root and os.path.isfile(leangate_exe):
+            cfg_cand = None
+            for rel_cfg in ("leangate.json", os.path.join("formal", "leangate.json")):
+                p = os.path.join(ws_root, rel_cfg)
+                if os.path.isfile(p):
+                    cfg_cand = p
+                    break
+            if cfg_cand:
+                import subprocess
+                cli_checked = True
+                creationflags = 0x08000000 if os.name == "nt" else 0
+                try:
+                    proc = subprocess.run(
+                        [leangate_exe, "--config", cfg_cand, "hygiene"],
+                        cwd=ws_root,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=30,
+                        shell=False,
+                        creationflags=creationflags,
+                    )
+                    if proc.returncode != 0:
+                        issues.append(f"leangate_cli_hygiene_failed:{(proc.stderr or proc.stdout or '').strip()[:200]}")
+                except Exception as exc:
+                    issues.append(f"leangate_cli_error:{exc}")
+
+        return {
+            "passed": len(issues) == 0,
+            "issues": issues,
+            "cli_checked": cli_checked,
+            "target_file": task.target_file,
+        }
 
     @staticmethod
     def _generate_diff(original: str, candidate: str, filename: str) -> str:

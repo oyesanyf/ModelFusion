@@ -31,6 +31,8 @@
       "subprocess.run"
     ]
   },
+  "coding_default_model": "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M",
+  "leangate_verify_every_task": true,
   "models": {
     "tier1": {
       "tier": 1,

@@ -656,10 +656,13 @@ pub fn calibrated_max_capable_model_and_panel_size(sys: &SystemResourceSummary) 
 /// - Code / DevOps / General -> Qwen 2.5 (qwen2.5:32b / 14b / 7b / 3b / 1.5b)
 pub fn calibrated_sweet_spot_model_for_task(sys: &SystemResourceSummary, task: &str) -> &'static str {
     let t = task.to_lowercase();
+    let is_coding = t.contains("code") || t.contains("coding") || t.contains("refactor") || t.contains("swe");
     let is_writing = t.contains("write") || t.contains("writing") || t.contains("prose") || t.contains("doc") || t.contains("essay") || t.contains("story") || t.contains("novel") || t.contains("narrative");
     let is_reasoning = t.contains("reason") || t.contains("logic") || t.contains("boost") || t.contains("deep");
 
-    if is_writing {
+    if is_coding && (sys.free_ram_gb >= 2.5 || sys.free_vram_mb >= 1_500) {
+        "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M"
+    } else if is_writing {
         if sys.has_gpu && sys.free_vram_mb >= 2_000 {
             if sys.free_vram_mb >= 16_000 {
                 "gemma2:27b"
@@ -763,9 +766,10 @@ pub fn provision_multi_model_fusion_for_hardware() {
     let _guard = Ipv6SuspensionGuard::acquire();
     let primary = select_ollama_model_for_hardware(false);
     let verifier = select_verifier_model_for_hardware();
-    eprintln!("📦 [PROVISIONING] Multi-model fusion configuration: Primary='{}', Verifier='{}', Vision='moondream', Embedding='embeddinggemma:latest' (~0.6 GB, 300M params)", primary, verifier);
+    let coding_default = "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M";
+    eprintln!("📦 [PROVISIONING] Multi-model fusion configuration: CodingDefault='{}', Primary='{}', Verifier='{}', Vision='moondream', Embedding='embeddinggemma:latest' (~0.6 GB, 300M params)", coding_default, primary, verifier);
 
-    for m in [primary, verifier, "moondream", "embeddinggemma:latest"] {
+    for m in [coding_default, primary, verifier, "moondream", "embeddinggemma:latest"] {
         eprintln!("🦙 [PROVISIONING] Pulling model: {}...", m);
         let mut cmd = hidden_std_command("ollama");
         cmd.args(["pull", m]);
@@ -883,6 +887,8 @@ pub const CANONICAL_HF_MODELS: &[CanonicalHfModel] = &[
     CanonicalHfModel { alias: "gemma-2-9b", repo_id: "google/gemma-2-9b-it", name: "Gemma 2 9B IT (Writing & Editing)", pipeline_tag: "text-generation" },
     CanonicalHfModel { alias: "gemma-2-2b", repo_id: "google/gemma-2-2b-it", name: "Gemma 2 2B IT (Light Writing)", pipeline_tag: "text-generation" },
     CanonicalHfModel { alias: "qwen2.5-coder-7b", repo_id: "Qwen/Qwen2.5-Coder-7B-Instruct", name: "Qwen 2.5 Coder 7B", pipeline_tag: "text-generation" },
+    CanonicalHfModel { alias: "openfrognano-4b", repo_id: "Tiiny/OpenFrogNano-4B", name: "OpenFrogNano-4B (Default Coding Agent)", pipeline_tag: "text-generation" },
+    CanonicalHfModel { alias: "openfrognano-4b-gguf", repo_id: "bartowski/Tiiny_OpenFrogNano-4B-GGUF", name: "OpenFrogNano-4B GGUF (Q4_K_M)", pipeline_tag: "text-generation" },
     CanonicalHfModel { alias: "flint", repo_id: "RecursiveSI/flint", name: "Recursive Flint 40B-A2.5B MoE", pipeline_tag: "text-generation" },
     CanonicalHfModel { alias: "phi-4", repo_id: "microsoft/phi-4", name: "Phi-4 14B Reasoning", pipeline_tag: "text-generation" },
     CanonicalHfModel { alias: "foundation-sec", repo_id: "fdtn-ai/foundation-sec-8b", name: "Foundation-Sec 8B", pipeline_tag: "text-generation" },
@@ -1238,7 +1244,7 @@ pub fn resolve_dynamic_ollama_model_from_state(
         let req_clean = req.trim();
         let is_legacy_tiny_override = req_clean.eq_ignore_ascii_case("qwen2.5:1.5b")
             && !is_low_budget
-            && (is_installed("flint:latest") || is_installed("qwen2.5:7b") || is_installed("gemma2:9b") || is_installed("qwen2.5:32b"));
+            && (is_installed("hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M") || is_installed("flint:latest") || is_installed("qwen2.5:7b") || is_installed("gemma2:9b") || is_installed("qwen2.5:32b"));
         if !req_clean.is_empty() && req_clean != "auto" && req_clean != "default" && !is_legacy_tiny_override {
             let fits = model_fits_memory(req_clean, sys.free_ram_gb, sys.free_vram_mb, sys.has_gpu);
             let installed = is_installed(req_clean);
@@ -1257,9 +1263,10 @@ pub fn resolve_dynamic_ollama_model_from_state(
     }
 
     // Search installed_models for any installed model that fits the hardware
-    // Prioritize Recursive Flint (flint:latest) + Qwen 2.5 7B by default for coding & fusion
+    // Prioritize OpenFrogNano-4B first, followed by Recursive Flint (flint:latest) + Qwen 2.5 7B by default for coding & fusion
     let candidates: Vec<&str> = if sys.has_gpu && sys.free_vram_mb < 14_000 {
         vec![
+            "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M",
             "flint:latest",
             "qwen2.5:7b",
             "gemma2:9b",
@@ -1276,6 +1283,7 @@ pub fn resolve_dynamic_ollama_model_from_state(
         ]
     } else if sys.free_ram_gb >= 6.0 || sys.free_vram_mb >= 2_500 {
         vec![
+            "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M",
             "flint:latest",
             "qwen2.5:32b",
             "deepseek-r1:32b",
@@ -1297,6 +1305,7 @@ pub fn resolve_dynamic_ollama_model_from_state(
         ]
     } else {
         vec![
+            "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M",
             "flint:latest",
             "gemma2:2b",
             "qwen2.5:3b",
@@ -1331,6 +1340,88 @@ pub fn resolve_dynamic_ollama_model_from_state(
 
     // If no installed model fits, return the hardware recommended model
     rec_hardware_model.to_string()
+}
+
+/// Ensures the default coding model `hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M` is installed in Ollama,
+/// triggering a synchronous `ollama pull` and waiting for completion if missing.
+pub async fn ensure_openfrognano_coding_model_installed(endpoint: &str) -> String {
+    const TAG: &str = "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M";
+    if std::env::var("MODELFUSION_SKIP_OLLAMA_PULL").is_ok() {
+        return TAG.to_string();
+    }
+
+    let _ = tokio::task::spawn_blocking(model_selection::memory::ensure_ollama_running).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_millis(2000))
+        .build()
+        .unwrap_or_default();
+
+    let tags_url = format!("{}/api/tags", endpoint.trim_end_matches('/'));
+    let mut ollama_alive = false;
+    let mut installed_match: Option<String> = None;
+
+    if let Ok(resp) = client.get(&tags_url).send().await {
+        if resp.status().is_success() {
+            ollama_alive = true;
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(models) = json.get("models").and_then(|m| m.as_array()) {
+                    for m in models {
+                        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                            let low = name.trim().to_lowercase();
+                            if low == TAG.to_lowercase() || low.contains("openfrognano") {
+                                installed_match = Some(name.trim().to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(found) = installed_match {
+        return found;
+    }
+
+    if !ollama_alive {
+        return TAG.to_string();
+    }
+
+    eprintln!("🦙 [CODING] OpenFrogNano-4B ('{}') not installed in Ollama. Pulling now and waiting for completion...", TAG);
+    let pull_res = tokio::task::spawn_blocking(move || {
+        let _guard = Ipv6SuspensionGuard::acquire();
+        let mut ollama_bin = std::path::PathBuf::from("ollama");
+        if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
+            let cand = std::path::PathBuf::from(appdata).join("Programs").join("Ollama").join("ollama.exe");
+            if cand.exists() {
+                ollama_bin = cand;
+            }
+        }
+        let mut cmd = hidden_std_command(&ollama_bin);
+        cmd.args(["pull", TAG]);
+        cmd.stdout(std::process::Stdio::inherit());
+        cmd.stderr(std::process::Stdio::inherit());
+        cmd.status()
+    })
+    .await;
+
+    match pull_res {
+        Ok(Ok(st)) if st.success() => {
+            eprintln!("✅ [CODING] OpenFrogNano-4B ('{}') pull completed.", TAG);
+        }
+        Ok(Ok(st)) => {
+            eprintln!("⚠️ [CODING] OpenFrogNano-4B pull exited with status {:?}. Falling back gracefully if needed.", st.code());
+        }
+        Ok(Err(e)) => {
+            eprintln!("⚠️ [CODING] Failed to spawn ollama pull for '{}': {}", TAG, e);
+        }
+        Err(e) => {
+            eprintln!("⚠️ [CODING] Pull task join error for '{}': {}", TAG, e);
+        }
+    }
+
+    TAG.to_string()
 }
 
 /// Dynamically resolves the optimal Ollama model for the request and runtime hardware.
@@ -1368,7 +1459,7 @@ pub async fn resolve_dynamic_ollama_model(
                     }
                     for w in &warm_names {
                         let wl = w.to_lowercase();
-                        let is_general_chat = (wl.starts_with("flint") || wl.starts_with("qwen2.5") || wl.starts_with("gemma2") || wl.starts_with("llama3") || wl.starts_with("mistral") || wl.starts_with("deepseek-r1"))
+                        let is_general_chat = (wl.contains("openfrognano") || wl.starts_with("flint") || wl.starts_with("qwen2.5") || wl.starts_with("gemma2") || wl.starts_with("llama3") || wl.starts_with("mistral") || wl.starts_with("deepseek-r1"))
                             && !wl.contains("1.5b") && !wl.contains("embed") && !wl.contains("moondream") && !wl.contains("llava");
                         if is_general_chat {
                             eprintln!("[SERVER] ⚡ Using already-warm VRAM model from /api/ps: {}", w);
@@ -5504,6 +5595,12 @@ struct Args {
     #[arg(long, help = "Classify rationale for academic citation (methodology, background, comparative result)")]
     citation_intent_classification: bool,
 
+    #[arg(long, alias = "code-gen", help = "Generate, edit, or verify code using OpenFrogNano-4B default coding agent")]
+    code: bool,
+
+    #[arg(long, help = "Refactor code using OpenFrogNano-4B default coding agent")]
+    refactor: bool,
+
     #[arg(long, help = "Scan source code for OWASP, CVE, buffer overflows, and memory-safety vulnerabilities")]
     code_vulnerability_detection: bool,
 
@@ -5767,10 +5864,18 @@ pub fn run_flint_coding_fusion_pipeline(
         }
     ]);
 
+    let mut coding_panel = vec!["hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M".to_string()];
+    for m in &flint_eval.coding_fusion_panel {
+        if !coding_panel.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+            coding_panel.push(m.clone());
+        }
+    }
+
     serde_json::json!({
         "status": "ok",
         "model": "RecursiveSI/flint",
         "model_id": "RecursiveSI/flint",
+        "default_coding_model": "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M",
         "ollama_tag": "flint:latest",
         "goose_agent": "active (unrestricted — default for coding & fusion)",
         "raptor_security": "integrated (SAST / Semgrep / CodeQL / PQC Readiness / SCA)",
@@ -5803,7 +5908,7 @@ pub fn run_flint_coding_fusion_pipeline(
         "compact_offload_available": true,
         "detected_free_ram_gb": flint_eval.detected_free_ram_gb,
         "detected_free_vram_gb": flint_eval.detected_free_vram_gb,
-        "coding_fusion_panel": flint_eval.coding_fusion_panel
+        "coding_fusion_panel": coding_panel
     })
 }
 
@@ -14250,6 +14355,26 @@ async fn run(args: Args) -> Result<()> {
             }
         }
 
+        let is_cli_coding_request = args.code
+            || args.refactor
+            || args.code_vulnerability_detection
+            || args.code_summary_generation
+            || args.code_clone_detection
+            || modelfusion_core::fusion_engine::is_coding_task_for_flint(
+                task_override.as_deref().unwrap_or(""),
+                &final_prompt,
+            );
+        let cli_coding_model_override: Option<String> = if is_cli_coding_request
+            && args.model.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()).is_none()
+            && (args.ollama || std::env::var("MODELFUSION_USE_OLLAMA").is_ok())
+        {
+            let endpoint = std::env::var("LOCAL_OLLAMA_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+            Some(ensure_openfrognano_coding_model_installed(&endpoint).await)
+        } else {
+            None
+        };
+
         if is_fusion_needed {
             eprintln!("[FUSION] Model Fusion is active.");
             std::env::set_var("MODELFUSION_NO_SIMULATION", "true");
@@ -14307,7 +14432,8 @@ async fn run(args: Args) -> Result<()> {
 
             let clean_model = args.model.as_deref()
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty() && *s != "modelfusion-local" && *s != "modelfusion" && *s != "default" && *s != "auto");
+                .filter(|s| !s.is_empty() && *s != "modelfusion-local" && *s != "modelfusion" && *s != "default" && *s != "auto")
+                .or(cli_coding_model_override.as_deref());
 
             match modelfusion_core::fusion_engine::run_fusion(
                 &final_prompt_orig,
@@ -14372,11 +14498,12 @@ async fn run(args: Args) -> Result<()> {
         let orchestrator = HuggingFaceOrchestrator::new(db_path.clone(), args.budget, args.enable_ml, args.verbose);
 
         let options = HashMap::new();
+        let effective_model_override = args.model.as_deref().or(cli_coding_model_override.as_deref());
         let res = orchestrator
             .process_task(
                 &final_prompt,
                 task_override.as_deref(),
-                args.model.as_deref(),
+                effective_model_override,
                 args.use_openai,
                 args.file.as_deref(),
                 selection_strategy,
@@ -14501,6 +14628,8 @@ fn determine_task_override(args: &Args) -> Option<String> {
     if args.reading_level_assessment { return Some("reading-level-assessment".to_string()); }
     if args.generation_groundedness { return Some("generation-groundedness".to_string()); }
     if args.citation_intent_classification { return Some("citation-intent-classification".to_string()); }
+    if args.code { return Some("code-generation".to_string()); }
+    if args.refactor { return Some("refactor".to_string()); }
     if args.code_vulnerability_detection { return Some("code-vulnerability-detection".to_string()); }
     if args.code_summary_generation { return Some("code-summary-generation".to_string()); }
     if args.code_clone_detection { return Some("code-clone-detection".to_string()); }
@@ -25732,7 +25861,7 @@ public class ShortcutHelper {
                                                  (idx, "🔧 **Refactoring Engine**: Code structure optimization thread ready.".to_string())
                                              } else {
                                                  let code_payload = resolve_code_for_command(&args_owned, &prompt_for_cmd);
-                                                 let mut cmd_args = vec!["--code-summary-generation".to_string(), "--prompt".to_string(), format!("Refactor the following code to improve structure, maintainability, and clean code practices:\n\n{}", code_payload)];
+                                                 let mut cmd_args = vec!["--refactor".to_string(), "--model".to_string(), "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M".to_string(), "--prompt".to_string(), format!("Refactor the following code to improve structure, maintainability, and clean code practices:\n\n{}", code_payload)];
                                                  if std::env::var("MODELFUSION_USE_OLLAMA").is_ok() || !model_selection::memory::get_ollama_cached_models().is_empty() {
                                                      cmd_args.push("--ollama".to_string());
                                                  }
@@ -27405,12 +27534,12 @@ sequenceDiagram
                                 };
                                 installed.iter().find(|m| is_vision_model(m)).cloned().unwrap_or_else(|| "moondream".to_string())
                             } else {
-                                let preferred_req = if is_coding_query && (model_override.is_none() || model_override.as_deref() == Some("qwen2.5:1.5b")) {
-                                    Some("flint:latest")
+                                let preferred_req_owned: Option<String> = if is_coding_query && (model_override.is_none() || model_override.as_deref() == Some("qwen2.5:1.5b")) {
+                                    Some(ensure_openfrognano_coding_model_installed(&endpoint).await)
                                 } else {
-                                    model_override.as_deref()
+                                    model_override.as_deref().map(|s| s.to_string())
                                 };
-                                resolve_dynamic_ollama_model(preferred_req, budget <= 0.5, &endpoint).await
+                                resolve_dynamic_ollama_model(preferred_req_owned.as_deref(), budget <= 0.5, &endpoint).await
                             };
                             let chosen_model = dynamic_model.as_str();
                             let ollama_model = chosen_model;

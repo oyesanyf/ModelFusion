@@ -979,6 +979,7 @@ impl ComprehensiveTaskHandler {
             // ── Global & Large Workhorses ──
             ("Global Top Downloaded Workhorses", "https://huggingface.co/api/models?sort=downloads&direction=-1&limit=1000&full=false", None),
             ("Global Most Liked Models", "https://huggingface.co/api/models?sort=likes&direction=-1&limit=500&full=false", None),
+            ("OpenFrogNano-4B Series (Default Coding)", "https://huggingface.co/api/models?search=OpenFrogNano&sort=downloads&direction=-1&limit=50&full=false", Some("text-generation")),
             ("Qwen Series (Developer Default Workflow)", "https://huggingface.co/api/models?search=qwen&sort=downloads&direction=-1&limit=300&full=false", Some("text-generation")),
             ("Llama-3 / 3.2 Family", "https://huggingface.co/api/models?search=llama&sort=downloads&direction=-1&limit=250&full=false", Some("text-generation")),
             ("DeepSeek Series", "https://huggingface.co/api/models?search=deepseek&sort=downloads&direction=-1&limit=200&full=false", Some("text-generation")),

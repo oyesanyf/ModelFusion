@@ -64,15 +64,15 @@ def resolve_model_tag(
 
     available = fetch_available_tags(tags_endpoint)
 
-    # Candidate tiers matching Master CLI dynamic scaling matrix
+    # Candidate tiers matching Master CLI dynamic scaling matrix (OpenFrogNano-4B prioritized first for coding)
     if tier == 1:
-        candidates = ["qwen2.5:32b", "qwen2.5:14b", "qwen2.5:7b", "qwen2.5-coder:7b", "qwen2.5:3b", "qwen2.5:1.5b"]
+        candidates = ["hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M", "qwen2.5:32b", "qwen2.5:14b", "qwen2.5:7b", "qwen2.5-coder:7b", "qwen2.5:3b", "qwen2.5:1.5b"]
         fallback = "qwen2.5:7b"
     elif tier == 2:
-        candidates = ["qwen2.5:14b", "qwen2.5:7b", "qwen2.5:3b", "qwen2.5:1.5b", "qwen2.5-coder:1.5b"]
+        candidates = ["hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M", "qwen2.5:14b", "qwen2.5:7b", "qwen2.5:3b", "qwen2.5:1.5b", "qwen2.5-coder:1.5b"]
         fallback = "qwen2.5:1.5b"
     else:
-        candidates = ["qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "qwen2.5-coder:1.5b"]
+        candidates = ["hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M", "qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "qwen2.5-coder:1.5b"]
         fallback = "qwen2.5:1.5b"
 
     if preferred_model:

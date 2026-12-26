@@ -51,6 +51,13 @@
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUNBUFFERED": "1"
       }
+    },
+    "leangate": {
+      "type": "stdio",
+      "command": "D:\\harfile\\LeanGate\\target\\release\\leangate.exe",
+      "args": [
+        "mcp"
+      ]
     }
   }
 }

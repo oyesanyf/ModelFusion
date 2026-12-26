@@ -89,7 +89,7 @@ def build_rfchunt_mcp_servers_dict(
     else:
         root_str = str(root)
         db_str = str(resolve_writable_db_path(root))
-    return {
+    servers = {
         "rfchunt": {
             "type": "stdio",
             "command": py,
@@ -131,6 +131,14 @@ def build_rfchunt_mcp_servers_dict(
             },
         },
     }
+    leangate_exe = Path(r"D:\harfile\LeanGate\target\release\leangate.exe")
+    if leangate_exe.is_file():
+        servers["leangate"] = {
+            "type": "stdio",
+            "command": str(leangate_exe),
+            "args": ["mcp"],
+        }
+    return servers
 
 
 def patch_workbench_mcp_registry_content(content: str) -> Tuple[str, bool]:
@@ -195,6 +203,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'runFormalChatCommandAsync' in content
         and 'runCyberStrikeAuditAsync' in content
         and 'runLeanGateVerifyAsync' in content
+        and 'runMultiTurnCodingLoop' in content
         and 'leangateEvalM' in content
         and 'monorepoDiffFirst' in content
         and 'monorepoFullTreeFallback' in content
@@ -566,6 +575,32 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: \"cyberstrike\", status: res.status }} }};\n"
         f"                }}\n"
+        f"                if (cmd === \"code\" || cmd === \"coding\" || cmd === \"openfrognano\" || /^\\/?(?:code|coding|openfrognano)\\b/i.test(prompt)) {{\n"
+        f"                  const _wsFoldersCode = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                  const _wsRootCode = (_wsFoldersCode[0] && _wsFoldersCode[0].uri && _wsFoldersCode[0].uri.fsPath) || process.cwd();\n"
+        f"                  const _codeGoal = prompt.replace(/^\\/?(?:code|coding|openfrognano)\\b\\s*/i, \"\").trim() || prompt;\n"
+        f"                  stream.progress(\"Running OpenFrogNano-4B Multi-Turn Loop-RL coding loop + LeanGate verification...\");\n"
+        f"                  const _loopFn = typeof _bridge.runMultiTurnCodingLoop === \"function\"\n"
+        f"                    ? _bridge.runMultiTurnCodingLoop\n"
+        f"                    : require(_pathRf.join(__dirname, \"openfrognano_coding_loop.js\")).runMultiTurnCodingLoop;\n"
+        f"                  const _codeRes = await _loopFn({{\n"
+        f"                    prompt: _codeGoal,\n"
+        f"                    workspaceRoot: _wsRootCode,\n"
+        f"                    onTurnProgress: (ev) => {{\n"
+        f"                      try {{\n"
+        f"                        if (ev && ev.phase === \"model_pull\") {{\n"
+        f"                          stream.progress(`Pulling OpenFrogNano-4B (${{ev.status || \"downloading\"}}${{ev.percent !== undefined ? ` ${{ev.percent}}%` : \"\"}})...`);\n"
+        f"                        }} else if (ev && ev.phase === \"turn_start\") {{\n"
+        f"                          stream.progress(`OpenFrogNano-4B Loop-RL Turn ${{ev.turn}}/${{ev.maxTurns}}...`);\n"
+        f"                        }} else if (ev && ev.phase === \"leangate_verify\") {{\n"
+        f"                          stream.progress(\"Running mandatory LeanGate verification...\");\n"
+        f"                        }}\n"
+        f"                      }} catch (_) {{}}\n"
+        f"                    }},\n"
+        f"                  }});\n"
+        f"                  stream.markdown(_codeRes.markdown || \"Completed OpenFrogNano-4B coding loop.\");\n"
+        f"                  return {{ metadata: {{ command: cmd || \"code\", status: _codeRes.ok ? \"ok\" : \"error\", model: _codeRes.model, turns: _codeRes.totalTurns }} }};\n"
+        f"                }}\n"
         f"                if (cmd === \"leangate\" || (participantRole === \"rfchunt\" && /^\\/?leangate\\b/i.test(prompt))) {{\n"
         f"                  if (_logRouter) _logRouter.showChannel(\"rfchunt\", true);\n"
         f"                  const stepsM = prompt.match(/--steps(?:=|\\s+)([^\\s]+)/i) || prompt.match(/\\bpath\\s+([^\\s]+)/i);\n"
@@ -928,6 +963,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "save-portal-drafts", "description": "Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
         {"name": "cyberstrike", "description": "Run defensive read-only CyberStrikeAI config/recipe auditor or inspect full-clone status (zero C2/webshell)"},
         {"name": "leangate", "description": "Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle (ExplorablePathAccuracyInvariants.lean)"},
+        {"name": "code", "description": "Run OpenFrogNano-4B multi-turn Loop-RL coding agent with mandatory LeanGate verification"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
     ]
 
@@ -1111,6 +1147,7 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
         {"name": "cyberstrike", "description": "Run defensive read-only CyberStrikeAI auditor or inspect full-clone status (zero C2/webshell)"},
         {"name": "leangate", "description": "Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle"},
+        {"name": "code", "description": "Run OpenFrogNano-4B multi-turn Loop-RL coding agent with mandatory LeanGate verification"},
         {"name": "inspect-scope", "description": "Parse & inspect HackerOne ProgramScopeSchema rules, freezes, and schema SHA-256"},
         {"name": "scope-schema", "description": "Alias for /inspect-scope — build or inspect persisted ProgramScopeSchema rules"},
         {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
@@ -1124,6 +1161,32 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
                     cmds.append(sc)
                     have.add(sc["name"])
                     modified = True
+
+    # Ensure OpenFrogNano-4B is configured as default coding model in copilot package.json
+    cfg_list = contributes.get("configuration")
+    if isinstance(cfg_list, list):
+        for cfg_block in cfg_list:
+            if isinstance(cfg_block, dict) and isinstance(cfg_block.get("properties"), dict):
+                props = cfg_block["properties"]
+                ofn_tag = "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M"
+                ofn_entry = {
+                    "name": "OpenFrogNano-4B (Default Coding Agent)",
+                    "tag": ofn_tag,
+                    "modelId": ofn_tag,
+                }
+                if "hugos.modelfusion.defaultCodingModel" not in props:
+                    props["hugos.modelfusion.defaultCodingModel"] = {
+                        "type": "string",
+                        "default": ofn_tag,
+                        "description": "Default local coding model used across HugOS IDE, Coding Fusion, and OpenFrogNano multi-turn Loop-RL.",
+                    }
+                    modified = True
+                if "hugos.modelfusion.ollamaModels" in props and isinstance(props["hugos.modelfusion.ollamaModels"], dict):
+                    om = props["hugos.modelfusion.ollamaModels"]
+                    cur_def = om.get("default")
+                    if not isinstance(cur_def, list) or not any(isinstance(x, dict) and (x.get("tag") == ofn_tag or x.get("modelId") == ofn_tag) for x in cur_def):
+                        om["default"] = [ofn_entry] + (cur_def if isinstance(cur_def, list) else [])
+                        modified = True
 
     if modified:
         pkg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -1188,7 +1251,7 @@ def validate_js_syntax(js_path: Path) -> bool:
 def _copy_bridge_modules(dist_dir: Path) -> int:
     copied = 0
     dist_dir.mkdir(parents=True, exist_ok=True)
-    for mod_name in ("rfchunt_ide_bridge.js", "director_orchestrator.js", "director_log_router.js"):
+    for mod_name in ("rfchunt_ide_bridge.js", "director_orchestrator.js", "director_log_router.js", "openfrognano_coding_loop.js"):
         src = SCRIPT_DIR / mod_name
         if src.is_file():
             shutil.copy2(src, dist_dir / mod_name)
