@@ -655,7 +655,8 @@ class TestIdeDirectorPatcherAndBridgeRegressions(unittest.TestCase):
                 }
                 self.assertIn("inspect-scope", cmds)
                 self.assertIn("scope-schema", cmds)
-                self.assertEqual(len(cmds), 19)
+                self.assertIn("code", cmds)
+                self.assertEqual(len(cmds), 20)
             ext_js = (ext_dir / "dist" / "extension.js").read_text(encoding="utf-8")
             self.assertIn("runInspectScopeSchemaCommandAsync", ext_js)
 
