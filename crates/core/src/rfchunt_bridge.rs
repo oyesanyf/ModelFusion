@@ -3246,6 +3246,9 @@ pub enum BountyMoneyCommandAction {
         dry_run: bool,
         acdso_src_path: Option<String>,
     },
+    MlCalibration {
+        card_path: Option<String>,
+    },
     MoneyTargets {
         cash_only: bool,
     },
@@ -3284,6 +3287,17 @@ pub fn build_bounty_money_argv(
             }
             if *dry_run {
                 argv.push("--dry-run".to_string());
+            }
+        }
+        BountyMoneyCommandAction::MlCalibration { card_path } => {
+            argv.push("bounty-ml-calibration".to_string());
+            argv.push("--rfchunt-root".to_string());
+            argv.push(rf_clean);
+            argv.push("--json".to_string());
+            if let Some(cp) = card_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let valid_cp = validate_safe_cli_path_or_value("card_path", cp)?;
+                argv.push("--card-path".to_string());
+                argv.push(valid_cp);
             }
         }
         BountyMoneyCommandAction::MoneyTargets { cash_only } => {
@@ -3411,6 +3425,12 @@ pub struct DraftGateFactsInput {
     pub archive_present: bool,
     pub archive_referenced_in_body: bool,
     pub is_duplicate_intent: bool,
+    pub requires_self_hosted_instance_evidence: bool,
+    #[serde(default = "default_true")]
+    pub has_self_hosted_instance_evidence: bool,
+    pub requires_ai_usage_disclosure: bool,
+    #[serde(default = "default_true")]
+    pub has_ai_usage_disclosure: bool,
 }
 
 impl Default for DraftGateFactsInput {
@@ -3448,6 +3468,10 @@ impl Default for DraftGateFactsInput {
             archive_present: false,
             archive_referenced_in_body: false,
             is_duplicate_intent: false,
+            requires_self_hosted_instance_evidence: false,
+            has_self_hosted_instance_evidence: true,
+            requires_ai_usage_disclosure: false,
+            has_ai_usage_disclosure: true,
         }
     }
 }
@@ -3520,6 +3544,14 @@ pub fn build_draft_gate_verify_argv(
         b(facts.is_unchained_open_redirect),
         "--is-offline-outbound-path-rewrite-only".to_string(),
         b(facts.is_offline_outbound_path_rewrite_only),
+        "--requires-self-hosted-instance-evidence".to_string(),
+        b(facts.requires_self_hosted_instance_evidence),
+        "--has-self-hosted-instance-evidence".to_string(),
+        b(facts.has_self_hosted_instance_evidence),
+        "--requires-ai-usage-disclosure".to_string(),
+        b(facts.requires_ai_usage_disclosure),
+        "--has-ai-usage-disclosure".to_string(),
+        b(facts.has_ai_usage_disclosure),
     ])
 }
 
@@ -4275,6 +4307,10 @@ mod tests {
         facts.is_helper_string_only_no_deployed_sink = true;
         facts.is_unchained_open_redirect = true;
         facts.is_offline_outbound_path_rewrite_only = true;
+        facts.requires_self_hosted_instance_evidence = true;
+        facts.has_self_hosted_instance_evidence = false;
+        facts.requires_ai_usage_disclosure = true;
+        facts.has_ai_usage_disclosure = false;
 
         let dg_argv = build_draft_gate_verify_argv(&mf_root, rf_root, &facts).unwrap();
         assert!(dg_argv[0].ends_with("rfchunt_bridge_cli.py"));
@@ -4288,6 +4324,18 @@ mod tests {
         assert!(dg_argv
             .windows(2)
             .any(|w| w == ["--is-offline-outbound-path-rewrite-only", "true"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--requires-self-hosted-instance-evidence", "true"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--has-self-hosted-instance-evidence", "false"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--requires-ai-usage-disclosure", "true"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--has-ai-usage-disclosure", "false"]));
 
         // Verify DraftGateVerdict deserialization
         let sample_verdict_json = r#"{
@@ -4361,6 +4409,19 @@ mod tests {
         assert_eq!(train_argv[1], "bounty-ml-train");
         assert!(train_argv.contains(&"--dry-run".to_string()));
         assert!(train_argv.windows(2).any(|w| w == ["--acdso-src-path", r"d:\harfile\acdso\src"]));
+
+        let cal_argv = build_bounty_money_argv(
+            &mf_root,
+            rf_root,
+            &BountyMoneyCommandAction::MlCalibration {
+                card_path: Some("reports/ml_models/acdso_bounty_model_card.json".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cal_argv[1], "bounty-ml-calibration");
+        assert!(cal_argv
+            .windows(2)
+            .any(|w| w == ["--card-path", "reports/ml_models/acdso_bounty_model_card.json"]));
 
         let targets_argv = build_bounty_money_argv(
             &mf_root,

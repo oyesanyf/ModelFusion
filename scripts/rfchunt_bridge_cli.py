@@ -805,6 +805,10 @@ def _cmd_draft_gate_verify(
         ("is_helper_string_only_no_deployed_sink", ns.is_helper_string_only_no_deployed_sink),
         ("is_unchained_open_redirect", ns.is_unchained_open_redirect),
         ("is_offline_outbound_path_rewrite_only", ns.is_offline_outbound_path_rewrite_only),
+        ("requires_self_hosted_instance_evidence", ns.requires_self_hosted_instance_evidence),
+        ("has_self_hosted_instance_evidence", ns.has_self_hosted_instance_evidence),
+        ("requires_ai_usage_disclosure", ns.requires_ai_usage_disclosure),
+        ("has_ai_usage_disclosure", ns.has_ai_usage_disclosure),
     )
     for key, raw_val in override_fields:
         parsed_b = _parse_optional_bool(raw_val)
@@ -854,6 +858,45 @@ def _cmd_bounty_ml_train(
         run_benchmark=True,
     )
     payload = {"ok": True, "action": "bounty-ml-train", **res}
+    print(json.dumps(payload, indent=2, default=str))
+    return 0
+
+
+def _cmd_bounty_ml_calibration(
+    ns: argparse.Namespace,
+    rfchunt_root: Path,
+    stdin_data: Mapping[str, Any],
+) -> int:
+    from engine.acdso_bounty_ml import DEFAULT_MODEL_CARD_PATH
+
+    card_path_str = _coalesce_str(ns.card_path, stdin_data, "card_path", "cardPath")
+    card_path = Path(card_path_str).expanduser().resolve() if card_path_str else DEFAULT_MODEL_CARD_PATH
+    if card_path.is_file():
+        card = json.loads(card_path.read_text(encoding="utf-8", errors="replace"))
+        cal = card.get("calibration_diagnostics") or {}
+        payload = {
+            "ok": True,
+            "action": "bounty-ml-calibration",
+            "card_path": str(card_path),
+            "backend_label": card.get("backend_label", "unknown"),
+            "trained_at_utc": card.get("trained_at_utc", ""),
+            "calibration_diagnostics": cal,
+            "epistemic_invariants": card.get("epistemic_invariants") or {},
+        }
+    else:
+        payload = {
+            "ok": True,
+            "action": "bounty-ml-calibration",
+            "card_path": str(card_path),
+            "backend_label": "not_trained_yet",
+            "calibration_diagnostics": {
+                "n_samples": 0,
+                "positive_valid_count": 0,
+                "calibration_confidence": "NOT_TRAINED",
+                "small_sample_warning": "Model card not found; run bounty-ml-train first.",
+                "low_positive_sample_guard_active": True,
+            },
+        }
     print(json.dumps(payload, indent=2, default=str))
     return 0
 
@@ -1014,6 +1057,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dg.add_argument("--is-helper-string-only-no-deployed-sink", default=None, help="Override true|false.")
     p_dg.add_argument("--is-unchained-open-redirect", default=None, help="Override true|false.")
     p_dg.add_argument("--is-offline-outbound-path-rewrite-only", default=None, help="Override true|false.")
+    p_dg.add_argument("--requires-self-hosted-instance-evidence", default=None, help="Override true|false.")
+    p_dg.add_argument("--has-self-hosted-instance-evidence", default=None, help="Override true|false.")
+    p_dg.add_argument("--requires-ai-usage-disclosure", default=None, help="Override true|false.")
+    p_dg.add_argument("--has-ai-usage-disclosure", default=None, help="Override true|false.")
     p_dg.add_argument("--reports-dir", default=None, help="Reports directory for discovered email rules.")
     p_dg.add_argument("--timeout", type=float, default=None, help="Lean 4 kernel subprocess timeout in seconds.")
 
@@ -1025,6 +1072,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ml.add_argument("--rl-state-path", default=None, help="Optional path to gmail_h1_rl_state.json.")
     p_ml.add_argument("--acdso-src-path", default=None, help="Optional path to d:\\harfile\\acdso\\src.")
     p_ml.add_argument("--dry-run", action="store_true", default=None, help="Train & benchmark without writing model artifacts.")
+
+    p_cal = sub.add_parser(
+        "bounty-ml-calibration",
+        parents=[common],
+        help="Inspect ACDSO Bounty ML calibration diagnostics (Brier score, 5-bin ECE, and small-sample uncertainty guardrails).",
+    )
+    p_cal.add_argument("--card-path", default=None, help="Optional path to acdso_bounty_model_card.json.")
 
     p_mt = sub.add_parser(
         "bounty-money-targets",
@@ -1087,6 +1141,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _cmd_draft_gate_verify(ns, rfchunt_root, stdin_data)
         if ns.subcommand == "bounty-ml-train":
             return _cmd_bounty_ml_train(ns, rfchunt_root, stdin_data)
+        if ns.subcommand == "bounty-ml-calibration":
+            return _cmd_bounty_ml_calibration(ns, rfchunt_root, stdin_data)
         if ns.subcommand == "bounty-money-targets":
             return _cmd_bounty_money_targets(ns, rfchunt_root, stdin_data)
         if ns.subcommand == "bounty-money-triage":

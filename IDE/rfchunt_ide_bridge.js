@@ -3422,6 +3422,51 @@ async function verifyDraftQualityWithLean4Async(options = {}) {
   };
 }
 
+async function getBountyMlCalibrationReportAsync(options = {}) {
+  const rfchuntRoot = resolveRfcHuntRoot(options.rfchuntRoot);
+  const payload = {};
+  if (options.cardPath || options.card_path) {
+    payload.card_path = String(options.cardPath || options.card_path);
+  }
+  let rawRes;
+  try {
+    rawRes = await runBridgeCliJsonAsync('bounty-ml-calibration', payload, {
+      rfchuntRoot,
+      pythonExecutable: options.pythonExecutable,
+      bridgeCliPath: options.bridgeCliPath || options.bridge_cli_path,
+      timeoutMs: Number(options.timeoutMs || 30000),
+      logChannel: 'rfchunt',
+      logLabel: 'bounty-ml-calibration',
+      invokeBridgeCliOverride: options.invokeBridgeCliOverride,
+    });
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : String(err);
+    return {
+      status: 'error',
+      error: errMsg,
+      calibration_diagnostics: {},
+      markdown: `### ACDSO Bounty ML Calibration Diagnostics Failed\n\n- **Error:** ${errMsg}`,
+    };
+  }
+  const cal = (rawRes && rawRes.calibration_diagnostics) || {};
+  const warnLine = cal.small_sample_warning ? `\n- **Warning:** ${cal.small_sample_warning}` : '';
+  const markdown = [
+    `### ACDSO Bounty ML Calibration Diagnostics (\`${(rawRes && rawRes.backend_label) || 'unknown'}\`)`,
+    '',
+    `- **Confidence Tier:** \`${cal.calibration_confidence || 'UNKNOWN'}\` · **Samples:** \`${cal.n_samples ?? 0}\` (Valid Positives: \`${cal.positive_valid_count ?? 0}\`)`,
+    `- **Valid Head:** Brier \`${cal.brier_score_valid ?? 'n/a'}\` · 5-Bin ECE \`${cal.ece_5bin_valid ?? 'n/a'}\``,
+    `- **Reject Head:** Brier \`${cal.brier_score_reject ?? 'n/a'}\` · 5-Bin ECE \`${cal.ece_5bin_reject ?? 'n/a'}\`${warnLine}`,
+  ].join('\n');
+  return {
+    status: 'ok',
+    backend_label: (rawRes && rawRes.backend_label) || 'unknown',
+    card_path: (rawRes && rawRes.card_path) || '',
+    calibration_diagnostics: cal,
+    epistemic_invariants: (rawRes && rawRes.epistemic_invariants) || {},
+    markdown,
+  };
+}
+
 async function runInspectScopeSchemaCommandAsync(options = {}) {
   const rawPrompt = String(options.prompt || options.goal || '').trim();
   const cleanPrompt = rawPrompt.replace(/^\/?(?:inspect-scope|scope-schema)\b/i, '').trim();
@@ -7227,6 +7272,7 @@ module.exports = {
   buildOrLoadProgramScopeSchemaAsync,
   evaluateTargetAgainstProgramSchemaAsync,
   verifyDraftQualityWithLean4Async,
+  getBountyMlCalibrationReportAsync,
   runInspectScopeSchemaCommandAsync,
   ensureCyberStrikeProvisionedIfNeededAsync,
   detectCaptchaOrTwoFactor,
