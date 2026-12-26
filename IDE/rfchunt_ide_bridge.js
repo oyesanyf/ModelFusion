@@ -7231,6 +7231,19 @@ function buildHugosHelpMarkdown(topicOrQuery = '', opts = {}) {
   ].join('\n');
 }
 
+let _openFrogNanoLoop = null;
+function getOpenFrogNanoLoop() {
+  if (!_openFrogNanoLoop) {
+    _openFrogNanoLoop = require('./openfrognano_coding_loop');
+  }
+  return _openFrogNanoLoop;
+}
+
+async function runOpenFrogNanoCodingAsync(options = {}) {
+  const loopMod = getOpenFrogNanoLoop();
+  return loopMod.runMultiTurnCodingLoop(options);
+}
+
 module.exports = {
   HUGOS_HELP_TOPICS,
   buildHugosHelpMarkdown,
@@ -7329,6 +7342,10 @@ module.exports = {
   runThreatHuntDirectorAsync,
   controlDirectorDaemonAsync,
   getDirectorStatus,
+  OPENFROGNANO_MODEL_TAG: 'hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M',
+  ensureOpenFrogNanoInstalled: (...args) => getOpenFrogNanoLoop().ensureOpenFrogNanoInstalled(...args),
+  runMultiTurnCodingLoop: (...args) => getOpenFrogNanoLoop().runMultiTurnCodingLoop(...args),
+  runOpenFrogNanoCodingAsync,
 };
 
 if (require.main === module) {

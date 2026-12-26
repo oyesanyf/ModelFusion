@@ -1374,6 +1374,7 @@ pub fn map_hf_to_ollama(hf_model_id: &str) -> String {
     else if id.contains("llama-3.2") && id.contains("1b") { "llama3.2:1b".to_string() }
     else if id.contains("deepseek-r1-distill") && id.contains("qwen-1.5b") { "deepseek-r1:1.5b".to_string() }
     else if id.contains("gemma-2") && id.contains("2b") { "gemma2:2b".to_string() }
+    else if id.contains("openfrognano") { "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M".to_string() }
     else if id.contains("recursivesi/flint") || id == "flint" || id.starts_with("flint:") { "flint:latest".to_string() }
     else if id.contains("glm-4.7-flash") { "glm-4.7-flash:latest".to_string() }
     else if id.contains("glm-4-9b") || id.contains("glm4") || id.contains("glm-4v") || id.contains("glm-4.6v") { "glm4:9b".to_string() }

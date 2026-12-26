@@ -280,6 +280,29 @@ class TestB(unittest.TestCase):
 
         self.client.notify_idle_stop()
 
+    def test_08_verify_with_leangate_hook(self):
+        from rest_rl.adapters.base import RLTask
+
+        ok_res = self.daemon.verify_with_leangate(
+            RLTask("lg_ok", "ok.py", "", "", "ok", ""),
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        self.assertTrue(ok_res.get("passed"), ok_res)
+
+        bad_shell = self.daemon.verify_with_leangate(
+            RLTask("lg_bad_shell", "bad.py", "", "", "bad", ""),
+            "import subprocess\nsubprocess.run(['ls'], shell=True)\n",
+        )
+        self.assertFalse(bad_shell.get("passed"), bad_shell)
+        self.assertIn("forbidden_shell_true", bad_shell.get("issues", []))
+
+        bad_lean = self.daemon.verify_with_leangate(
+            RLTask("lg_bad_lean", "Spec.lean", "", "", "bad", ""),
+            "theorem t : True := by sorry\n",
+        )
+        self.assertFalse(bad_lean.get("passed"), bad_lean)
+        self.assertIn("forbidden_lean_sorry", bad_lean.get("issues", []))
+
 
 if __name__ == "__main__":
     unittest.main()

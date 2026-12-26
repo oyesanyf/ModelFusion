@@ -625,8 +625,9 @@ def discover_best_ollama_model(base_url: str = "http://127.0.0.1:11434") -> Opti
         if not models:
             return None
 
-        # Priority list of preferred reasoning models
+        # Priority list of preferred reasoning and coding models
         priorities = [
+            "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M",
             "qwen2.5:32b",
             "qwen2.5:14b",
             "qwen2.5:7b",

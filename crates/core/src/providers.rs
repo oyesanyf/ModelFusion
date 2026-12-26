@@ -485,7 +485,9 @@ pub(crate) fn pick_best_ollama_fallback(target: &str, list: &[String]) -> Option
         }
     }
 
-    let family = if target_lower.contains("flint") {
+    let family = if target_lower.contains("openfrognano") {
+        "openfrognano"
+    } else if target_lower.contains("flint") {
         "flint"
     } else if target_lower.contains("foundation-sec") {
         "foundation-sec"
@@ -535,7 +537,8 @@ pub(crate) fn pick_best_ollama_fallback(target: &str, list: &[String]) -> Option
         }
     }
 
-    pool.iter().find(|m| m.contains("flint"))
+    pool.iter().find(|m| m.to_lowercase().contains("openfrognano"))
+        .or_else(|| pool.iter().find(|m| m.contains("flint")))
         .or_else(|| pool.iter().find(|m| m.contains("qwen2.5:32b") || m.contains("qwen2.5:14b") || m.contains("qwen2.5:7b")))
         .or_else(|| pool.iter().find(|m| m.contains("qwen") || m.contains("llama") || m.contains("deepseek") || m.contains("mistral") || m.contains("gemma") || m.contains("phi") || m.contains("glm")))
         .or_else(|| pool.first())
@@ -1329,6 +1332,9 @@ pub fn map_hf_to_ollama(hf_model_id: &str) -> String {
     }
 
     match id.as_str() {
+        // OpenFrogNano-4B (Default Coding Agent & Coding Fusion Model)
+        _ if id.contains("openfrognano") => "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M".to_string(),
+
         // Recursive Flint family (Default Coding & Fusion Model)
         _ if id.contains("flint") => "flint:latest".to_string(),
 
@@ -1389,6 +1395,11 @@ pub fn map_hf_to_ollama(hf_model_id: &str) -> String {
 /// List of HuggingFace model ID substrings that are known to have Ollama equivalents
 /// and are small enough to run locally (including RFCHunt abliterated/security models).
 pub const OLLAMA_COMPATIBLE_MODELS: &[&str] = &[
+    // OpenFrogNano-4B (Default Coding Agent & Coding Fusion Model)
+    "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M",
+    "Tiiny/OpenFrogNano-4B",
+    "bartowski/Tiiny_OpenFrogNano-4B-GGUF",
+    "mradermacher/OpenFrogNano-4B-GGUF",
     "RecursiveSI/flint",
     "flint:latest",
     "flint",
@@ -1655,5 +1666,25 @@ mod tests {
             pick_best_ollama_fallback("missing-text-model:latest", &installed),
             Some("qwen2.5:7b".to_string())
         );
+    }
+
+    #[test]
+    fn test_openfrognano_mapping_and_ollama_compatibility() {
+        assert_eq!(
+            map_hf_to_ollama("Tiiny/OpenFrogNano-4B"),
+            "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M"
+        );
+        assert_eq!(
+            map_hf_to_ollama("openfrognano"),
+            "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M"
+        );
+        assert_eq!(
+            map_hf_to_ollama("hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M"),
+            "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M"
+        );
+        assert!(is_ollama_compatible("hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M"));
+        assert!(is_ollama_compatible("Tiiny/OpenFrogNano-4B"));
+        assert!(is_ollama_compatible("bartowski/Tiiny_OpenFrogNano-4B-GGUF"));
+        assert!(is_ollama_compatible("mradermacher/OpenFrogNano-4B-GGUF"));
     }
 }

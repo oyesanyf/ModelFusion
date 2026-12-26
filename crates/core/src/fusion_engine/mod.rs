@@ -374,10 +374,28 @@ pub async fn run_fusion(
             }
         }
 
-        // 1. Default Recursive Flint (flint:latest / RecursiveSI/flint 40B-A2.5B MoE) + Block Goose in Fusion & Coding:
-        // Always active by default for coding and fusion tasks (never blocked) when panel slots remain.
+        // 1. Default OpenFrogNano-4B (hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M) + Recursive Flint (flint:latest) in Fusion & Coding:
+        // OpenFrogNano-4B is prioritized FIRST for coding tasks alongside Recursive Flint & Qwen2.5-7B.
         let is_coding = is_coding_task_for_flint(&detected_task, prompt);
         let flint_eval = model_selection::memory::SystemMemory::detect_live().assess_flint_for_task(true, is_coding);
+        if is_coding && panel_models.len() < max_candidates {
+            let ofn_tag = "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M";
+            if !panel_models.iter().any(|m| m.endpoint.eq_ignore_ascii_case(ofn_tag)) {
+                let mut ofn_cfg = if model_selection::memory::is_ollama_model_cached(ofn_tag) {
+                    ModelConfig::local(ofn_tag)
+                } else {
+                    ModelConfig::huggingface(ofn_tag)
+                };
+                ofn_cfg.temperature = Some(if is_security_audit { 0.15 } else { 0.2 });
+                ofn_cfg.name = "OpenFrogNano-4B (Default Coding Agent)".to_string();
+                panel_models.push(ofn_cfg);
+                eprintln!(
+                    "🐸 [OPENFROGNANO-4B CODING FUSION] Injected {} into Coding Fusion Panel (Slot {})",
+                    ofn_tag,
+                    panel_models.len()
+                );
+            }
+        }
         eprintln!(
             "🔥 [FLINT + GOOSE DEFAULT FUSION] Resource Check: Free RAM {:.1} GB, Free VRAM {:.1} GB -> Tier: {} (Flint 40B-A2.5B Ready: {}, Ollama Cached: {})",
             flint_eval.detected_free_ram_gb,
