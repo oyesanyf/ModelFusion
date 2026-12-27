@@ -31,9 +31,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 
 
+def _is_valid_rfchunt_root(cand: Path) -> bool:
+    has_entry = (cand / "mcp_server.py").is_file() or (cand / "rfc_hunt_swarm.py").is_file()
+    has_engine = (cand / "engine" / "host_containment.py").is_file()
+    return has_entry and has_engine
+
+
 def resolve_rfchunt_root() -> Path:
     env_root = os.environ.get("RFCHUNT_ROOT", "").strip()
-    if env_root:
+    if env_root and _is_valid_rfchunt_root(Path(env_root)):
         return Path(env_root)
     for cand in [
         SCRIPT_DIR / "VSCode-win32-x64" / "resources" / "app" / "mcp" / "rfchunt",
@@ -42,7 +48,7 @@ def resolve_rfchunt_root() -> Path:
         Path(r"d:\harfile\rfchunt"),
         Path(r"c:\harfile\rfchunt"),
     ]:
-        if (cand / "mcp_server.py").is_file() or (cand / "rfc_hunt_swarm.py").is_file():
+        if _is_valid_rfchunt_root(cand):
             return cand
     return REPO_ROOT / "mcp" / "rfchunt"
 
