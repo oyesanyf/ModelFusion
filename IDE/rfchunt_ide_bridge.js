@@ -80,12 +80,22 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+function isValidRfcHuntRoot(dirPath) {
+  if (!dirPath) return false;
+  const hasEntry =
+    fs.existsSync(path.join(dirPath, 'mcp_server.py')) ||
+    fs.existsSync(path.join(dirPath, 'bugbounty_mcp_server.py')) ||
+    fs.existsSync(path.join(dirPath, 'hunt.py'));
+  const hasEngine = fs.existsSync(path.join(dirPath, 'engine', 'host_containment.py'));
+  return hasEntry && hasEngine;
+}
+
 function resolveRfcHuntRoot(explicitRoot) {
-  if (explicitRoot && String(explicitRoot).trim()) {
+  if (explicitRoot && String(explicitRoot).trim() && isValidRfcHuntRoot(String(explicitRoot).trim())) {
     return String(explicitRoot).trim();
   }
   const envRoot = process.env.RFCHUNT_ROOT;
-  if (envRoot && envRoot.trim()) return envRoot.trim();
+  if (envRoot && envRoot.trim() && isValidRfcHuntRoot(envRoot.trim())) return envRoot.trim();
   const exeDir = process.execPath ? path.dirname(process.execPath) : '';
   const candidates = [
     // Bundled IDE / extension-relative paths (`resources/app/mcp/rfchunt`)
@@ -106,14 +116,11 @@ function resolveRfcHuntRoot(explicitRoot) {
     'c:\\harfile\\rfchunt',
   ];
   for (const cand of candidates) {
-    if (
-      fs.existsSync(path.join(cand, 'mcp_server.py')) ||
-      fs.existsSync(path.join(cand, 'bugbounty_mcp_server.py'))
-    ) {
+    if (isValidRfcHuntRoot(cand)) {
       return cand;
     }
   }
-  return path.resolve(__dirname, '..', 'mcp', 'rfchunt');
+  return path.resolve(__dirname, '..', '..', '..', 'mcp', 'rfchunt');
 }
 
 function isWritableDir(dirPath) {
