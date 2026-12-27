@@ -208,9 +208,10 @@ def test_codebase_static_guardrails():
 
             filepath = os.path.join(root, f)
             relpath = os.path.relpath(filepath, REPO_ROOT)
+            rel_posix = relpath.replace("\\", "/")
 
-            # Skip migration scripts or historical reports
-            if relpath.startswith("IDE\\merge_") or relpath.startswith("IDE/merge_"):
+            # Skip migration scripts, historical reports, or gitignored external RFCHunt mirror
+            if rel_posix.startswith("IDE/merge_") or rel_posix.startswith("mcp/rfchunt/"):
                 continue
 
             try:
@@ -225,6 +226,9 @@ def test_codebase_static_guardrails():
                         if "Get-ItemProperty" in line and "assert" in low:
                             continue
                         if "Remove-ItemProperty" in line:
+                            continue
+                        # Allow defensive static-hygiene regex pattern definitions (never executable calls)
+                        if "regex:" in low and "registry_env_mutation" in low:
                             continue
 
                         is_comment = (

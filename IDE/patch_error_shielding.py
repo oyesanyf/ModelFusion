@@ -259,12 +259,87 @@ def patch_extension_js(file_path, node_path, force_validate=False):
         }
       }'''
 
+    suggest_method_code = '''      _suggestOllamaPull(modelName) {
+        const baseUrl = process.env.LOCAL_OLLAMA_ENDPOINT || "http://127.0.0.1:11434";
+        let pullInitiated = false;
+        if (modelName && modelName !== "the requested model") {
+          try {
+            const cp = require("child_process");
+            cp.spawn("ollama", ["pull", modelName], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+            pullInitiated = true;
+            try {
+              const ch = getModelFusionOutputChannel();
+              if (ch && typeof ch.appendLine === "function") {
+                ch.appendLine(`[Ollama Pull] Initiated background pull for model '${modelName}' via process spawn.`);
+              }
+            } catch (_) {}
+          } catch (spawnErr) {
+            try {
+              const ch = getModelFusionOutputChannel();
+              if (ch && typeof ch.appendLine === "function") {
+                ch.appendLine(`[Ollama Pull] [ERROR] Spawn failed for model '${modelName}': ${spawnErr.message}. Attempting HTTP fallback...`);
+              }
+            } catch (_) {}
+            try {
+              let httpLib = require("http");
+              let u = new URL(baseUrl);
+              let postBody = JSON.stringify({ name: modelName, stream: false });
+              let req = httpLib.request({
+                hostname: u.hostname,
+                port: u.port || 11434,
+                path: "/api/pull",
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(postBody) }
+              });
+              req.on("error", (netErr) => {
+                const errMsg = `Failed to pull model '${modelName}' via Ollama HTTP API: ${netErr.message}`;
+                try {
+                  const ch = getModelFusionOutputChannel();
+                  if (ch && typeof ch.appendLine === "function") {
+                    ch.appendLine(`[Ollama Pull] [ERROR] ${errMsg}`);
+                  }
+                } catch (_) {}
+                notifyModelFusionError(errMsg, ["Retry", "View Logs", "Reconnect"], () => {});
+              });
+              req.write(postBody);
+              req.end();
+              pullInitiated = true;
+              try {
+                const ch = getModelFusionOutputChannel();
+                if (ch && typeof ch.appendLine === "function") {
+                  ch.appendLine(`[Ollama Pull] Initiated background pull for model '${modelName}' via HTTP POST /api/pull.`);
+                }
+              } catch (_) {}
+            } catch (httpErr) {
+              const errMsg = `Failed to initiate pull for model '${modelName}': ${httpErr.message}`;
+              try {
+                const ch = getModelFusionOutputChannel();
+                if (ch && typeof ch.appendLine === "function") {
+                  ch.appendLine(`[Ollama Pull] [ERROR] ${errMsg}`);
+                }
+              } catch (_) {}
+              notifyModelFusionError(errMsg, ["Retry", "View Logs", "Reconnect"], () => {});
+            }
+          }
+        }
+        return pullInitiated;
+      }
+'''
+
     if "[Ollama Pull]" in content and "req.on(\"error\", (netErr) => {" in content:
         print("  [OK] Ollama background pull error shielding already applied.")
     elif old_pull_re.search(content):
         content = old_pull_re.sub(new_pull_code, content, count=1)
         changed = True
         print("  [APPLIED] Shielded Ollama background pull with diagnostic logs and toast dispatch.")
+    elif "this._suggestOllamaPull(modelName);" in content and "      _isOpenevolveInstalled() {" in content and "      _suggestOllamaPull(modelName) {" not in content:
+        content = content.replace(
+            "      _isOpenevolveInstalled() {",
+            suggest_method_code + "      _isOpenevolveInstalled() {",
+            1,
+        )
+        changed = True
+        print("  [APPLIED] Injected shielded _suggestOllamaPull(modelName) method with diagnostic logs and HTTP fallback.")
     else:
         print("  [WARN] Could not match Ollama background pull pattern in extension.js.")
 

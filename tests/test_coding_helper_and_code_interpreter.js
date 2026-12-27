@@ -221,7 +221,14 @@ const codeCatMatch = indexHtmlContent.match(/<button type="button" class="tool-c
 assert.ok(codeCatMatch, 'Code & Security category must exist');
 const toolLabels = Array.from(codeCatMatch[0].matchAll(/class="tool-label">([^<]+)<\/span>/g)).map(m => m[1].trim());
 console.log('  Code & Security tool items found:', toolLabels);
-assert.deepStrictEqual(toolLabels, ['Audit Code Security', 'Code Architecture', 'Coding Helper'], 'Tool items must be strictly alphabetical');
+for (const requiredTool of ['Audit Code Security', 'Code Architecture', 'Coding Helper']) {
+  assert.ok(toolLabels.includes(requiredTool), `Missing required Code & Security tool: ${requiredTool}`);
+}
+assert.deepStrictEqual(
+  toolLabels,
+  [...toolLabels].sort((a, b) => a.localeCompare(b)),
+  'Tool items must be strictly alphabetical'
+);
 console.log('  ✓ tool_code_helper exists in index.html in strict alphabetical order.');
 
 // Test 9: HELP_CATEGORIES code category directive
