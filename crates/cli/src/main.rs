@@ -466,6 +466,100 @@ pub fn query_compute_resources() -> SystemResourceSummary {
     summary
 }
 
+static DISK_RES_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Vec<DiskResourceInfo>, f64, f64)>>,
+> = std::sync::OnceLock::new();
+static DISK_PROBE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Probes physical/logical disk space with a strict wall-clock timeout so slow virtual or
+/// network-backed drives (e.g. cloud mount volumes) never stall `--sys-info` or UI probes.
+pub fn query_disks_bounded(timeout: std::time::Duration) -> (Vec<DiskResourceInfo>, f64, f64) {
+    let cache = DISK_RES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let stale_fallback = if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref disks, total_gb, free_gb)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(30) {
+                return (disks.clone(), total_gb, free_gb);
+            }
+            Some((disks.clone(), total_gb, free_gb))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<DiskResourceInfo>, f64, f64)>(1);
+    if DISK_PROBE_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        std::thread::spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    DISK_PROBE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _guard = Guard;
+
+            let disks_list = sysinfo::Disks::new_with_refreshed_list();
+            let mut disks: Vec<DiskResourceInfo> = Vec::new();
+            let mut total_disk_bytes: u64 = 0;
+            let mut total_free_disk_bytes: u64 = 0;
+
+            for d in disks_list.iter() {
+                let total_b = d.total_space();
+                if total_b == 0 {
+                    continue; // Skip 0-byte unmounted devices (e.g. empty CD-ROM)
+                }
+                let free_b = d.available_space();
+                total_disk_bytes += total_b;
+                total_free_disk_bytes += free_b;
+
+                let mount = d.mount_point().to_string_lossy().trim().to_string();
+                let name = d.name().to_string_lossy().trim().to_string();
+                let fs = d.file_system().to_string_lossy().trim().to_string();
+
+                disks.push(DiskResourceInfo {
+                    mount_point: mount,
+                    name,
+                    total_gb: total_b as f64 / 1_073_741_824.0,
+                    free_gb: free_b as f64 / 1_073_741_824.0,
+                    file_system: fs,
+                });
+            }
+
+            let total_disk_gb = total_disk_bytes as f64 / 1_073_741_824.0;
+            let free_disk_gb = total_free_disk_bytes as f64 / 1_073_741_824.0;
+
+            if let Ok(mut guard) = DISK_RES_CACHE
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+            {
+                *guard = Some((
+                    std::time::Instant::now(),
+                    disks.clone(),
+                    total_disk_gb,
+                    free_disk_gb,
+                ));
+            }
+            let _ = tx.try_send((disks, total_disk_gb, free_disk_gb));
+        });
+
+        if let Ok(fresh) = rx.recv_timeout(timeout) {
+            return fresh;
+        }
+    }
+
+    stale_fallback.unwrap_or_else(|| (Vec::new(), 0.0, 0.0))
+}
+
 /// Queries hardware resources (CPU, RAM, GPU VRAM, Disk) using native Rust sysinfo and bounded nvidia-smi / WMI probes.
 pub fn query_system_resources() -> SystemResourceSummary {
     let sys_cache = SYSTEM_RES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
@@ -535,36 +629,9 @@ pub fn query_system_resources() -> SystemResourceSummary {
         }
     }
 
-    // Query disk space across all physical drives
-    let disks_list = sysinfo::Disks::new_with_refreshed_list();
-    let mut disks: Vec<DiskResourceInfo> = Vec::new();
-    let mut total_disk_bytes: u64 = 0;
-    let mut total_free_disk_bytes: u64 = 0;
-
-    for d in disks_list.iter() {
-        let total_b = d.total_space();
-        if total_b == 0 {
-            continue; // Skip 0-byte unmounted devices (e.g. empty CD-ROM)
-        }
-        let free_b = d.available_space();
-        total_disk_bytes += total_b;
-        total_free_disk_bytes += free_b;
-
-        let mount = d.mount_point().to_string_lossy().trim().to_string();
-        let name = d.name().to_string_lossy().trim().to_string();
-        let fs = d.file_system().to_string_lossy().trim().to_string();
-
-        disks.push(DiskResourceInfo {
-            mount_point: mount,
-            name,
-            total_gb: total_b as f64 / 1_073_741_824.0,
-            free_gb: free_b as f64 / 1_073_741_824.0,
-            file_system: fs,
-        });
-    }
-
-    let total_disk_gb = total_disk_bytes as f64 / 1_073_741_824.0;
-    let free_disk_gb = total_free_disk_bytes as f64 / 1_073_741_824.0;
+    // Query disk space across all physical drives with bounded wall-clock timeout
+    let (disks, total_disk_gb, free_disk_gb) =
+        query_disks_bounded(std::time::Duration::from_millis(1500));
 
     let full_summary = SystemResourceSummary {
         cpu_name,
@@ -1342,18 +1409,46 @@ pub fn resolve_dynamic_ollama_model_from_state(
     rec_hardware_model.to_string()
 }
 
-/// Ensures the default coding model `hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M` is installed in Ollama,
-/// triggering a synchronous `ollama pull` and waiting for completion if missing.
+static OPENFROGNANO_PULL_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn is_default_local_ollama_endpoint(endpoint: &str) -> bool {
+    let norm = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    norm.is_empty()
+        || norm == "http://127.0.0.1:11434"
+        || norm == "http://localhost:11434"
+        || norm == "https://127.0.0.1:11434"
+        || norm == "https://localhost:11434"
+}
+
+fn is_offline_pull_disabled() -> bool {
+    if std::env::var("MODELFUSION_SKIP_OLLAMA_PULL").is_ok() {
+        return true;
+    }
+    matches!(
+        std::env::var("RFCHUNT_OFFLINE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// Ensures the default coding model `hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M` is installed in Ollama.
+/// Probes `/api/tags` with a fast 400ms timeout; if missing on the default local Ollama daemon
+/// (and not offline/skipped), triggers a deduplicated non-blocking background `ollama pull` so
+/// `/orchestrate` requests never stall waiting on a multi-gigabyte download.
 pub async fn ensure_openfrognano_coding_model_installed(endpoint: &str) -> String {
     const TAG: &str = "hf.co/bartowski/Tiiny_OpenFrogNano-4B-GGUF:Q4_K_M";
-    if std::env::var("MODELFUSION_SKIP_OLLAMA_PULL").is_ok() {
-        return TAG.to_string();
-    }
+    let skip_pull = is_offline_pull_disabled() || !is_default_local_ollama_endpoint(endpoint);
 
-    let _ = tokio::task::spawn_blocking(model_selection::memory::ensure_ollama_running).await;
+    if !skip_pull {
+        let _ = tokio::task::spawn_blocking(model_selection::memory::ensure_ollama_running).await;
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_millis(2000))
+        .timeout(std::time::Duration::from_millis(400))
         .build()
         .unwrap_or_default();
 
@@ -1384,41 +1479,64 @@ pub async fn ensure_openfrognano_coding_model_installed(endpoint: &str) -> Strin
         return found;
     }
 
-    if !ollama_alive {
+    if !ollama_alive || skip_pull {
         return TAG.to_string();
     }
 
-    eprintln!("🦙 [CODING] OpenFrogNano-4B ('{}') not installed in Ollama. Pulling now and waiting for completion...", TAG);
-    let pull_res = tokio::task::spawn_blocking(move || {
-        let _guard = Ipv6SuspensionGuard::acquire();
-        let mut ollama_bin = std::path::PathBuf::from("ollama");
-        if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
-            let cand = std::path::PathBuf::from(appdata).join("Programs").join("Ollama").join("ollama.exe");
-            if cand.exists() {
-                ollama_bin = cand;
+    if OPENFROGNANO_PULL_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        eprintln!(
+            "🦙 [CODING] OpenFrogNano-4B ('{}') not installed in Ollama. Triggering non-blocking background pull...",
+            TAG
+        );
+        std::thread::spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    OPENFROGNANO_PULL_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+                }
             }
-        }
-        let mut cmd = hidden_std_command(&ollama_bin);
-        cmd.args(["pull", TAG]);
-        cmd.stdout(std::process::Stdio::inherit());
-        cmd.stderr(std::process::Stdio::inherit());
-        cmd.status()
-    })
-    .await;
-
-    match pull_res {
-        Ok(Ok(st)) if st.success() => {
-            eprintln!("✅ [CODING] OpenFrogNano-4B ('{}') pull completed.", TAG);
-        }
-        Ok(Ok(st)) => {
-            eprintln!("⚠️ [CODING] OpenFrogNano-4B pull exited with status {:?}. Falling back gracefully if needed.", st.code());
-        }
-        Ok(Err(e)) => {
-            eprintln!("⚠️ [CODING] Failed to spawn ollama pull for '{}': {}", TAG, e);
-        }
-        Err(e) => {
-            eprintln!("⚠️ [CODING] Pull task join error for '{}': {}", TAG, e);
-        }
+            let _guard = Guard;
+            let _net_guard = Ipv6SuspensionGuard::acquire();
+            let mut ollama_bin = std::path::PathBuf::from("ollama");
+            if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
+                let cand = std::path::PathBuf::from(appdata)
+                    .join("Programs")
+                    .join("Ollama")
+                    .join("ollama.exe");
+                if cand.exists() {
+                    ollama_bin = cand;
+                }
+            }
+            let mut cmd = hidden_std_command(&ollama_bin);
+            cmd.args(["pull", TAG]);
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
+            match cmd.status() {
+                Ok(st) if st.success() => {
+                    eprintln!("✅ [CODING] OpenFrogNano-4B ('{}') background pull completed.", TAG);
+                }
+                Ok(st) => {
+                    eprintln!(
+                        "⚠️ [CODING] OpenFrogNano-4B background pull exited with status {:?}.",
+                        st.code()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "⚠️ [CODING] Failed to spawn background ollama pull for '{}': {}",
+                        TAG, e
+                    );
+                }
+            }
+        });
     }
 
     TAG.to_string()
@@ -11207,27 +11325,23 @@ fn real_main() -> Result<()> {
 
     if args.sys_info {
         let sys_mem = model_selection::memory::SystemMemory::detect();
-        let disks = sysinfo::Disks::new_with_refreshed_list();
-        let mut disks_info = Vec::new();
-        let mut total_disk_bytes: u64 = 0;
-        let mut free_disk_bytes: u64 = 0;
-        for d in disks.iter() {
-            if d.total_space() > 0 {
-                total_disk_bytes += d.total_space();
-                free_disk_bytes += d.available_space();
-                disks_info.push(serde_json::json!({
-                    "mount": d.mount_point().to_string_lossy().to_string(),
-                    "name": d.name().to_string_lossy().to_string(),
-                    "total_gb": d.total_space() as f64 / 1_073_741_824.0,
-                    "free_gb": d.available_space() as f64 / 1_073_741_824.0,
-                    "fs": d.file_system().to_string_lossy().to_string(),
-                }));
-            }
-        }
-        let total_disk_gb = total_disk_bytes as f64 / 1_073_741_824.0;
-        let free_disk_gb = free_disk_bytes as f64 / 1_073_741_824.0;
-
         let sys_res = query_system_resources();
+        let disks_info: Vec<serde_json::Value> = sys_res
+            .disks
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "mount": d.mount_point,
+                    "name": d.name,
+                    "total_gb": d.total_gb,
+                    "free_gb": d.free_gb,
+                    "fs": d.file_system,
+                })
+            })
+            .collect();
+        let total_disk_gb = sys_res.total_disk_gb;
+        let free_disk_gb = sys_res.free_disk_gb;
+
         let sweet_spot = calibrated_sweet_spot_model(&sys_res);
         let active_hw = select_ollama_model_from_sys(false, &sys_res);
         let (max_capable_model, fusion_panel_size) = calibrated_max_capable_model_and_panel_size(&sys_res);
@@ -11504,29 +11618,25 @@ async fn run(args: Args) -> Result<()> {
 
     if args.sys_info {
         let sys_mem = model_selection::memory::SystemMemory::detect();
-        let disks = sysinfo::Disks::new_with_refreshed_list();
-        let mut disks_info = Vec::new();
-        let mut total_disk_bytes: u64 = 0;
-        let mut free_disk_bytes: u64 = 0;
-        for d in disks.iter() {
-            if d.total_space() > 0 {
-                total_disk_bytes += d.total_space();
-                free_disk_bytes += d.available_space();
-                disks_info.push(serde_json::json!({
-                    "mount": d.mount_point().to_string_lossy().to_string(),
-                    "name": d.name().to_string_lossy().to_string(),
-                    "total_gb": d.total_space() as f64 / 1_073_741_824.0,
-                    "total_size_gb": d.total_space() as f64 / 1_073_741_824.0,
-                    "free_gb": d.available_space() as f64 / 1_073_741_824.0,
-                    "available_gb": d.available_space() as f64 / 1_073_741_824.0,
-                    "fs": d.file_system().to_string_lossy().to_string(),
-                }));
-            }
-        }
-        let total_disk_gb = total_disk_bytes as f64 / 1_073_741_824.0;
-        let free_disk_gb = free_disk_bytes as f64 / 1_073_741_824.0;
-
         let sys_res = query_system_resources();
+        let disks_info: Vec<serde_json::Value> = sys_res
+            .disks
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "mount": d.mount_point,
+                    "name": d.name,
+                    "total_gb": d.total_gb,
+                    "total_size_gb": d.total_gb,
+                    "free_gb": d.free_gb,
+                    "available_gb": d.free_gb,
+                    "fs": d.file_system,
+                })
+            })
+            .collect();
+        let total_disk_gb = sys_res.total_disk_gb;
+        let free_disk_gb = sys_res.free_disk_gb;
+
         let sweet_spot = calibrated_sweet_spot_model(&sys_res);
         let active_hw = select_ollama_model_from_sys(false, &sys_res);
         let (max_capable_model, fusion_panel_size) = calibrated_max_capable_model_and_panel_size(&sys_res);
@@ -27534,7 +27644,7 @@ sequenceDiagram
                                 };
                                 installed.iter().find(|m| is_vision_model(m)).cloned().unwrap_or_else(|| "moondream".to_string())
                             } else {
-                                let preferred_req_owned: Option<String> = if is_coding_query && (model_override.is_none() || model_override.as_deref() == Some("qwen2.5:1.5b")) {
+                                let preferred_req_owned: Option<String> = if is_coding_query && model_override.is_none() {
                                     Some(ensure_openfrognano_coding_model_installed(&endpoint).await)
                                 } else {
                                     model_override.as_deref().map(|s| s.to_string())
@@ -33643,12 +33753,18 @@ public class Pr {
 
         #[cfg(windows)]
         {
-            let output = super::hidden_std_command("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-ItemProperty -Path 'HKCU:\\Environment' -Name 'GEMINI_API_KEY' -ErrorAction SilentlyContinue).GEMINI_API_KEY"])
+            let output = super::hidden_std_command("reg")
+                .args(["query", "HKCU\\Environment", "/v", "GEMINI_API_KEY"])
                 .output();
             if let Ok(out) = output {
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                assert_ne!(stdout, test_key, "HKCU:\\Environment must NEVER be modified by set_and_persist_gemini_key");
+                let val = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .find(|l| l.contains("GEMINI_API_KEY"))
+                    .and_then(|l| l.split_whitespace().last())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                assert_ne!(val, test_key, "HKCU\\Environment must NEVER be modified");
             }
         }
     }
@@ -35224,6 +35340,40 @@ public class Pr {
         assert!(!live_fresh.is_git_repo);
         assert_eq!(live_fresh.target_kind, "live_web_api");
         assert!(live_fresh.target_synced_to_latest_upstream);
+    }
+
+    #[test]
+    fn test_openfrognano_endpoint_classification() {
+        assert!(super::is_default_local_ollama_endpoint("http://127.0.0.1:11434"));
+        assert!(super::is_default_local_ollama_endpoint("http://localhost:11434/"));
+        assert!(super::is_default_local_ollama_endpoint(""));
+        assert!(!super::is_default_local_ollama_endpoint("http://127.0.0.1:54321"));
+        assert!(!super::is_default_local_ollama_endpoint("http://127.0.0.1:1"));
+    }
+
+    #[tokio::test]
+    async fn test_ensure_openfrognano_skips_pull_on_custom_mock_endpoint() {
+        let start = std::time::Instant::now();
+        let tag = super::ensure_openfrognano_coding_model_installed("http://127.0.0.1:1").await;
+        assert!(tag.to_lowercase().contains("openfrognano"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "Custom loopback endpoint must never block on background ollama pull (elapsed={:?})",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_query_disks_bounded_returns_within_budget() {
+        let start = std::time::Instant::now();
+        let (_disks, total_gb, free_gb) =
+            super::query_disks_bounded(std::time::Duration::from_millis(500));
+        assert!(total_gb >= 0.0 && free_gb >= 0.0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "query_disks_bounded must respect its timeout budget (elapsed={:?})",
+            start.elapsed()
+        );
     }
 
 }
