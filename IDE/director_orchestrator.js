@@ -3817,7 +3817,7 @@ class DirectorDaemon {
     this.state.consecutive_errors = 0;
     const loopAutoPost = this.defaultConfig.localOnlyDrafts === true
       ? false
-      : (this.defaultConfig.autoPostDrafts !== undefined ? Boolean(this.defaultConfig.autoPostDrafts) : false);
+      : (this.defaultConfig.autoPostDrafts !== undefined ? Boolean(this.defaultConfig.autoPostDrafts) : true);
     this.state.auto_post_drafts = loopAutoPost;
     this.state.local_only_drafts = !loopAutoPost;
     this._transitionState('preflight_provision', { current_stage: 'preflight', next_tick_at: null });
@@ -7281,7 +7281,7 @@ class DirectorDaemon {
           } else if (this.defaultConfig.autoPostDrafts !== undefined) {
             autoPostDrafts = Boolean(this.defaultConfig.autoPostDrafts);
           } else {
-            autoPostDrafts = !isAutonomousLoop;
+            autoPostDrafts = true;
           }
 
           if (!dryRun) {
