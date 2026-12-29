@@ -232,7 +232,7 @@ if os.path.exists(ext_dst):
 copilot_src_dir = os.path.abspath("IDE/vscode/extensions/copilot")
 # Sync authoritative IDE/*.js director/bridge bundles into copilot/dist/ first so they never drift
 ide_authoritative_dir = os.path.abspath("IDE")
-for js_name in ("rfchunt_ide_bridge.js", "director_orchestrator.js", "director_log_router.js"):
+for js_name in ("rfchunt_ide_bridge.js", "director_orchestrator.js", "director_log_router.js", "openfrognano_coding_loop.js"):
     auth_js = os.path.join(ide_authoritative_dir, js_name)
     dist_js = os.path.join(copilot_src_dir, "dist", js_name)
     if os.path.isfile(auth_js):
@@ -258,6 +258,7 @@ copilot_files = [
     os.path.join("dist", "rfchunt_ide_bridge.js"),
     os.path.join("dist", "director_orchestrator.js"),
     os.path.join("dist", "director_log_router.js"),
+    os.path.join("dist", "openfrognano_coding_loop.js"),
 ]
 
 for c_dst in copilot_dests:

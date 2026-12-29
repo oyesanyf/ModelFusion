@@ -228,7 +228,10 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'includeVdp' in content
         and 'localOnlyDrafts' in content
         and 'Live Cycle Progress' in content
-        and '_token.isCancellationRequested' in content
+        and 'while ((!_token || !_token.isCancellationRequested)' in content
+        and 'if (_token && _token.isCancellationRequested) break;' in content
+        and 'while ((!token || !token.isCancellationRequested)' not in content
+        and 'if (token && token.isCancellationRequested)' not in content
         and 'verbose: !/--quiet' in content
         and 'createOutputChannel("HugOS Hunt247")' not in content
         and 'HugOS Hunt247 Live' not in content
