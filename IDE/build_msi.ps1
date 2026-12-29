@@ -828,7 +828,11 @@ if (Test-Path $srcRfcHuntDir) {
     New-Item -ItemType Directory -Force -Path $dstRfcHuntDir | Out-Null
     $rcLog = & robocopy $srcRfcHuntDir $dstRfcHuntDir /E /NFL /NDL /NJH /NJS /NC /NS /NP `
         /XD __pycache__ .venv venv *-venv .pytest* logs runs keys .git .lake .mypy_cache .ruff_cache `
-        /XF *.pyc *.pyo *.db *.db-* *.sqlite* .env .env.local *token*.json *.zip *.tar.gz *.tgz .autoprovision.lock 2>&1
+            (Join-Path $srcRfcHuntDir "bin") (Join-Path $srcRfcHuntDir "rfcs") `
+            (Join-Path $srcRfcHuntDir "tools\bin") (Join-Path $srcRfcHuntDir "tools\go") `
+            (Join-Path $srcRfcHuntDir "tools\cargo") (Join-Path $srcRfcHuntDir "tools\npm") `
+            (Join-Path $srcRfcHuntDir "tools\zap") (Join-Path $srcRfcHuntDir "tools\cyberstrike-ai") `
+        /XF *.pyc *.pyo *.db *.db-* *.sqlite* .env .env.local *token*.json *.zip *.tar.gz *.tgz .autoprovision.lock caido-cli.exe 2>&1
     $rcExit = $LASTEXITCODE
     if ($rcExit -ge 8) {
         Write-Host "[ERROR] Failed to stage mcp\rfchunt (robocopy exit=$rcExit): $rcLog" -ForegroundColor Red
@@ -1003,7 +1007,11 @@ foreach ($vDir in $versionedDirs) {
         New-Item -ItemType Directory -Force -Path $vRfcHuntDir | Out-Null
         $rcVLog = & robocopy $srcBundledRfcHunt $vRfcHuntDir /E /MIR /NFL /NDL /NJH /NJS /NC /NS /NP `
             /XD __pycache__ .venv venv *-venv .pytest* logs runs keys .git .lake .mypy_cache .ruff_cache `
-            /XF *.pyc *.pyo *.db *.db-* *.sqlite* .env .env.local *token*.json *.zip *.tar.gz *.tgz .autoprovision.lock 2>&1
+                (Join-Path $srcBundledRfcHunt "bin") (Join-Path $srcBundledRfcHunt "rfcs") `
+                (Join-Path $srcBundledRfcHunt "tools\bin") (Join-Path $srcBundledRfcHunt "tools\go") `
+                (Join-Path $srcBundledRfcHunt "tools\cargo") (Join-Path $srcBundledRfcHunt "tools\npm") `
+                (Join-Path $srcBundledRfcHunt "tools\zap") (Join-Path $srcBundledRfcHunt "tools\cyberstrike-ai") `
+            /XF *.pyc *.pyo *.db *.db-* *.sqlite* .env .env.local *token*.json *.zip *.tar.gz *.tgz .autoprovision.lock caido-cli.exe 2>&1
         if ($LASTEXITCODE -ge 8) {
             Write-Host "[ERROR] Failed to sync mcp\rfchunt to $vRfcHuntDir (robocopy exit=$LASTEXITCODE): $rcVLog" -ForegroundColor Red
             Exit 1

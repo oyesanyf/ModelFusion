@@ -91,7 +91,7 @@ function generateWix(srcDir, outputFile) {
                         continue;
                     }
                     if (isRootResourcesApp &&
-                        (itemLower === 'extensions' || itemLower === 'node_modules' || itemLower === 'out') &&
+                        (itemLower === 'extensions' || itemLower === 'node_modules' || itemLower === 'out' || itemLower === 'mcp' || itemLower === 'rest_rl') &&
                         fs.existsSync(path.join(versionedRuntimeDir, 'resources', 'app', item))) {
                         continue;
                     }
