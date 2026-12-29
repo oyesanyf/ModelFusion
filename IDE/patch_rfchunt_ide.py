@@ -228,6 +228,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'includeVdp' in content
         and 'localOnlyDrafts' in content
         and 'Live Cycle Progress' in content
+        and '_token.isCancellationRequested' in content
         and 'verbose: !/--quiet' in content
         and 'createOutputChannel("HugOS Hunt247")' not in content
         and 'HugOS Hunt247 Live' not in content
@@ -433,9 +434,9 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    let _lastStageKey = \"\";\n"
         f"                    const _tailStart = Date.now();\n"
         f"                    const _maxTailMs = 15 * 60 * 1000;\n"
-        f"                    while ((!token || !token.isCancellationRequested) && (Date.now() - _tailStart) < _maxTailMs) {{\n"
+        f"                    while ((!_token || !_token.isCancellationRequested) && (Date.now() - _tailStart) < _maxTailMs) {{\n"
         f"                      await new Promise((r) => setTimeout(r, 3000));\n"
-        f"                      if (token && token.isCancellationRequested) break;\n"
+        f"                      if (_token && _token.isCancellationRequested) break;\n"
         f"                      let _st = null;\n"
         f"                      try {{ _st = await _bridge.controlDirectorDaemonAsync(\"status\", {{}}); }} catch (_) {{ break; }}\n"
         f"                      if (!_st) break;\n"
