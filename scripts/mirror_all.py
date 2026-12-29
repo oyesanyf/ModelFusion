@@ -385,6 +385,7 @@ if os.path.isdir(rfchunt_src_dir):
                         "reports",
                         "rfcs",
                         "tools",
+                        os.path.join(rfchunt_src_dir, "bin"),
                         ".git",
                         ".lake",
                         ".mypy_cache",
