@@ -776,6 +776,65 @@ console.log('NODE_REGRESSION_OK');
         )
         self.assertIn("NODE_REGRESSION_OK", proc.stdout)
 
+    def test_ide_patcher_upgrades_stale_token_bug_despite_unrelated_underscore_token(self) -> None:
+        patch_mod = _load_module("patch_rfchunt_ide", IDE_DIR / "patch_rfchunt_ide.py")
+        rf_root = Path(r"d:\harfile\rfchunt")
+        base_js = (
+            'function unrelatedHandler(_token) { return Boolean(_token && _token.isCancellationRequested); }\n'
+            'function provide(){\n'
+            '  const serverDef = new vs.McpStdioServerDefinition("modelfusion","cliide.exe",["--mcp"]);\n'
+            '  return [serverDef];\n'
+            '}\n'
+            'function reg(){this.disposable = import_vscode41.lm.registerMcpServerDefinitionProvider("modelfusion", provider);}\n'
+        )
+        fresh_js, changed_initial = patch_mod.patch_extension_mcp_provider_content(base_js, rf_root)
+        self.assertTrue(changed_initial)
+        self.assertIn('while ((!_token || !_token.isCancellationRequested)', fresh_js)
+        self.assertIn('if (_token && _token.isCancellationRequested) break;', fresh_js)
+
+        # Simulate a stale Build 450 extension.js that already has unrelated `_token.isCancellationRequested`
+        # elsewhere in the bundle alongside the unprefixed `token` bug inside `_makeRfHandler`.
+        stale_js = (
+            fresh_js
+            .replace('while ((!_token || !_token.isCancellationRequested)', 'while ((!token || !token.isCancellationRequested)', 1)
+            .replace('if (_token && _token.isCancellationRequested) break;', 'if (token && token.isCancellationRequested) break;', 1)
+        )
+        self.assertIn('unrelatedHandler(_token)', stale_js)
+        self.assertIn('_token.isCancellationRequested', stale_js)
+        self.assertIn('while ((!token || !token.isCancellationRequested)', stale_js)
+        self.assertIn('if (token && token.isCancellationRequested) break;', stale_js)
+
+        upgraded, changed = patch_mod.patch_extension_mcp_provider_content(stale_js, rf_root)
+        self.assertTrue(changed)
+        self.assertIn('while ((!_token || !_token.isCancellationRequested)', upgraded)
+        self.assertIn('if (_token && _token.isCancellationRequested) break;', upgraded)
+        self.assertNotIn('while ((!token || !token.isCancellationRequested)', upgraded)
+        self.assertNotIn('if (token && token.isCancellationRequested)', upgraded)
+        self.assertEqual(upgraded.count('createChatParticipant("hugos.director"'), 1)
+
+        unchanged, changed_again = patch_mod.patch_extension_mcp_provider_content(upgraded, rf_root)
+        self.assertFalse(changed_again)
+        self.assertEqual(unchanged, upgraded)
+
+        with tempfile.TemporaryDirectory() as td:
+            js_file = Path(td) / "extension.mock.js"
+            js_file.write_text(upgraded, encoding="utf-8")
+            proc = subprocess.run(
+                ["node", "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=30,
+                **_silent_subprocess_kwargs(),
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"node --check failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
