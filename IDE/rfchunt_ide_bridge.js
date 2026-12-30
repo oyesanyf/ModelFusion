@@ -829,6 +829,21 @@ class McpLaneWorker {
         PYTHONIOENCODING: 'utf-8',
         PYTHONUNBUFFERED: '1',
       });
+      const persistedEnv = loadPersistentRfcHuntEnvVars(this.rfchuntRoot);
+      const persistH1User = persistedEnv.HACKERONE_API_USERNAME || persistedEnv.HACKERONE_USERNAME || '';
+      const persistH1Token = persistedEnv.HACKERONE_API_TOKEN || persistedEnv.HACKERONE_API_KEY || '';
+      if (!laneEnv.HACKERONE_API_USERNAME && persistH1User) {
+        laneEnv.HACKERONE_API_USERNAME = persistH1User;
+      }
+      if (!laneEnv.HACKERONE_API_TOKEN && persistH1Token) {
+        laneEnv.HACKERONE_API_TOKEN = persistH1Token;
+      }
+      if (!laneEnv.RFCHUNT_GMAIL_ACCESS_TOKEN && persistedEnv.RFCHUNT_GMAIL_ACCESS_TOKEN) {
+        laneEnv.RFCHUNT_GMAIL_ACCESS_TOKEN = persistedEnv.RFCHUNT_GMAIL_ACCESS_TOKEN;
+      }
+      if (!laneEnv.GMAIL_TOKEN_PATH && persistedEnv.GMAIL_TOKEN_PATH) {
+        laneEnv.GMAIL_TOKEN_PATH = persistedEnv.GMAIL_TOKEN_PATH;
+      }
       if (this.lane === 'exec' && laneEnv.RFCHUNT_AUTO_INSTALL_TOOLS === undefined) {
         laneEnv.RFCHUNT_AUTO_INSTALL_TOOLS = '0';
       }
@@ -4035,29 +4050,128 @@ function buildHunt247Argv(options = {}) {
   return { rfchuntRoot, huntScript, pythonExe, argv, paths };
 }
 
-function checkHackerOneEnvLocalConfigured(rfchuntRoot) {
-  const envPath = path.join(rfchuntRoot, '.env.local');
-  if (!fs.existsSync(envPath)) {
-    return { env_local_exists: false, username_configured: false, token_configured: false };
-  }
+function _isPathInsideTmpDir(targetPath) {
+  if (!targetPath) return false;
   try {
-    const raw = fs.readFileSync(envPath, 'utf8');
-    let hasUser = false;
-    let hasToken = false;
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const k = trimmed.slice(0, eqIdx).trim();
-      const v = trimmed.slice(eqIdx + 1).trim();
-      if (k === 'HACKERONE_API_USERNAME' && v.length > 0) hasUser = true;
-      if (k === 'HACKERONE_API_TOKEN' && v.length > 0) hasToken = true;
-    }
-    return { env_local_exists: true, username_configured: hasUser, token_configured: hasToken };
+    const resolvedTarget = path.resolve(String(targetPath));
+    const resolvedTmp = path.resolve(os.tmpdir());
+    const cmpTarget = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+    const cmpTmp = process.platform === 'win32' ? resolvedTmp.toLowerCase() : resolvedTmp;
+    const rel = path.relative(cmpTmp, cmpTarget);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
   } catch (_) {
-    return { env_local_exists: true, username_configured: false, token_configured: false };
+    return false;
   }
+}
+
+function resolveHackerOneEnvFiles(rfchuntRoot, options = {}) {
+  const candidates = [];
+  const seen = new Set();
+  const addCandidate = (p) => {
+    if (!p) return;
+    const resolved = path.resolve(String(p));
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(resolved);
+    }
+  };
+
+  if (rfchuntRoot && String(rfchuntRoot).trim()) {
+    const rootStr = String(rfchuntRoot).trim();
+    addCandidate(path.join(rootStr, '.env.local'));
+    addCandidate(path.join(rootStr, '.env'));
+  }
+
+  if (options.includeUserFallback !== false && !_isPathInsideTmpDir(rfchuntRoot)) {
+    if (process.env.LOCALAPPDATA) {
+      addCandidate(path.join(process.env.LOCALAPPDATA, 'HugOS IDE', 'rfchunt', '.env.local'));
+      addCandidate(path.join(process.env.LOCALAPPDATA, 'HugOS IDE', 'rfchunt', '.env'));
+    }
+    addCandidate(path.join(os.homedir(), '.rfchunt', '.env.local'));
+    addCandidate(path.join(os.homedir(), '.rfchunt', '.env'));
+    if (process.platform === 'win32') {
+      addCandidate('d:\\harfile\\rfchunt\\.env.local');
+      addCandidate('c:\\harfile\\rfchunt\\.env.local');
+    }
+  }
+
+  return candidates;
+}
+
+const PERSISTENT_RFCHUNT_ENV_KEYS = Object.freeze([
+  'HACKERONE_API_USERNAME',
+  'HACKERONE_USERNAME',
+  'HACKERONE_API_TOKEN',
+  'HACKERONE_API_KEY',
+  'RFCHUNT_GMAIL_ACCESS_TOKEN',
+  'GMAIL_TOKEN_PATH',
+]);
+
+function loadPersistentRfcHuntEnvVars(rfchuntRoot, options = {}) {
+  const out = {};
+  const files = resolveHackerOneEnvFiles(rfchuntRoot, options);
+  const trackedSet = new Set(PERSISTENT_RFCHUNT_ENV_KEYS);
+  for (const envFile of files) {
+    try {
+      if (!fs.existsSync(envFile)) continue;
+      const raw = fs.readFileSync(envFile, 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        let trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        if (/^export\s+/i.test(trimmed)) {
+          trimmed = trimmed.replace(/^export\s+/i, '').trim();
+        }
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const k = trimmed.slice(0, eqIdx).trim();
+        if (!trackedSet.has(k) || out[k] !== undefined) continue;
+        let v = trimmed.slice(eqIdx + 1).trim();
+        if (
+          (v.startsWith('"') && v.endsWith('"') && v.length >= 2) ||
+          (v.startsWith("'") && v.endsWith("'") && v.length >= 2)
+        ) {
+          v = v.slice(1, -1).trim();
+        }
+        if (v.length > 0) {
+          out[k] = v;
+        }
+      }
+    } catch (_) {}
+  }
+  return out;
+}
+
+function checkHackerOneEnvLocalConfigured(rfchuntRoot, options = {}) {
+  const candidateFiles = resolveHackerOneEnvFiles(rfchuntRoot, options);
+  let firstExistingPath = null;
+  for (const f of candidateFiles) {
+    try {
+      if (fs.existsSync(f)) {
+        firstExistingPath = f;
+        break;
+      }
+    } catch (_) {}
+  }
+  const persisted = loadPersistentRfcHuntEnvVars(rfchuntRoot, options);
+  const envUser = String(process.env.HACKERONE_API_USERNAME || process.env.HACKERONE_USERNAME || '').trim();
+  const envToken = String(process.env.HACKERONE_API_TOKEN || process.env.HACKERONE_API_KEY || '').trim();
+  const fileUser = String(persisted.HACKERONE_API_USERNAME || persisted.HACKERONE_USERNAME || '').trim();
+  const fileToken = String(persisted.HACKERONE_API_TOKEN || persisted.HACKERONE_API_KEY || '').trim();
+
+  const usernameConfigured = Boolean(envUser || fileUser);
+  const tokenConfigured = Boolean(envToken || fileToken);
+  const source = (fileUser || fileToken)
+    ? 'env_file'
+    : ((envUser || envToken) ? 'process_env' : 'none');
+
+  return {
+    env_local_exists: Boolean(firstExistingPath),
+    username_configured: usernameConfigured,
+    token_configured: tokenConfigured,
+    env_local_path: firstExistingPath,
+    source,
+  };
 }
 
 function getHunt247Status(options = {}) {
@@ -5171,8 +5285,9 @@ async function runSavePortalDraftsAsync(options = {}) {
 
   const rawMax = opts.max_drafts !== undefined
     ? opts.max_drafts
-    : (opts.maxDrafts !== undefined ? opts.maxDrafts : (maxM ? Number(maxM[1]) : 5));
-  const maxDrafts = Math.max(1, Math.min(25, Number(rawMax) || 5));
+    : (opts.maxDrafts !== undefined ? opts.maxDrafts : (maxM ? Number(maxM[1]) : 0));
+  const parsedMax = (typeof rawMax === 'boolean' || rawMax === null || rawMax === '') ? NaN : Number(rawMax);
+  const maxDrafts = (Number.isFinite(parsedMax) && parsedMax >= 0) ? Math.floor(parsedMax) : 0;
 
   const programHandle = String(
     opts.program_handle || opts.programHandle || opts.program || (progM ? progM[1] : '') || ''
@@ -7336,6 +7451,8 @@ module.exports = {
   getHunt247StatePaths,
   isProcessAlive,
   buildHunt247Argv,
+  resolveHackerOneEnvFiles,
+  loadPersistentRfcHuntEnvVars,
   checkHackerOneEnvLocalConfigured,
   startHunt247Daemon,
   getHunt247Status,

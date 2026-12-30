@@ -1328,7 +1328,7 @@ async function main() {
     }
   });
 
-  await runTest('R6.9: Stage 4 override to ibm on Go repo sets cloud_infra_go_rust (never amazonvrp ai_llm_mcp), Stage 6 uses exec lane & Stage 7 uses max_drafts=5', async () => {
+  await runTest('R6.9: Stage 4 override to ibm on Go repo sets cloud_infra_go_rust (never amazonvrp ai_llm_mcp), Stage 6 uses exec lane & Stage 7 uses max_drafts=0 (unlimited)', async () => {
     const tmpDir = makeTempDir('director-r6-ibm-');
     const tmpRfc = createDummyRfcHuntRoot(path.join(tmpDir, 'rfc'));
     const wsDir = path.join(tmpDir, 'ide_workspace');
@@ -1399,7 +1399,7 @@ async function main() {
       assert.ok(postCall, 'Stage 7 calls post_ready_drafts');
       assert.strictEqual(postCall.opts.lane, 'query', 'Stage 7 post_ready_drafts runs on query lane');
       assert.strictEqual(postCall.opts.timeoutMs, 90000, 'Stage 7 post_ready_drafts uses 90000ms timeout');
-      assert.strictEqual(postCall.args.max_drafts, 5, 'Stage 7 post_ready_drafts passes max_drafts=5');
+      assert.strictEqual(postCall.args.max_drafts, 0, 'Stage 7 post_ready_drafts defaults to max_drafts=0 (unlimited)');
       assert.strictEqual(postCall.args.delivery_mode, 'api_draft');
     } finally {
       if (daemon) await daemon.dispose();
@@ -1560,7 +1560,7 @@ async function main() {
       const synthCall = calls.find((c) => c.tool === 'bb_synthesize_and_stage_drafts');
       assert.ok(synthCall, 'Stage 7 calls bb_synthesize_and_stage_drafts');
       assert.strictEqual(synthCall.args.program_handle, 'ibm');
-      assert.strictEqual(synthCall.args.max_drafts, 3);
+      assert.strictEqual(synthCall.args.max_drafts, 0);
       assert.ok(Array.isArray(synthCall.args.findings) && synthCall.args.findings.length >= 1);
 
       const qaCall = calls.find((c) => c.tool === 'bb_qa_drafts');
@@ -1571,7 +1571,7 @@ async function main() {
       assert.ok(postCall, 'Stage 7 calls post_ready_drafts');
       assert.strictEqual(postCall.args.delivery_mode, 'api_draft');
       assert.strictEqual(postCall.args.include_cool_off, false);
-      assert.strictEqual(postCall.args.max_drafts, 5);
+      assert.strictEqual(postCall.args.max_drafts, 0);
 
       assert.strictEqual(report.summary.qa_passed_count, 1);
       assert.strictEqual(report.summary.staged_count, 1);

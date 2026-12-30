@@ -227,6 +227,8 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'sync-drafts' in content
         and 'includeVdp' in content
         and 'localOnlyDrafts' in content
+        and 'maxDraftsM' in content
+        and 'maxDrafts: maxDraftsM ? Number(maxDraftsM[1]) : 0' in content
         and 'Live Cycle Progress' in content
         and '_st.cycle_number' in content
         and '_st.cycle_count || 0' not in content
@@ -390,8 +392,9 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const cdpM = prompt.match(/--cdp-port(?:=|\\s+)(\\d+)/i);\n"
         f"                  const intM = prompt.match(/--interval-minutes(?:=|\\s+)(\\d+)/i);\n"
         f"                  const maxCycM = prompt.match(/--max-cycles(?:=|\\s+)(\\d+)/i);\n"
+        f"                  const maxDraftsM = prompt.match(/--max-drafts(?:=|\\s+)(\\d+)/i);\n"
         f"                  const cleanedDirPrompt = prompt\n"
-        f"                    .replace(/--(?:proxy|program|hackerone-url|url|stages|target|cdp-port|interval-minutes|max-cycles)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
+        f"                    .replace(/--(?:proxy|program|hackerone-url|url|stages|target|cdp-port|interval-minutes|max-cycles|max-drafts)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
         f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|include-vdp|no-poc-zip|no-sandbox|no-monorepo-diff-first|monorepo-full-tree-fallback|verbose|quiet|local-only|local-only-drafts|sync-drafts|auto-post-drafts)\\b/gi, \"\")\n"
         f"                    .replace(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/gi, \"\")\n"
         f"                    .trim();\n"
@@ -420,6 +423,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    cdpPort: cdpM ? Number(cdpM[1]) : 9222,\n"
         f"                    intervalMinutes: intM ? Number(intM[1]) : undefined,\n"
         f"                    maxCycles: maxCycM ? Number(maxCycM[1]) : 0,\n"
+        f"                    maxDrafts: maxDraftsM ? Number(maxDraftsM[1]) : 0,\n"
         f"                    logRouter: _logRouter,\n"
         f"                    onProgress: (m) => {{ try {{ stream.progress(m); if (m) stream.markdown(`- ⏳ ${{m}}\\n`); }} catch (_) {{}} }},\n"
         f"                    onHitlPause: (reason) => {{\n"

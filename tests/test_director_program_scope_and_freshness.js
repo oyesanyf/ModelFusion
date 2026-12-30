@@ -27,9 +27,11 @@ const {
   DirectorDaemon,
   DEFAULT_INTERVAL_MINUTES,
   normalizeIntervalMinutes,
+  normalizeMaxDrafts,
   loadAndSummarizeEmailRules,
   isProgramTestingFreezeActive,
   verifyTargetFreshnessAndLatestUpstream,
+  parseCliArgs,
 } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
 const bridge = require(path.join(REPO_ROOT, 'IDE', 'rfchunt_ide_bridge.js'));
 
@@ -898,6 +900,300 @@ async function main() {
       if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
       else process.env.RFCHUNT_OFFLINE = prevOffline;
       await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('12. Unlimited drafts (max_drafts=0 default, 30+ candidates, explicit override), sink verification dedup cache, persistent .env.local discovery & Draft-Only HITL', async () => {
+    // 12a. normalizeMaxDrafts & parseCliArgs
+    assert.strictEqual(normalizeMaxDrafts(0), 0);
+    assert.strictEqual(normalizeMaxDrafts(null), 0);
+    assert.strictEqual(normalizeMaxDrafts(undefined), 0);
+    assert.strictEqual(normalizeMaxDrafts('0'), 0);
+    assert.strictEqual(normalizeMaxDrafts(35), 35, 'Must allow >25 without upper cap');
+    assert.strictEqual(normalizeMaxDrafts('100.9'), 100);
+    assert.strictEqual(normalizeMaxDrafts(true, 4), 4, 'Rejects boolean via defaultVal');
+    assert.strictEqual(normalizeMaxDrafts(false, 4), 4, 'Rejects boolean via defaultVal');
+    assert.strictEqual(normalizeMaxDrafts('-5', 4), 4, 'Rejects negative string via defaultVal');
+    assert.strictEqual(normalizeMaxDrafts(-2, 4), 4, 'Rejects negative number via defaultVal');
+    const cliArgs = parseCliArgs(['--max-drafts', '42']);
+    assert.strictEqual(normalizeMaxDrafts(cliArgs['max-drafts'], 0), 42);
+
+    const tmpDir = makeTempDir('mf_unlimited_drafts_');
+    const tmpRfc = path.join(tmpDir, 'rfchunt');
+    const h1Dir = path.join(tmpRfc, 'reports', 'hackerone');
+    const targetRepo = path.join(tmpDir, 'target_repo');
+    fs.mkdirSync(path.join(tmpRfc, 'engine'), { recursive: true });
+    fs.mkdirSync(h1Dir, { recursive: true });
+    fs.mkdirSync(path.join(targetRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRfc, 'mcp_server.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'host_containment.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'program_scope_schema.py'), '# marker\n', 'utf8');
+
+    // 12b. Persistent .env.local discovery & temp-dir isolation (read-only, never mutates process.env)
+    const prevH1User = process.env.HACKERONE_API_USERNAME;
+    const prevH1Token = process.env.HACKERONE_API_TOKEN;
+    const prevUserAlt = process.env.HACKERONE_USERNAME;
+    const prevKeyAlt = process.env.HACKERONE_API_KEY;
+    delete process.env.HACKERONE_API_USERNAME;
+    delete process.env.HACKERONE_API_TOKEN;
+    delete process.env.HACKERONE_USERNAME;
+    delete process.env.HACKERONE_API_KEY;
+
+    const cdpSrv = await startEphemeralHttpServer();
+    const closedSrv = await startEphemeralHttpServer();
+    const deadCdpPort = closedSrv.port;
+    await closedSrv.close();
+
+    const prevOffline = process.env.RFCHUNT_OFFLINE;
+    process.env.RFCHUNT_OFFLINE = '1';
+    const origInvokeMcp = bridge.invokeRfcHuntMcpToolAsync;
+
+    let daemon = null;
+    try {
+      const envFilesTmp = bridge.resolveHackerOneEnvFiles(tmpRfc);
+      assert.strictEqual(envFilesTmp.length, 2, 'Temp-dir rfchuntRoot must stay isolated from user fallback env files');
+      const envFilesNonTmp = bridge.resolveHackerOneEnvFiles(path.join('d:', 'nonexistent_rfchunt_dir'));
+      assert.ok(envFilesNonTmp.length > 2, 'Non-tmp rfchuntRoot includes persistent user fallback env locations');
+
+      const emptyEnvCheck = bridge.checkHackerOneEnvLocalConfigured(tmpRfc);
+      assert.strictEqual(emptyEnvCheck.env_local_exists, false);
+      assert.strictEqual(emptyEnvCheck.username_configured, false);
+      assert.strictEqual(emptyEnvCheck.token_configured, false);
+
+      const tmpEnvLocal = path.join(tmpRfc, '.env.local');
+      fs.writeFileSync(
+        tmpEnvLocal,
+        'HACKERONE_API_USERNAME="quoted_hunter"\nHACKERONE_API_TOKEN=\'quoted_tok_123\'\nRFCHUNT_GMAIL_ACCESS_TOKEN="gmail_tok_xyz"\n',
+        'utf8'
+      );
+      const loadedVars = bridge.loadPersistentRfcHuntEnvVars(tmpRfc);
+      assert.strictEqual(loadedVars.HACKERONE_API_USERNAME, 'quoted_hunter');
+      assert.strictEqual(loadedVars.HACKERONE_API_TOKEN, 'quoted_tok_123');
+      assert.strictEqual(loadedVars.RFCHUNT_GMAIL_ACCESS_TOKEN, 'gmail_tok_xyz');
+      assert.strictEqual(process.env.HACKERONE_API_USERNAME, undefined, 'loadPersistentRfcHuntEnvVars must NOT mutate process.env');
+      const configuredEnvCheck = bridge.checkHackerOneEnvLocalConfigured(tmpRfc);
+      assert.strictEqual(configuredEnvCheck.env_local_exists, true);
+      assert.strictEqual(configuredEnvCheck.username_configured, true);
+      assert.strictEqual(configuredEnvCheck.token_configured, true);
+      assert.strictEqual(configuredEnvCheck.env_local_path, path.resolve(tmpEnvLocal));
+      assert.strictEqual(configuredEnvCheck.source, 'env_file');
+
+      // 12c. runSavePortalDraftsAsync defaults to max_drafts=0 and preserves >25 values
+      const portalHelperCalls = [];
+      await bridge.runSavePortalDraftsAsync({
+        invokeMcpOverride: async (_srv, toolName, toolArgs) => {
+          portalHelperCalls.push({ toolName, toolArgs });
+          return { status: 'completed', saved_count: 0, auto_submitted: false, results: [] };
+        },
+      });
+      assert.strictEqual(portalHelperCalls[0].toolArgs.max_drafts, 0, 'runSavePortalDraftsAsync defaults to max_drafts=0 (unlimited)');
+
+      await bridge.runSavePortalDraftsAsync({
+        max_drafts: 40,
+        invokeMcpOverride: async (_srv, toolName, toolArgs) => {
+          portalHelperCalls.push({ toolName, toolArgs });
+          return { status: 'completed', saved_count: 0, auto_submitted: false, results: [] };
+        },
+      });
+      assert.strictEqual(portalHelperCalls[1].toolArgs.max_drafts, 40, 'runSavePortalDraftsAsync must NOT cap at 25');
+
+      // 12d. 32 verified candidates (including 2 sibling duplicates sharing identical file+line+rule)
+      const candidates = [];
+      const synthDrafts = [];
+      for (let i = 1; i <= 32; i++) {
+        const relFile = i <= 3 ? 'src/shared_sink.js' : `src/vuln_${i}.js`;
+        const absFile = path.join(targetRepo, relFile);
+        if (!fs.existsSync(absFile)) {
+          fs.writeFileSync(absFile, `// ${relFile}\n`, 'utf8');
+        }
+        const lineNum = i <= 3 ? 42 : (10 + i);
+        const ruleId = i <= 3 ? 'ssrf-fetch-sink' : `rule-${i}`;
+        candidates.push({
+          id: `cand_${i}`,
+          title: `Finding ${i}`,
+          severity: 'HIGH',
+          rule_id: ruleId,
+          file_path: relFile,
+          line: lineNum,
+          cwe: 'CWE-918',
+          poc_verified: true,
+        });
+        const draftJsonPath = path.join(h1Dir, `draft_${i}.json`);
+        fs.writeFileSync(draftJsonPath, JSON.stringify({ title: `Finding ${i}`, poc_verified: true }), 'utf8');
+        synthDrafts.push({
+          id: i,
+          title: `Finding ${i}`,
+          program_handle: 'shopify',
+          staged: true,
+          json_path: draftJsonPath,
+          vulnerability_information: `Summary for finding ${i}`,
+        });
+      }
+
+      const mcpLog = [];
+      bridge.invokeRfcHuntMcpToolAsync = async (_srv, toolName, toolArgs, opts = {}) => {
+        mcpLog.push({ tool: toolName, args: toolArgs || {}, opts });
+        if (toolName === 'bb_run_fast_ooda') {
+          return { status: 'completed', top_candidates: candidates };
+        }
+        if (toolName === 'plan_language_verification_ladder') {
+          return { plan: { steps: ['static', 'runtime'] } };
+        }
+        if (toolName === 'run_multi_prover_validation') {
+          return { status: 'ok', epistemic_status: 'UNCONFIRMED' };
+        }
+        if (toolName === 'run_evidence_verifier') {
+          return {
+            status: 'confirmed_runtime',
+            annotated_finding: {
+              verification_status: 'confirmed_runtime',
+              epistemic_status: 'PROVEN_RUNTIME',
+              poc_verified_runtime: true,
+              verification_backend: 'container_poe',
+              evidence_lane: 'exec',
+              poe_level: 3,
+              poc_transcript: 'HTTP/1.1 200 OK',
+            },
+          };
+        }
+        if (toolName === 'bb_synthesize_and_stage_drafts') {
+          return {
+            status: 'completed',
+            qa_passed_count: synthDrafts.length,
+            staged_count: synthDrafts.length,
+            filtered_noise_count: 0,
+            staged_drafts: synthDrafts,
+          };
+        }
+        if (toolName === 'bb_qa_drafts') {
+          return { status: 'completed', passed_count: synthDrafts.length, reports: synthDrafts.map((d) => ({ id: d.id, passed: true })) };
+        }
+        if (toolName === 'post_ready_drafts') {
+          return {
+            status: 'completed',
+            delivery_mode: toolArgs.delivery_mode,
+            auto_submitted: false,
+            submission_allowed: false,
+            staged_count: synthDrafts.length,
+            existing_portal_intents_count: synthDrafts.length,
+            results: synthDrafts.map((d) => ({ staged: true, program_handle: 'shopify', report_intent_id: 9000 + d.id })),
+          };
+        }
+        if (toolName === 'bb_save_portal_drafts') {
+          return {
+            status: 'completed',
+            auto_submitted: false,
+            submission_allowed: false,
+            saved_count: synthDrafts.length,
+            results: synthDrafts.map((d) => ({ saved: true, program_handle: 'shopify', portal_report_id: String(8000 + d.id) })),
+          };
+        }
+        return { status: 'ok', findings: [] };
+      };
+
+      daemon = new DirectorDaemon({
+        rfchuntRoot: tmpRfc,
+        logDir: path.join(tmpDir, 'logs'),
+        cdpPort: cdpSrv.port,
+        verbose: false,
+      });
+      const repUnlimited = await daemon.runOnce({
+        dryRun: false,
+        stages: ['fast_ooda', 'qa_and_handoff'],
+        target: targetRepo,
+        program: 'shopify',
+        enforceLean4DraftGate: false,
+      });
+
+      assert.strictEqual(repUnlimited.status, 'ok');
+      assert.strictEqual(repUnlimited.submission_allowed, false);
+      assert.strictEqual(repUnlimited.auto_submit_forbidden, true);
+      assert.strictEqual(repUnlimited.summary.max_drafts, 0);
+      assert.strictEqual(repUnlimited.summary.unlimited_drafts, true);
+      assert.strictEqual(repUnlimited.summary.staged_count, 32, 'All 32 candidates must be staged without cap');
+      assert.strictEqual(repUnlimited.summary.api_drafts_posted, 32, 'All 32 drafts posted via API');
+      assert.strictEqual(repUnlimited.summary.portal_saved_count, 32, 'All 32 drafts saved via portal sync');
+
+      const s7 = repUnlimited.stages_executed.find((s) => s.stage === 'qa_and_handoff');
+      assert.strictEqual(s7.details.auto_submitted, false);
+      assert.strictEqual(s7.details.submission_allowed, false);
+      assert.strictEqual(s7.details.auto_submit_forbidden, true);
+
+      // Verify Stage 7a-bis sink verification dedup cache eliminated the 2 duplicate calls (32 -> 30)
+      assert.strictEqual(s7.details.pre_staging_verification.candidates_inspected, 32);
+      assert.strictEqual(s7.details.pre_staging_verification.sink_cache_hits, 2, 'Two sibling duplicates must hit sinkVerifyCache');
+      const evCalls = mcpLog.filter((c) => c.tool === 'run_evidence_verifier');
+      assert.strictEqual(evCalls.length, 30, 'run_evidence_verifier must only run once per unique (file, line, rule)');
+
+      const synthCall = mcpLog.find((c) => c.tool === 'bb_synthesize_and_stage_drafts');
+      assert.strictEqual(synthCall.args.max_drafts, 0);
+      assert.strictEqual(synthCall.args.findings.length, 32);
+      assert.strictEqual(synthCall.args.findings[1].epistemic_status, 'PROVEN_RUNTIME', 'Sibling candidate inherits cached epistemic_status');
+      assert.strictEqual(synthCall.args.findings[2].poc_verified_runtime, true, 'Sibling candidate inherits cached poc_verified_runtime');
+      assert.ok(synthCall.opts.timeoutMs >= 480000, 'Large batch scales synth timeoutMs');
+
+      const postCall = mcpLog.find((c) => c.tool === 'post_ready_drafts');
+      assert.strictEqual(postCall.args.max_drafts, 0);
+      assert.strictEqual(postCall.opts.timeoutMs, 600000, 'Large batch scales post_ready_drafts timeoutMs');
+
+      const portalCall = mcpLog.find((c) => c.tool === 'bb_save_portal_drafts');
+      assert.strictEqual(portalCall.args.max_drafts, 0);
+      assert.strictEqual(portalCall.args.staged_draft_paths.length, 32);
+      assert.strictEqual(portalCall.opts.timeoutMs, 900000, 'Large batch scales bb_save_portal_drafts timeoutMs');
+
+      // 12e. Explicit maxDrafts: 4 override passes 4 across 7b/7d/7e
+      mcpLog.length = 0;
+      const repOverride = await daemon.runOnce({
+        dryRun: false,
+        maxDrafts: 4,
+        stages: ['fast_ooda', 'qa_and_handoff'],
+        target: targetRepo,
+        program: 'shopify',
+        enforceLean4DraftGate: false,
+      });
+      assert.strictEqual(repOverride.summary.max_drafts, 4);
+      assert.strictEqual(repOverride.summary.unlimited_drafts, false);
+      assert.strictEqual(mcpLog.find((c) => c.tool === 'bb_synthesize_and_stage_drafts').args.max_drafts, 4);
+      assert.strictEqual(mcpLog.find((c) => c.tool === 'post_ready_drafts').args.max_drafts, 4);
+      assert.strictEqual(mcpLog.find((c) => c.tool === 'bb_save_portal_drafts').args.max_drafts, 4);
+
+      // 12f. Offline CDP with pending drafts sets structured cdp_offline_local_and_api_saved
+      const daemonOfflineCdp = new DirectorDaemon({
+        rfchuntRoot: tmpRfc,
+        logDir: path.join(tmpDir, 'logs_offline'),
+        cdpPort: deadCdpPort,
+        verbose: false,
+      });
+      try {
+        const repCdpOff = await daemonOfflineCdp.runOnce({
+          dryRun: false,
+          stages: ['fast_ooda', 'qa_and_handoff'],
+          target: targetRepo,
+          program: 'shopify',
+          enforceLean4DraftGate: false,
+        });
+        const s7Off = repCdpOff.stages_executed.find((s) => s.stage === 'qa_and_handoff');
+        assert.strictEqual(s7Off.details.portal_sync.status, 'cdp_offline_local_and_api_saved');
+        assert.strictEqual(s7Off.details.portal_sync.auto_submitted, false);
+        assert.strictEqual(s7Off.details.portal_sync.submission_allowed, false);
+        assert.strictEqual(s7Off.details.portal_sync.auto_submit_forbidden, true);
+        assert.strictEqual(s7Off.details.portal_sync.local_staged_count, 32);
+        assert.strictEqual(s7Off.details.portal_sync.api_drafts_posted, 32);
+        assert.ok(String(s7Off.details.portal_sync.hint || '').includes('More -> Draft'));
+      } finally {
+        await daemonOfflineCdp.dispose();
+      }
+    } finally {
+      bridge.invokeRfcHuntMcpToolAsync = origInvokeMcp;
+      if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
+      else process.env.RFCHUNT_OFFLINE = prevOffline;
+      if (prevH1User !== undefined) process.env.HACKERONE_API_USERNAME = prevH1User;
+      if (prevH1Token !== undefined) process.env.HACKERONE_API_TOKEN = prevH1Token;
+      if (prevUserAlt !== undefined) process.env.HACKERONE_USERNAME = prevUserAlt;
+      if (prevKeyAlt !== undefined) process.env.HACKERONE_API_KEY = prevKeyAlt;
+      if (daemon) await daemon.dispose();
+      await cdpSrv.close();
       removeDirSafe(tmpDir);
     }
   });
