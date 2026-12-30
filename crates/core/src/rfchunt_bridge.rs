@@ -3385,7 +3385,7 @@ fn default_verification_kind() -> String {
     "staticAst".to_string()
 }
 
-/// Complete 32-field candidate facts matching `formal/lean4/DraftQualityGate.lean` (`DraftCandidate`).
+/// Complete 38-field candidate facts matching `formal/lean4/DraftQualityGate.lean` (`DraftCandidate`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DraftGateFactsInput {
@@ -3431,6 +3431,9 @@ pub struct DraftGateFactsInput {
     pub requires_ai_usage_disclosure: bool,
     #[serde(default = "default_true")]
     pub has_ai_usage_disclosure: bool,
+    #[serde(default = "default_true")]
+    pub runtime_environment_faithful: bool,
+    pub requires_developer_policy_misconfig: bool,
 }
 
 impl Default for DraftGateFactsInput {
@@ -3472,6 +3475,8 @@ impl Default for DraftGateFactsInput {
             has_self_hosted_instance_evidence: true,
             requires_ai_usage_disclosure: false,
             has_ai_usage_disclosure: true,
+            runtime_environment_faithful: true,
+            requires_developer_policy_misconfig: false,
         }
     }
 }
@@ -3552,6 +3557,10 @@ pub fn build_draft_gate_verify_argv(
         b(facts.requires_ai_usage_disclosure),
         "--has-ai-usage-disclosure".to_string(),
         b(facts.has_ai_usage_disclosure),
+        "--runtime-environment-faithful".to_string(),
+        b(facts.runtime_environment_faithful),
+        "--requires-developer-policy-misconfig".to_string(),
+        b(facts.requires_developer_policy_misconfig),
     ])
 }
 
@@ -4311,6 +4320,8 @@ mod tests {
         facts.has_self_hosted_instance_evidence = false;
         facts.requires_ai_usage_disclosure = true;
         facts.has_ai_usage_disclosure = false;
+        facts.runtime_environment_faithful = false;
+        facts.requires_developer_policy_misconfig = true;
 
         let dg_argv = build_draft_gate_verify_argv(&mf_root, rf_root, &facts).unwrap();
         assert!(dg_argv[0].ends_with("rfchunt_bridge_cli.py"));
@@ -4336,6 +4347,12 @@ mod tests {
         assert!(dg_argv
             .windows(2)
             .any(|w| w == ["--has-ai-usage-disclosure", "false"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--runtime-environment-faithful", "false"]));
+        assert!(dg_argv
+            .windows(2)
+            .any(|w| w == ["--requires-developer-policy-misconfig", "true"]));
 
         // Verify DraftGateVerdict deserialization
         let sample_verdict_json = r#"{

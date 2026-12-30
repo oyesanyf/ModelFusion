@@ -35,13 +35,16 @@ KEY_PARITY_FILES: Tuple[str, ...] = (
     "engine/autonomous_24x7_hunter.py",
     "engine/cyberstrike_ai_bridge.py",
     "engine/scan_accuracy_gate.py",
+    "engine/runtime_fidelity_gate.py",
     "formal/lean4/DraftQualityGate.lean",
+    "formal/lean4/EvidenceVerifierInvariants.lean",
     "formal/lean4/ExplorablePathAccuracyInvariants.lean",
     "mcp_server.py",
 )
 
 LEAN_AUDIT_TARGETS: Tuple[str, ...] = (
     "formal/lean4/DraftQualityGate.lean",
+    "formal/lean4/EvidenceVerifierInvariants.lean",
     "formal/lean4/ExplorablePathAccuracyInvariants.lean",
 )
 
