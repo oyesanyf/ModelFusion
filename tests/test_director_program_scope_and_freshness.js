@@ -439,6 +439,9 @@ async function main() {
     const prevOffline = process.env.RFCHUNT_OFFLINE;
     try {
       fs.mkdirSync(path.join(tmpRfc, 'tools'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRfc, 'engine'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRfc, 'mcp_server.py'), '# marker\n', 'utf8');
+      fs.writeFileSync(path.join(tmpRfc, 'engine', 'host_containment.py'), '# marker\n', 'utf8');
 
       // Offline refuses
       process.env.RFCHUNT_OFFLINE = '1';
@@ -609,6 +612,293 @@ async function main() {
         srcHash,
         `SHA-256 parity mismatch between ${path.relative(REPO_ROOT, srcPath)} (${srcHash}) and ${path.relative(REPO_ROOT, distPath)} (${distHash})`
       );
+    }
+  });
+
+  await runTest('8. verifyTargetFreshnessAndLatestUpstream preserves default shallow fail-closed AND autoUnshallow+managedCacheReset unshallows 2-commit & 1-commit repos', async () => {
+    const tmpWork = makeTempDir('mf_unshallow_');
+    const prevOffline = process.env.RFCHUNT_OFFLINE;
+    delete process.env.RFCHUNT_OFFLINE;
+    try {
+      // 8a. 2+ commit upstream repo
+      const bareMulti = path.join(tmpWork, 'multi.git');
+      const seedMulti = path.join(tmpWork, 'seed_multi');
+      const shallowMulti = path.join(tmpWork, 'shallow_multi');
+      fs.mkdirSync(bareMulti, { recursive: true });
+      runGitSync(bareMulti, ['init', '--bare']);
+      runGitSync(tmpWork, ['clone', bareMulti, 'seed_multi']);
+      fs.writeFileSync(path.join(seedMulti, 'f.txt'), 'c1\n', 'utf8');
+      runGitSync(seedMulti, ['add', 'f.txt']);
+      runGitSync(seedMulti, ['commit', '-m', 'c1']);
+      fs.writeFileSync(path.join(seedMulti, 'f.txt'), 'c2\n', 'utf8');
+      runGitSync(seedMulti, ['add', 'f.txt']);
+      runGitSync(seedMulti, ['commit', '-m', 'c2']);
+      runGitSync(seedMulti, ['push', 'origin', 'HEAD']);
+
+      runGitSync(tmpWork, ['clone', '--depth', '1', `file://${bareMulti.replace(/\\/g, '/')}`, 'shallow_multi']);
+      // Advance upstream while shallow_multi is at c2
+      fs.writeFileSync(path.join(seedMulti, 'f.txt'), 'c3\n', 'utf8');
+      runGitSync(seedMulti, ['add', 'f.txt']);
+      runGitSync(seedMulti, ['commit', '-m', 'c3']);
+      runGitSync(seedMulti, ['push', 'origin', 'HEAD']);
+
+      // Default options MUST still fail closed
+      const defRes = await verifyTargetFreshnessAndLatestUpstream(shallowMulti);
+      assert.strictEqual(defRes.is_shallow_clone, true);
+      assert.strictEqual(defRes.targetSyncedToLatestUpstream, false);
+      assert.strictEqual(defRes.status, 'shallow_clone');
+      assert.strictEqual(defRes.git_pull_attempted, false);
+
+      // With autoUnshallow + managedCacheReset -> unshallows, pulls c3, succeeds
+      const unshRes = await verifyTargetFreshnessAndLatestUpstream(shallowMulti, {
+        autoUnshallow: true,
+        managedCacheReset: true,
+      });
+      assert.strictEqual(unshRes.is_shallow_clone, false);
+      assert.strictEqual(unshRes.targetSyncedToLatestUpstream, true);
+      assert.strictEqual(unshRes.unshallowed, true);
+      assert.strictEqual(unshRes.git_pull_attempted, true);
+      assert.strictEqual(unshRes.status, 'unshallowed_and_pulled');
+      assert.strictEqual(fs.readFileSync(path.join(shallowMulti, 'f.txt'), 'utf8').trim(), 'c3');
+
+      // 8b. 1-commit upstream repo
+      const bareOne = path.join(tmpWork, 'one.git');
+      const seedOne = path.join(tmpWork, 'seed_one');
+      const shallowOne = path.join(tmpWork, 'shallow_one');
+      fs.mkdirSync(bareOne, { recursive: true });
+      runGitSync(bareOne, ['init', '--bare']);
+      runGitSync(tmpWork, ['clone', bareOne, 'seed_one']);
+      fs.writeFileSync(path.join(seedOne, 'only.txt'), 'v1\n', 'utf8');
+      runGitSync(seedOne, ['add', 'only.txt']);
+      runGitSync(seedOne, ['commit', '-m', 'only']);
+      runGitSync(seedOne, ['push', 'origin', 'HEAD']);
+      runGitSync(tmpWork, ['clone', '--depth', '1', `file://${bareOne.replace(/\\/g, '/')}`, 'shallow_one']);
+
+      const oneRes = await verifyTargetFreshnessAndLatestUpstream(shallowOne, {
+        autoUnshallow: true,
+        managedCacheReset: true,
+      });
+      assert.strictEqual(oneRes.is_shallow_clone, false);
+      assert.strictEqual(oneRes.targetSyncedToLatestUpstream, true);
+      assert.strictEqual(oneRes.unshallowed, true);
+    } finally {
+      if (prevOffline !== undefined) process.env.RFCHUNT_OFFLINE = prevOffline;
+      removeDirSafe(tmpWork);
+    }
+  });
+
+  await runTest('9. Stage 4 multi-candidate fallback skips blocked candidate #1 (without marking audited) and runs Stages 5 & 6 on candidate #2', async () => {
+    const tmpDir = makeTempDir('mf_s4_fallback_');
+    const tmpRfc = path.join(tmpDir, 'rfchunt');
+    const reposCache = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache');
+    const cand1Dir = path.join(reposCache, 'anthropic__blocked-repo');
+    const cand2Dir = path.join(reposCache, 'shopify__allowed-repo');
+    fs.mkdirSync(path.join(tmpRfc, 'engine'), { recursive: true });
+    fs.mkdirSync(cand1Dir, { recursive: true });
+    fs.mkdirSync(cand2Dir, { recursive: true });
+    fs.writeFileSync(path.join(tmpRfc, 'mcp_server.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'host_containment.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'program_scope_schema.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'rfc_hunt_swarm.py'), 'process.stdout.write(JSON.stringify({ findings: [] }) + "\\n");\n', 'utf8');
+
+    const prevOffline = process.env.RFCHUNT_OFFLINE;
+    process.env.RFCHUNT_OFFLINE = '1';
+    const origInvokeMcp = bridge.invokeRfcHuntMcpToolAsync;
+    const mcpCalls = [];
+    bridge.invokeRfcHuntMcpToolAsync = async (srv, tool, args) => {
+      mcpCalls.push({ srv, tool, args });
+      if (tool === 'bb_rank_programs') {
+        return {
+          ranked_programs: [
+            { handle: 'anthropic', offers_bounties: true, bounty_max_usd: 25000, is_vdp: false },
+            { handle: 'shopify', offers_bounties: true, bounty_max_usd: 15000, is_vdp: false },
+          ],
+        };
+      }
+      if (tool === 'replenish_hunt_queue') {
+        return {
+          status: 'ok',
+          replenished_targets: [
+            { local_path: cand1Dir, program_handle: 'anthropic' },
+            { local_path: cand2Dir, program_handle: 'shopify' },
+          ],
+        };
+      }
+      if (tool === 'bb_run_fast_ooda') {
+        return { status: 'ok', top_candidates: [], stage3_results: [], clusters: [], facts: [] };
+      }
+      return { status: 'ok', findings: [] };
+    };
+
+    const daemon = new DirectorDaemon({
+      rfchuntRoot: tmpRfc,
+      logDir: path.join(tmpDir, 'logs'),
+      workspaceRoot: tmpDir,
+      explicitTarget: false,
+      verbose: false,
+    });
+    try {
+      const report = await daemon.runOnce({
+        dryRun: false,
+        explicitTarget: false,
+        stages: ['program_rank', 'fast_ooda', 'ensemble_audit'],
+        invokeBridgeCliOverride: async (subcmd, payload) => {
+          if (subcmd === 'program-schema-build') {
+            return {
+              ok: true,
+              program_handle: payload.program_handle,
+              schema_sha256: 'deadbeef'.repeat(8),
+              schema: { program_handle: payload.program_handle, schema_sha256: 'deadbeef'.repeat(8) },
+            };
+          }
+          if (subcmd === 'program-schema-evaluate') {
+            if (payload.repo_path === cand1Dir) {
+              return { ok: true, allowed: false, schema_parsed: true, status: 'blocked_out_of_scope', violated_rules: ['excluded_repo'] };
+            }
+            return { ok: true, allowed: true, schema_parsed: true, status: 'allowed', violated_rules: [] };
+          }
+          return { ok: true, passed: true, reasons: [] };
+        },
+      });
+
+      assert.strictEqual(report.target, cand2Dir);
+      assert.strictEqual(report.program, 'shopify');
+      assert.strictEqual(report.violatesProgramSchemaRule, false);
+      assert.ok(daemon.state.recently_audited_targets.includes('shopify__allowed-repo'));
+      assert.ok(!daemon.state.recently_audited_targets.includes('anthropic__blocked-repo'));
+      const s4 = report.stages_executed.find((s) => s.stage === 'program_rank');
+      const s5 = report.stages_executed.find((s) => s.stage === 'fast_ooda');
+      const s6 = report.stages_executed.find((s) => s.stage === 'ensemble_audit');
+      assert.strictEqual(s4.status, 'ok');
+      assert.strictEqual(s5.status, 'ok');
+      assert.strictEqual(s6.status, 'ok');
+      assert.ok(mcpCalls.some((c) => c.tool === 'bb_run_fast_ooda' && c.args.target === cand2Dir));
+    } finally {
+      bridge.invokeRfcHuntMcpToolAsync = origInvokeMcp;
+      if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
+      else process.env.RFCHUNT_OFFLINE = prevOffline;
+      await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('10. Stage 3 hackerone_vision_cdp returns server_offline and rate_limited_or_transient_error=false when port 5000 is down', async () => {
+    const tmpDir = makeTempDir('mf_s3_offline_');
+    const closedSrv = await startEphemeralHttpServer();
+    const deadPort = closedSrv.port;
+    await closedSrv.close();
+    const cdpSrv = await startEphemeralHttpServer();
+
+    const daemon = new DirectorDaemon({
+      rfchuntRoot: MCP_RFCHUNT,
+      logDir: path.join(tmpDir, 'logs'),
+      port: deadPort,
+      cdpPort: cdpSrv.port,
+      verbose: false,
+    });
+    try {
+      const report = await daemon.runOnce({
+        dryRun: false,
+        stages: ['hackerone_vision_cdp'],
+        target: tmpDir,
+      });
+      const s3 = report.stages_executed.find((s) => s.stage === 'hackerone_vision_cdp');
+      assert.strictEqual(s3.status, 'server_offline');
+      assert.strictEqual(report.rate_limited_or_transient_error, false);
+      assert.ok(s3.key_output.includes(`ModelFusion :${deadPort} offline`));
+      assert.ok(s3.key_output.includes(`direct CDP :${cdpSrv.port}=online`));
+    } finally {
+      await daemon.dispose();
+      await cdpSrv.close();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('11. Stage 7 counts READY_TO_CLICK_SUBMIT.md accurately and distinguishes blocked_program_schema vs skipped_local_only', async () => {
+    const tmpDir = makeTempDir('mf_s7_ready_');
+    const tmpRfc = path.join(tmpDir, 'rfchunt');
+    const h1Dir = path.join(tmpRfc, 'reports', 'hackerone');
+    const outAutoDir = path.join(tmpRfc, 'out', 'autonomous_hunt');
+    fs.mkdirSync(path.join(tmpRfc, 'engine'), { recursive: true });
+    fs.mkdirSync(h1Dir, { recursive: true });
+    fs.mkdirSync(outAutoDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpRfc, 'mcp_server.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'host_containment.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'program_scope_schema.py'), '# marker\n', 'utf8');
+    const realDraftJson = path.join(h1Dir, 'shopify_real_draft.json');
+    fs.writeFileSync(realDraftJson, '{"title":"Real Draft"}\n', 'utf8');
+    fs.writeFileSync(
+      path.join(outAutoDir, 'READY_TO_CLICK_SUBMIT.md'),
+      [
+        '# Ready To Click Submit',
+        '',
+        `- **[HIGH] Validated SSRF in webhook handler** (\`${realDraftJson}\`)`,
+      ].join('\n'),
+      'utf8'
+    );
+
+    const prevOffline = process.env.RFCHUNT_OFFLINE;
+    process.env.RFCHUNT_OFFLINE = '1';
+    const origInvokeMcp = bridge.invokeRfcHuntMcpToolAsync;
+    bridge.invokeRfcHuntMcpToolAsync = async (_srv, tool) => {
+      if (tool === 'bb_rank_programs') {
+        return { ranked_programs: [{ handle: 'shopify', offers_bounties: true, is_vdp: false }] };
+      }
+      if (tool === 'bb_synthesize_and_stage_drafts') {
+        return { status: 'completed', qa_passed_count: 0, staged_count: 0, filtered_noise_count: 0, staged_drafts: [] };
+      }
+      return { status: 'ok', findings: [] };
+    };
+
+    const daemon = new DirectorDaemon({
+      rfchuntRoot: tmpRfc,
+      logDir: path.join(tmpDir, 'logs'),
+      verbose: false,
+    });
+    try {
+      // 11a. localOnlyDrafts: true -> skipped_local_only + counts READY_TO_CLICK_SUBMIT.md
+      const localOnlyRep = await daemon.runOnce({
+        dryRun: false,
+        localOnlyDrafts: true,
+        stages: ['qa_and_handoff'],
+        target: tmpDir,
+        program: 'shopify',
+      });
+      assert.strictEqual(localOnlyRep.summary.ready_drafts_count, 1);
+      assert.ok(localOnlyRep.summary.ready_md_preview.includes('Validated SSRF in webhook handler'));
+      const s7Local = localOnlyRep.stages_executed.find((s) => s.stage === 'qa_and_handoff');
+      assert.strictEqual(s7Local.status, 'ok');
+      assert.strictEqual(s7Local.details.post_ready_drafts.status, 'skipped_local_only');
+      assert.strictEqual(s7Local.details.portal_sync.status, 'skipped_local_only');
+
+      // 11b. Stage 4 blocked -> Stage 7 marks blocked_program_schema instead of skipped_local_only or ok
+      const blockedRep = await daemon.runOnce({
+        dryRun: false,
+        explicitTarget: true,
+        target: 'https://admin.shopify.com/internal',
+        program: 'shopify',
+        stages: ['program_rank', 'qa_and_handoff'],
+        invokeBridgeCliOverride: async (subcmd) => {
+          if (subcmd === 'program-schema-build') {
+            return { ok: true, program_handle: 'shopify', schema_sha256: 'abc', schema: { program_handle: 'shopify' } };
+          }
+          if (subcmd === 'program-schema-evaluate') {
+            return { ok: true, allowed: false, schema_parsed: true, status: 'blocked_out_of_scope', violated_rules: ['out_of_scope'] };
+          }
+          return { ok: true, passed: true, reasons: [] };
+        },
+      });
+      const s7Blocked = blockedRep.stages_executed.find((s) => s.stage === 'qa_and_handoff');
+      assert.strictEqual(s7Blocked.status, 'blocked_program_schema');
+      assert.strictEqual(s7Blocked.details.post_ready_drafts.status, 'blocked_program_schema');
+      assert.strictEqual(s7Blocked.details.portal_sync.status, 'blocked_program_schema');
+      assert.strictEqual(s7Blocked.details.handoff_spec, null);
+    } finally {
+      bridge.invokeRfcHuntMcpToolAsync = origInvokeMcp;
+      if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
+      else process.env.RFCHUNT_OFFLINE = prevOffline;
+      await daemon.dispose();
+      removeDirSafe(tmpDir);
     }
   });
 
