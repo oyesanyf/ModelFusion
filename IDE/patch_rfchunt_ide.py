@@ -228,6 +228,8 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         and 'includeVdp' in content
         and 'localOnlyDrafts' in content
         and 'Live Cycle Progress' in content
+        and '_st.cycle_number' in content
+        and '_st.cycle_count || 0' not in content
         and 'while ((!_token || !_token.isCancellationRequested)' in content
         and 'if (_token && _token.isCancellationRequested) break;' in content
         and 'while ((!token || !token.isCancellationRequested)' not in content
@@ -435,22 +437,28 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    const res = await _bridge.controlDirectorDaemonAsync(dirSub === \"start\" ? \"start_247\" : \"resume_247\", dirOpts);\n"
         f"                    stream.markdown((res && res.markdown) ? `${{res.markdown}}\\n\\n#### 📡 Live Cycle Progress\\n` : `### 🛰️ 24/7 Threat Hunt Director Started\\n\\n#### 📡 Live Cycle Progress\\n`);\n"
         f"                    let _lastStageKey = \"\";\n"
+        f"                    let _pollCount = 0;\n"
         f"                    const _tailStart = Date.now();\n"
         f"                    const _maxTailMs = 15 * 60 * 1000;\n"
         f"                    while ((!_token || !_token.isCancellationRequested) && (Date.now() - _tailStart) < _maxTailMs) {{\n"
         f"                      await new Promise((r) => setTimeout(r, 3000));\n"
+        f"                      _pollCount++;\n"
         f"                      if (_token && _token.isCancellationRequested) break;\n"
         f"                      let _st = null;\n"
         f"                      try {{ _st = await _bridge.controlDirectorDaemonAsync(\"status\", {{}}); }} catch (_) {{ break; }}\n"
         f"                      if (!_st) break;\n"
-        f"                      const _stageKey = `${{_st.loop_state || \"\"}}|${{_st.current_stage || \"\"}}|${{_st.cycle_count || 0}}`;\n"
+        f"                      const _cycNum = _st.cycle_number ?? _st.cycle_count ?? 0;\n"
+        f"                      const _tgtBase = _st.active_target ? _pathRf.basename(String(_st.active_target)) : \"\";\n"
+        f"                      const _progLabel = _st.active_program || \"generic\";\n"
+        f"                      const _stageKey = `${{_st.loop_state || \"\"}}|${{_st.current_stage || \"\"}}|${{_cycNum}}|${{_progLabel}}|${{_tgtBase}}`;\n"
         f"                      if (_stageKey !== _lastStageKey) {{\n"
         f"                        _lastStageKey = _stageKey;\n"
-        f"                        const _msg = `State: \\`${{_st.loop_state || \"running\"}}\\` · Stage: \\`${{_st.current_stage || \"idle\"}}\\` · Cycle #${{_st.cycle_count || 0}} · Tools: \\`${{_st.tools_executed || 0}}\\` · Drafts: \\`${{_st.staged_count || 0}}\\` (Portal Saved: \\`${{_st.portal_saved_count || 0}}\\`)`;\n"
+        f"                        const _tgtPart = _tgtBase ? ` · Target: \\`${{_tgtBase}}\\`` : \"\";\n"
+        f"                        const _msg = `State: \\`${{_st.loop_state || \"running\"}}\\` · Stage: \\`${{_st.current_stage || \"idle\"}}\\` · Cycle #${{_cycNum}} · Program: \\`${{_progLabel}}\\`${{_tgtPart}} · Tools: \\`${{_st.tools_executed || 0}}\\` · Drafts: \\`${{_st.staged_count || 0}}\\` (Portal Saved: \\`${{_st.portal_saved_count || 0}}\\`)`;\n"
         f"                        stream.progress(_msg);\n"
         f"                        stream.markdown(`- 🔄 ${{_msg}}\\n`);\n"
         f"                      }}\n"
-        f"                      if ([\"cooldown_wait\", \"paused_hitl\", \"paused_user\", \"stopped\"].includes(_st.loop_state)) {{\n"
+        f"                      if ([\"cooldown_wait\", \"paused_hitl\", \"paused_user\", \"stopped\"].includes(_st.loop_state) || (_st.loop_state === \"idle\" && (_cycNum > 0 || _pollCount > 0))) {{\n"
         f"                        stream.markdown(`\\n---\\n\\n${{_st.markdown || \"\"}}`);\n"
         f"                        break;\n"
         f"                      }}\n"

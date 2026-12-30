@@ -828,7 +828,7 @@ function formatCompactDirectorChatMarkdown(reportOrState = {}) {
       const timeStr = st.finished_at
         ? formatShortTime(st.finished_at)
         : (st.duration_ms != null ? `${Math.round(Number(st.duration_ms) / 100) / 10}s` : '-');
-      const keyOut = sanitizeTableCell(st.key_output || st.error || '-', 80);
+      const keyOut = sanitizeTableCell(st.key_output || st.error || '-', 140);
       lines.push(`| \`${stageName}\` | \`${stStatus}\` | \`${timeStr}\` | ${keyOut} |`);
     }
   }

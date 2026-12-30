@@ -6727,7 +6727,7 @@ const FALLBACK_HUNT247_COMMANDS = Object.freeze([
 
 const FALLBACK_DIRECTOR_COMMANDS = Object.freeze([
   { name: 'run', description: 'Run one 7-stage Threat Hunt Director cycle (streams to ModelFusion Director OutputChannel)' },
-  { name: 'start', description: 'Start the continuous 24/7 Threat Hunt Director daemon inside HugOS IDE (local_only=true)' },
+  { name: 'start', description: 'Start the continuous 24/7 Threat Hunt Director daemon inside HugOS IDE (Draft-Only HITL; pass --local-only for local-only staging)' },
   { name: 'pause', description: 'Cooperatively pause the 24/7 Threat Hunt Director loop (persists checkpoint)' },
   { name: 'resume', description: 'Resume the Threat Hunt Director loop from saved checkpoint or HITL pause' },
   { name: 'stop', description: 'Stop the 24/7 Threat Hunt Director daemon and clean up child processes' },
@@ -7078,7 +7078,7 @@ function formatTopicMarkdown(topic, pkgInfo) {
       '- `--monorepo-full-tree-fallback` — Follow fresh-commit diff-scoped prioritization with a full-tree sweep',
       '- **Cash-BBP-First Ranking:** Prioritizes open fast-paying cash BBPs (`common_codes`, `anthropic`, `crypto`, `vercel`, `coinbase`, `shopify`) ahead of VDPs and saturated giant monorepos',
       '',
-      '- **24/7 Safety (`local_only=true`):** Continuous 24/7 Director cycles enforce `local_only=true` with Draft-Only HITL (`submission_allowed: false`, `auto_submit_forbidden: true`, `auto_accept_forbidden: true`) and stale-Signal `0.0` non-clobber protection.',
+      '- **24/7 Autonomous Draft Staging (Draft-Only HITL):** Continuous 24/7 Director cycles autonomously stage verified API/portal drafts (`submission_allowed: false`, `auto_submit_forbidden: true`, `auto_accept_forbidden: true`; pass `--local-only` for local-only staging) with stale-Signal `0.0` non-clobber protection.',
       '- **Live Logs Tip:** Open `View -> Output -> ModelFusion Director` (or run `hugos.director.showLogs`).',
     ].join('\n');
   }
