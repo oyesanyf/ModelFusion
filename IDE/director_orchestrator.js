@@ -706,6 +706,28 @@ function normalizeIntervalMinutes(val) {
   return Math.max(MIN_INTERVAL_MINUTES, num);
 }
 
+function normalizeMaxDrafts(rawVal, defaultVal = 0) {
+  const fallback = (typeof defaultVal === 'number' && Number.isFinite(defaultVal) && defaultVal >= 0)
+    ? Math.floor(defaultVal)
+    : 0;
+  if (rawVal === undefined || rawVal === null) return fallback;
+  if (typeof rawVal === 'boolean') return fallback;
+  if (typeof rawVal === 'string') {
+    const trimmed = rawVal.trim();
+    if (!trimmed) return fallback;
+    if (/^unlimited$/i.test(trimmed)) return 0;
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return fallback;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+    return Math.floor(parsed);
+  }
+  if (typeof rawVal === 'number') {
+    if (!Number.isFinite(rawVal) || rawVal < 0) return fallback;
+    return Math.floor(rawVal);
+  }
+  return fallback;
+}
+
 function computeBackoffSec(attempt, randFn = Math.random) {
   const exp = Math.min(3600, 60 * Math.pow(2, Math.max(0, Number(attempt || 0))));
   const jitterFactor = 0.9 + (Math.max(0, Math.min(1, Number(randFn()))) * 0.2);
@@ -3432,6 +3454,7 @@ class DirectorDaemon {
         ? Boolean(options.autoPostDrafts !== undefined ? options.autoPostDrafts : options.auto_post_drafts)
         : undefined,
       localOnlyDrafts: Boolean(options.localOnlyDrafts !== undefined ? options.localOnlyDrafts : options.local_only_drafts),
+      maxDrafts: normalizeMaxDrafts(options.maxDrafts !== undefined ? options.maxDrafts : options.max_drafts, 0),
       verbose: options.verbose !== false,
       rfchuntRoot: options.rfchuntRoot || null,
       onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
@@ -4136,6 +4159,10 @@ class DirectorDaemon {
     if (rawAutoPost !== undefined) this.defaultConfig.autoPostDrafts = Boolean(rawAutoPost);
     const rawLocalOnly = params.localOnlyDrafts !== undefined ? params.localOnlyDrafts : params.local_only_drafts;
     if (rawLocalOnly !== undefined) this.defaultConfig.localOnlyDrafts = Boolean(rawLocalOnly);
+    const rawMaxDrafts = params.maxDrafts !== undefined ? params.maxDrafts : params.max_drafts;
+    if (rawMaxDrafts !== undefined) {
+      this.defaultConfig.maxDrafts = normalizeMaxDrafts(rawMaxDrafts, this.defaultConfig.maxDrafts ?? 0);
+    }
     if (typeof params.onProgress === 'function') this.defaultConfig.onProgress = params.onProgress;
     if (typeof params.onHitlPause === 'function') this.options.onHitlPause = params.onHitlPause;
     if (params.verbose !== undefined) {
@@ -7396,6 +7423,7 @@ class DirectorDaemon {
           let artexCoverageRes = null;
           let preStagingVerification = {
             candidates_inspected: 0,
+            sink_cache_hits: 0,
             verification_ladders_count: 0,
             evidence_verifiers_count: 0,
             proof_oracles_count: 0,
@@ -7531,6 +7559,14 @@ class DirectorDaemon {
             }
           };
 
+          const effectiveMaxDrafts = normalizeMaxDrafts(
+            cycleOptions.maxDrafts !== undefined
+              ? cycleOptions.maxDrafts
+              : (cycleOptions.max_drafts !== undefined ? cycleOptions.max_drafts : this.defaultConfig.maxDrafts),
+            0
+          );
+          const maxDraftsLabel = effectiveMaxDrafts === 0 ? 'unlimited' : String(effectiveMaxDrafts);
+
           const createVerificationZip = cycleOptions.createVerificationZip !== undefined
             ? Boolean(cycleOptions.createVerificationZip)
             : (this.defaultConfig.createVerificationZip !== false);
@@ -7630,9 +7666,47 @@ class DirectorDaemon {
                 logLean4QualityGate(s6LeanRes.lean4_quality_gate, 'bb_lean_formal_verify');
               }
 
+              const SINK_VERIFY_CACHE_FIELDS = [
+                'verification_ladder',
+                'proof_oracle_result',
+                'proof_oracle_from_candidate_params',
+                'formal_seed_inputs',
+                'multi_prover_validation',
+                'formal_prover_refuted',
+                'evidence_verifier_result',
+                'epistemic_status',
+                'evidence_lane',
+                'poe_level',
+                'poc_verified_runtime',
+                'poc_verified',
+                'verification_backend',
+                'poc_transcript',
+                'lean4_quality_gate',
+              ];
+              const sinkVerifyCache = new Map();
+
               for (const cand of topVerifyCandidates) {
                 if (signal.aborted) break;
                 if (!cand || typeof cand !== 'object') continue;
+
+                const rawCandFile = String(cand.file_path || cand.file || cand.path || '').trim();
+                const normFile = rawCandFile ? rawCandFile.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase() : '';
+                const candLineNum = Number(cand.line || cand.line_number || cand.start_line || 0) || 0;
+                const normRule = String(
+                  cand.rule_id || cand.source_rule_id || cand.rule || cand.check_id ||
+                  cand.category || cand.cwe || cand.weakness_cwe || cand.title || ''
+                ).trim().toLowerCase();
+                const sinkKey = (normFile && candLineNum > 0) ? `${normFile}|${candLineNum}|${normRule}` : '';
+                if (sinkKey && sinkVerifyCache.has(sinkKey)) {
+                  const cached = sinkVerifyCache.get(sinkKey);
+                  for (const field of SINK_VERIFY_CACHE_FIELDS) {
+                    if (cached[field] !== undefined) {
+                      cand[field] = cached[field];
+                    }
+                  }
+                  preStagingVerification.sink_cache_hits++;
+                  continue;
+                }
 
                 const ladderRes = await bridge.invokeRfcHuntMcpToolAsync(
                   'rfchunt',
@@ -7754,6 +7828,15 @@ class DirectorDaemon {
                 if (cand.lean4_quality_gate) {
                   logLean4QualityGate(cand.lean4_quality_gate, candLabel);
                 }
+                if (sinkKey) {
+                  const cacheEntry = {};
+                  for (const field of SINK_VERIFY_CACHE_FIELDS) {
+                    if (cand[field] !== undefined) {
+                      cacheEntry[field] = cand[field];
+                    }
+                  }
+                  sinkVerifyCache.set(sinkKey, cacheEntry);
+                }
               }
 
               // Formal Signal Shield batch check (Lean 4 Theorems 13-14: fail-closed UNRESOLVED, never overrides PROVEN_RUNTIME)
@@ -7808,7 +7891,7 @@ class DirectorDaemon {
               this.state.formal_handoff_promoted = preStagingVerification.formal_handoff_promoted;
               this._logVerbose(
                 'qa_and_handoff',
-                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, multi_prover=${preStagingVerification.multi_prover_validations_count}, formal_handoff_promoted=${preStagingVerification.formal_handoff_promoted}, signal_shield=${preStagingVerification.signal_shield_checked_count}(fp=${preStagingVerification.signal_shield_suppressed_count}), artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
+                `Pre-staging verification: inspected=${preStagingVerification.candidates_inspected}, sink_cache_hits=${preStagingVerification.sink_cache_hits}, ladders=${preStagingVerification.verification_ladders_count}, evidence_verifiers=${preStagingVerification.evidence_verifiers_count}, proof_oracles=${preStagingVerification.proof_oracles_count}, multi_prover=${preStagingVerification.multi_prover_validations_count}, formal_handoff_promoted=${preStagingVerification.formal_handoff_promoted}, signal_shield=${preStagingVerification.signal_shield_checked_count}(fp=${preStagingVerification.signal_shield_suppressed_count}), artex_cov=${artexCoverageRes && artexCoverageRes.error ? 'warn' : 'ok'}`,
                 cycleOptions
               );
 
@@ -7873,9 +7956,13 @@ class DirectorDaemon {
               }
 
               const h1OutDir = path.join(rfchuntRoot, 'reports', 'hackerone');
+              const synthBaseTimeoutMs = runSandboxVerification ? 120000 : 60000;
+              const synthTimeoutMs = stagingCandidates.length > 5
+                ? Math.max(synthBaseTimeoutMs, Math.min(600000, stagingCandidates.length * 15000))
+                : synthBaseTimeoutMs;
               this._logVerbose(
                 'qa_and_handoff',
-                `▶ Starting bb_synthesize_and_stage_drafts (candidates=${stagingCandidates.length}/${candidates.length}, program=${activeProgram}, dryRun=false)...`,
+                `▶ Starting bb_synthesize_and_stage_drafts (candidates=${stagingCandidates.length}/${candidates.length}, max_drafts=${maxDraftsLabel}, program=${activeProgram}, dryRun=false)...`,
                 cycleOptions
               );
               try {
@@ -7890,12 +7977,12 @@ class DirectorDaemon {
                       program_handle: activeProgram,
                       repo_path: activeTarget,
                       out_dir: h1OutDir,
-                      max_drafts: 3,
+                      max_drafts: effectiveMaxDrafts,
                       create_verification_zip: createVerificationZip,
                       run_sandbox_verification: runSandboxVerification,
                       dry_run: false,
                     },
-                    timeoutMs: runSandboxVerification ? 120000 : 60000,
+                    timeoutMs: synthTimeoutMs,
                     lane: runSandboxVerification ? 'exec' : 'query',
                   },
                   (curSpec) => this._withHeartbeat(
@@ -8113,9 +8200,12 @@ class DirectorDaemon {
 
               // 7d. Automatically post unsubmitted Drafts to HackerOne Portal via API (unconditionally api_draft, auto_submitted=false)
               if (autoPostDrafts && !stage7BlockedByGate) {
+                const postReadyTimeoutMs = stagedCount > 5
+                  ? Math.min(600000, Math.max(90000, stagedCount * 20000))
+                  : 90000;
                 this._logVerbose(
                   'qa_and_handoff',
-                  '▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=5, dryRun=false, auto_submitted=false)...',
+                  `▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=${maxDraftsLabel}, dryRun=false, auto_submitted=false)...`,
                   cycleOptions
                 );
                 postReadyResult = await this._withHeartbeat(
@@ -8124,8 +8214,8 @@ class DirectorDaemon {
                   () => bridge.invokeRfcHuntMcpToolAsync(
                     'rfchunt',
                     'post_ready_drafts',
-                    { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: false, output_dir: 'reports' },
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000, quietMcpLog: mcpQuiet }
+                    { delivery_mode: 'api_draft', max_drafts: effectiveMaxDrafts, include_cool_off: false, dry_run: false, output_dir: 'reports' },
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: postReadyTimeoutMs, quietMcpLog: mcpQuiet }
                   ).catch((e) => ({ error: e.message || String(e) })),
                   cycleOptions
                 );
@@ -8233,7 +8323,7 @@ class DirectorDaemon {
                   results: [],
                 };
               } else {
-              const cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
+              let cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
               const stagedDraftPathsList = filterStaleStagedDraftPaths(
                 []
                   .concat(stagedDraftPath ? [stagedDraftPath] : [])
@@ -8243,13 +8333,47 @@ class DirectorDaemon {
                   .map((p) => String(p).trim()),
                 { allowedRoot: rfchuntRoot }
               );
+              const portalBatchCount = Math.max(stagedDraftPathsList.length, stagedCount, apiDraftsPosted);
+              const portalTimeoutMs = portalBatchCount > 5
+                ? Math.min(900000, Math.max(240000, portalBatchCount * 45000))
+                : 240000;
+              const hasPendingPortalDrafts = (
+                stagedCount > 0 ||
+                apiDraftsPosted > 0 ||
+                stagedDraftPathsList.length > 0 ||
+                existingPortalIntentsCount > 0
+              );
+
+              if (!cdpProbe.ok && hasPendingPortalDrafts) {
+                if (Boolean(cycleOptions.autoLaunchBrowser || this.defaultConfig.autoLaunchBrowser) && stage1ServerOnline !== false) {
+                  this._logVerbose(
+                    'qa_and_handoff',
+                    `Chrome CDP :${this.cdpPort} offline with pending drafts — attempting best-effort browser wake...`,
+                    cycleOptions
+                  );
+                  await postLoopbackJson(
+                    '/api/rfchunt/hackerone-vision',
+                    {
+                      url: portalDraftsUrl,
+                      action: 'stage_draft',
+                      live_cdp: true,
+                      auto_launch_browser: true,
+                      cdp_port: this.cdpPort,
+                      use_vision: false,
+                    },
+                    this.serverPort,
+                    20000
+                  ).catch(() => null);
+                  cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
+                }
+              }
 
               if (cdpProbe.ok) {
                 const savePortalArgs = {
                   reports_dir: path.join(rfchuntRoot, 'reports'),
                   cdp_url: `http://127.0.0.1:${this.cdpPort}`,
                   include_api_intents: true,
-                  max_drafts: 5,
+                  max_drafts: effectiveMaxDrafts,
                   verify_in_portal: true,
                   dry_run: false,
                 };
@@ -8262,7 +8386,7 @@ class DirectorDaemon {
 
                 this._logVerbose(
                   'qa_and_handoff',
-                  `▶ Starting Stage 7e bb_save_portal_drafts (cdp=http://127.0.0.1:${this.cdpPort}, local_staged=${stagedDraftPathsList.length}, include_api_intents=true, auto_submitted=false)...`,
+                  `▶ Starting Stage 7e bb_save_portal_drafts (cdp=http://127.0.0.1:${this.cdpPort}, local_staged=${stagedDraftPathsList.length}, max_drafts=${maxDraftsLabel}, include_api_intents=true, auto_submitted=false)...`,
                   cycleOptions
                 );
                 portalSyncResult = await this._withHeartbeat(
@@ -8272,7 +8396,7 @@ class DirectorDaemon {
                     'rfchunt-bugbounty',
                     'bb_save_portal_drafts',
                     savePortalArgs,
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 240000, quietMcpLog: mcpQuiet }
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: portalTimeoutMs, quietMcpLog: mcpQuiet }
                   ).catch((e) => ({ error: e.message || String(e), auto_submitted: false })),
                   cycleOptions
                 );
@@ -8362,7 +8486,36 @@ class DirectorDaemon {
                 if (advisory508128) {
                   this._logVerbose('qa_and_handoff', `⚠️ #508128 Advisory: ${advisory508128}`, cycleOptions);
                 }
+              } else if (hasPendingPortalDrafts) {
+                portalSyncResult = {
+                  status: 'cdp_offline_local_and_api_saved',
+                  auto_submitted: false,
+                  submission_allowed: false,
+                  auto_submit_forbidden: true,
+                  saved_count: 0,
+                  local_staged_count: stagedCount,
+                  api_drafts_posted: apiDraftsPosted,
+                  cdp_port: this.cdpPort,
+                  portal_drafts_url: portalDraftsUrl,
+                  results: [],
+                  hint: 'Open Chrome/HugOS Browser on :9222 signed into HackerOne (or run @director /start --auto-launch / @director /sync-drafts) to mirror all local & API drafts into More -> Draft',
+                };
+                this._logVerbose(
+                  'qa_and_handoff',
+                  `Chrome CDP :${this.cdpPort} offline — local & API drafts preserved (local_staged=${stagedCount}, api_drafts_posted=${apiDraftsPosted}, existing_intents=${existingPortalIntentsCount}). ${portalSyncResult.hint}`,
+                  cycleOptions
+                );
               } else {
+                portalSyncResult = {
+                  status: 'cdp_offline',
+                  auto_submitted: false,
+                  submission_allowed: false,
+                  auto_submit_forbidden: true,
+                  saved_count: 0,
+                  cdp_port: this.cdpPort,
+                  portal_drafts_url: portalDraftsUrl,
+                  results: [],
+                };
                 this._logVerbose(
                   'qa_and_handoff',
                   `Chrome CDP :${this.cdpPort} offline — skipped Stage 7e bb_save_portal_drafts (API drafts & staged JSON preserved)`,
@@ -8390,7 +8543,7 @@ class DirectorDaemon {
             // dryRun: safely preview synthesis, post_ready_drafts & reclaim_runtime_memory with dry_run=true
             this._logVerbose(
               'qa_and_handoff',
-              `▶ Starting bb_synthesize_and_stage_drafts (candidates=${candidates.length}, program=${activeProgram}, dryRun=true)...`,
+              `▶ Starting bb_synthesize_and_stage_drafts (candidates=${candidates.length}, max_drafts=${maxDraftsLabel}, program=${activeProgram}, dryRun=true)...`,
               cycleOptions
             );
             synthResult = await this._withHeartbeat(
@@ -8404,7 +8557,7 @@ class DirectorDaemon {
                   program_handle: activeProgram,
                   repo_path: activeTarget,
                   out_dir: path.join(rfchuntRoot, 'reports', 'hackerone'),
-                  max_drafts: 3,
+                  max_drafts: effectiveMaxDrafts,
                   create_verification_zip: createVerificationZip,
                   run_sandbox_verification: runSandboxVerification,
                   dry_run: true,
@@ -8416,7 +8569,7 @@ class DirectorDaemon {
             logSynthSummary(synthResult);
             this._logVerbose(
               'qa_and_handoff',
-              '▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=5, dryRun=true, auto_submitted=false)...',
+              `▶ Starting post_ready_drafts (delivery_mode=api_draft, max_drafts=${maxDraftsLabel}, dryRun=true, auto_submitted=false)...`,
               cycleOptions
             );
             postReadyResult = await this._withHeartbeat(
@@ -8425,7 +8578,7 @@ class DirectorDaemon {
               () => bridge.invokeRfcHuntMcpToolAsync(
                 'rfchunt',
                 'post_ready_drafts',
-                { delivery_mode: 'api_draft', max_drafts: 5, include_cool_off: false, dry_run: true, output_dir: 'reports' },
+                { delivery_mode: 'api_draft', max_drafts: effectiveMaxDrafts, include_cool_off: false, dry_run: true, output_dir: 'reports' },
                 { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 90000, quietMcpLog: mcpQuiet }
               ).catch((e) => ({ error: e.message || String(e) })),
               cycleOptions
@@ -8442,7 +8595,7 @@ class DirectorDaemon {
                   reports_dir: path.join(rfchuntRoot, 'reports'),
                   cdp_url: `http://127.0.0.1:${this.cdpPort}`,
                   include_api_intents: true,
-                  max_drafts: 5,
+                  max_drafts: effectiveMaxDrafts,
                   verify_in_portal: true,
                   dry_run: true,
                 },
@@ -8523,6 +8676,8 @@ class DirectorDaemon {
           this.state.portal_saved_draft_urls = portalSavedDraftUrls;
           this.state.auto_post_drafts = autoPostDrafts;
           this.state.local_only_drafts = !autoPostDrafts;
+          this.state.max_drafts = effectiveMaxDrafts;
+          this.state.unlimited_drafts = effectiveMaxDrafts === 0;
           summary.ready_md_exists = readyExists;
           summary.ready_drafts_count = readyDraftsCount;
           summary.stale_ready_drafts_filtered = staleReadyDraftsFiltered;
@@ -8542,6 +8697,8 @@ class DirectorDaemon {
           summary.portal_saved_draft_urls = portalSavedDraftUrls;
           summary.auto_post_drafts = autoPostDrafts;
           summary.local_only_drafts = !autoPostDrafts;
+          summary.max_drafts = effectiveMaxDrafts;
+          summary.unlimited_drafts = effectiveMaxDrafts === 0;
           summary.ready_md_preview = readyPreview;
 
           const stage7Blocked = Boolean(
@@ -8774,6 +8931,7 @@ if (require.main === module) {
       rfchuntRoot: typeof args['rfchunt-root'] === 'string' ? args['rfchunt-root'] : undefined,
       intervalMinutes: args['interval-minutes'] ? Number(args['interval-minutes']) : undefined,
       maxCycles: args['max-cycles'] !== undefined ? Number(args['max-cycles']) : 0,
+      maxDrafts: args['max-drafts'] !== undefined ? normalizeMaxDrafts(args['max-drafts'], 0) : 0,
       target: typeof args.target === 'string' ? args.target : undefined,
       explicitTarget: typeof args.target === 'string' && args.target.trim().length > 0,
       program: typeof args.program === 'string' ? args.program : undefined,
@@ -8864,6 +9022,7 @@ module.exports = {
   acquireDirectorLock,
   releaseDirectorLock,
   normalizeIntervalMinutes,
+  normalizeMaxDrafts,
   computeBackoffSec,
   sendHttpControlRequest,
   inspectTargetCapabilities,
