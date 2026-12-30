@@ -809,6 +809,8 @@ def _cmd_draft_gate_verify(
         ("has_self_hosted_instance_evidence", ns.has_self_hosted_instance_evidence),
         ("requires_ai_usage_disclosure", ns.requires_ai_usage_disclosure),
         ("has_ai_usage_disclosure", ns.has_ai_usage_disclosure),
+        ("runtime_environment_faithful", ns.runtime_environment_faithful),
+        ("requires_developer_policy_misconfig", ns.requires_developer_policy_misconfig),
     )
     for key, raw_val in override_fields:
         parsed_b = _parse_optional_bool(raw_val)
@@ -1061,6 +1063,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dg.add_argument("--has-self-hosted-instance-evidence", default=None, help="Override true|false.")
     p_dg.add_argument("--requires-ai-usage-disclosure", default=None, help="Override true|false.")
     p_dg.add_argument("--has-ai-usage-disclosure", default=None, help="Override true|false.")
+    p_dg.add_argument("--runtime-environment-faithful", default=None, help="Override true|false.")
+    p_dg.add_argument("--requires-developer-policy-misconfig", default=None, help="Override true|false.")
     p_dg.add_argument("--reports-dir", default=None, help="Reports directory for discovered email rules.")
     p_dg.add_argument("--timeout", type=float, default=None, help="Lean 4 kernel subprocess timeout in seconds.")
 

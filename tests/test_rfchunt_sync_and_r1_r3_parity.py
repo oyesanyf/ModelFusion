@@ -232,7 +232,7 @@ class TestRfcHuntSyncAndR1R3Parity(unittest.TestCase):
             text=True,
             encoding="utf-8",
             shell=False,
-            timeout=20,
+            timeout=60,
         )
         self.assertEqual(git_st.returncode, 0, git_st.stderr)
         self.assertEqual(
@@ -521,6 +521,50 @@ class TestRfcHuntSyncAndR1R3Parity(unittest.TestCase):
         ok_res = _parse_json_stdout(ok_proc)
         self.assertTrue(ok_res["ok"])
         self.assertTrue(ok_res["passed"], f"Expected valid synced draft to pass: {ok_res}")
+
+        # 3b. draft-gate-verify rejects unfaithful substitute runtime (#4337618 Half A)
+        unfaithful_proc = _run_py(
+            BRIDGE_CLI,
+            [
+                "draft-gate-verify",
+                "--rfchunt-root",
+                str(MCP_RFCHUNT),
+                "--facts-json",
+                json.dumps(synced_facts),
+                "--runtime-environment-faithful",
+                "false",
+                "--json",
+            ],
+            offline=True,
+            timeout=180,
+        )
+        self.assertEqual(unfaithful_proc.returncode, 0, unfaithful_proc.stderr)
+        unfaithful_res = _parse_json_stdout(unfaithful_proc)
+        self.assertTrue(unfaithful_res["ok"])
+        self.assertFalse(unfaithful_res["passed"])
+        self.assertIn("unfaithful_substitute_runtime_harness", unfaithful_res["reasons"])
+
+        # 3c. draft-gate-verify rejects developer-policy-misconfig-only (#4337618 Half B)
+        misconfig_proc = _run_py(
+            BRIDGE_CLI,
+            [
+                "draft-gate-verify",
+                "--rfchunt-root",
+                str(MCP_RFCHUNT),
+                "--facts-json",
+                json.dumps(synced_facts),
+                "--requires-developer-policy-misconfig",
+                "true",
+                "--json",
+            ],
+            offline=True,
+            timeout=180,
+        )
+        self.assertEqual(misconfig_proc.returncode, 0, misconfig_proc.stderr)
+        misconfig_res = _parse_json_stdout(misconfig_proc)
+        self.assertTrue(misconfig_res["ok"])
+        self.assertFalse(misconfig_res["passed"])
+        self.assertIn("requires_developer_policy_misconfiguration", misconfig_res["reasons"])
 
         # 4. cyberstrike-provision --dry-run fails closed under RFCHUNT_OFFLINE=1
         cs_proc = _run_py(
