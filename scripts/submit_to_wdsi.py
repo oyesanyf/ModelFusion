@@ -258,8 +258,24 @@ def compute_hashes_and_size(file_path: Path) -> dict:
     }
 
 
+def _find_signtool_exe() -> str | None:
+    import glob
+    candidates = [
+        r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe",
+        r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe",
+        r"C:\Program Files (x86)\Windows Kits\10\App Certification Kit\signtool.exe",
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    kits = glob.glob(r"C:\Program Files (x86)\Windows Kits\10\**\signtool.exe", recursive=True)
+    return next((k for k in kits if "x64" in k.lower()), kits[0] if kits else None)
+
+
 def inspect_authenticode_signature(file_path: Path) -> dict:
-    """Inspects Authenticode digital signature using PowerShell Get-AuthenticodeSignature."""
+    """Inspects Authenticode digital signature via native signtool.exe fast-path, falling back to PowerShell."""
+    import re
+
     sig_info = {
         "signed": False,
         "status": "Unknown",
@@ -274,10 +290,47 @@ def inspect_authenticode_signature(file_path: Path) -> dict:
         sig_info["status"] = "SkippedNonWindows"
         return sig_info
 
+    resolved = str(file_path.resolve())
+    signtool = _find_signtool_exe()
+    if signtool:
+        try:
+            st_proc = subprocess.run(
+                [signtool, "verify", "/pa", "/v", resolved],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                timeout=120,
+                **_silent_kwargs(),
+            )
+            out_txt = (st_proc.stdout or "") + "\n" + (st_proc.stderr or "")
+            if st_proc.returncode == 0 and "Successfully verified:" in out_txt:
+                # Parse Signing Certificate Chain section; leaf signing cert is the last entry before timestamp/footer
+                chain_section = out_txt.split("Signing Certificate Chain:", 1)[-1]
+                chain_section = re.split(r"\r?\n(?:The signature is timestamped:|File is not timestamped|Successfully verified:)", chain_section)[0]
+                blocks = re.findall(
+                    r"Issued to:\s*(.+?)\r?\n\s*Issued by:\s*(.+?)\r?\n.*?SHA1 hash:\s*([0-9A-Fa-f]{40})",
+                    chain_section,
+                    re.DOTALL,
+                )
+                if blocks:
+                    subj, issuer, thumb = blocks[-1]
+                    sig_info["signed"] = True
+                    sig_info["status"] = "Valid"
+                    sig_info["status_message"] = "Signature verified."
+                    sig_info["subject"] = f"CN={subj.strip()}" if "=" not in subj else subj.strip()
+                    sig_info["issuer"] = f"CN={issuer.strip()}" if "=" not in issuer else issuer.strip()
+                    sig_info["thumbprint"] = thumb.strip().upper()
+                    sig_info["verifier"] = f"signtool verify /pa ({Path(signtool).name})"
+                    return sig_info
+        except Exception:
+            pass
+
     try:
         ps_script = f"""
 $ErrorActionPreference = 'SilentlyContinue'
-$sig = Get-AuthenticodeSignature -FilePath "{file_path.resolve()}"
+$sig = Get-AuthenticodeSignature -FilePath "{resolved}"
 $statusStr = if ($null -ne $sig -and $null -ne $sig.Status) {{ $sig.Status.ToString() }} else {{ 'NotSigned' }}
 $hasCert = ($sig.SignerCertificate -ne $null)
 $isSigned = ($hasCert) -or ($statusStr -eq 'Valid')
@@ -291,8 +344,17 @@ $isSigned = ($hasCert) -or ($statusStr -eq 'Valid')
     Thumbprint = if ($hasCert) {{ [string]$sig.SignerCertificate.Thumbprint }} else {{ $null }}
 }} | ConvertTo-Json -Compress
 """
-        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **_silent_kwargs())
+        cmd = ["powershell", "-NoProfile", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=900,
+            **_silent_kwargs(),
+        )
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout.strip())
             sig_info["signed"] = bool(data.get("Signed", False))

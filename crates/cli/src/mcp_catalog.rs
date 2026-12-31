@@ -1830,6 +1830,7 @@ pub fn get_master_mcp_tools() -> Vec<serde_json::Value> {
                     "interval_minutes": {"type": "integer", "default": 60, "minimum": 5, "description": "Cycle interval in minutes for 24/7 Director loop (minimum 5)"},
                     "max_cycles": {"type": "integer", "default": 0, "description": "Maximum cycles to run in 24/7 mode (0 = continuous)"},
                     "max_concurrent_audits": {"type": "integer", "default": 1, "minimum": 1, "description": "Maximum concurrent audits (default 1 sequential)"},
+                    "max_drafts": {"type": "integer", "default": 0, "minimum": 0, "description": "Maximum HackerOne drafts to stage/post per cycle (0 = unlimited)"},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview and validate all Director stages without executing live probes or launching browser"},
                     "use_vision": {"type": "boolean", "default": true, "description": "Use local Ollama moondream computer vision during HackerOne CDP check"},
                     "auto_launch_browser": {"type": "boolean", "default": false, "description": "Automatically launch visible Chromium/Edge/HugOS Browser with CDP if not listening"},
@@ -1952,5 +1953,15 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "screenshot"));
+
+        let director_tool = tools
+            .iter()
+            .find(|t| t["name"] == "threat_hunt_director")
+            .expect("threat_hunt_director must be registered");
+        let max_drafts_schema = &director_tool["inputSchema"]["properties"]["max_drafts"];
+        assert!(max_drafts_schema.is_object(), "threat_hunt_director must expose max_drafts");
+        assert_eq!(max_drafts_schema["type"], "integer");
+        assert_eq!(max_drafts_schema["default"], 0);
+        assert_eq!(max_drafts_schema["minimum"], 0);
     }
 }

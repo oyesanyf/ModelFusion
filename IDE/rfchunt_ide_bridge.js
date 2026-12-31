@@ -729,12 +729,12 @@ function computeAdaptiveConcurrency(opts = {}) {
   const cpuBusyPct = (o.cpuBusyPct !== undefined && o.cpuBusyPct !== null && Number.isFinite(Number(o.cpuBusyPct)))
     ? Number(o.cpuBusyPct)
     : 0;
+  const logicalCores = (o.logicalCores !== undefined && o.logicalCores !== null && Number.isFinite(Number(o.logicalCores)) && Number(o.logicalCores) >= 1)
+    ? Math.floor(Number(o.logicalCores))
+    : Math.max(1, (os.cpus() || []).length || 2);
   const physicalCores = (o.physicalCores !== undefined && o.physicalCores !== null && Number.isFinite(Number(o.physicalCores)) && Number(o.physicalCores) >= 1)
     ? Math.floor(Number(o.physicalCores))
-    : Math.max(1, Math.floor(((os.cpus() || []).length || 2) / 2));
-  const maxWorkers = (o.maxWorkers !== undefined && o.maxWorkers !== null && Number.isFinite(Number(o.maxWorkers)) && Number(o.maxWorkers) >= 1)
-    ? Math.floor(Number(o.maxWorkers))
-    : 4;
+    : Math.max(1, Math.floor(logicalCores / 2));
   const minRamHeadroomGb = (o.minRamHeadroomGb !== undefined && o.minRamHeadroomGb !== null && Number.isFinite(Number(o.minRamHeadroomGb)))
     ? Number(o.minRamHeadroomGb)
     : 4;
@@ -746,11 +746,33 @@ function computeAdaptiveConcurrency(opts = {}) {
     return 1;
   }
   const ramCap = Math.max(1, Math.floor((freeRamGb - minRamHeadroomGb) / ramPerWorkerGb));
+
+  if (o.aggressive === true) {
+    const aggMax = (o.maxWorkers !== undefined && o.maxWorkers !== null && Number.isFinite(Number(o.maxWorkers)) && Number(o.maxWorkers) >= 1)
+      ? Math.floor(Number(o.maxWorkers))
+      : 16;
+    if (freeRamGb < 16 || cpuBusyPct >= 65) {
+      return Math.max(1, Math.min(aggMax, 4, physicalCores, ramCap));
+    }
+    if (freeRamGb < 32 || cpuBusyPct >= 55) {
+      return Math.max(1, Math.min(aggMax, 8, physicalCores, ramCap));
+    }
+    const highCoreCap = Math.max(physicalCores, Math.floor(logicalCores * 0.75));
+    return Math.max(1, Math.min(aggMax, 16, highCoreCap, ramCap));
+  }
+
+  const maxWorkers = (o.maxWorkers !== undefined && o.maxWorkers !== null && Number.isFinite(Number(o.maxWorkers)) && Number(o.maxWorkers) >= 1)
+    ? Math.floor(Number(o.maxWorkers))
+    : 4;
   const hardCap = Math.max(1, Math.min(maxWorkers, physicalCores, ramCap));
   if (freeRamGb < 16 || cpuBusyPct >= 45) {
     return Math.min(2, hardCap);
   }
   return hardCap;
+}
+
+function computeDynamicConcurrency(opts = {}) {
+  return computeAdaptiveConcurrency(Object.assign({ aggressive: true }, opts));
 }
 
 class McpLaneWorker {
@@ -1137,8 +1159,15 @@ class McpLanePool {
 
   _resolveMaxSize(config = {}) {
     if (this.lane === 'query') {
-      const q = Number(config.queryPoolSize !== undefined ? config.queryPoolSize : 2);
-      return Number.isFinite(q) && q >= 1 ? Math.floor(q) : 2;
+      if (config.queryPoolSize !== undefined && config.queryPoolSize !== null) {
+        const q = Number(config.queryPoolSize);
+        if (Number.isFinite(q) && q >= 1) return Math.floor(q);
+      }
+      return Math.max(2, computeAdaptiveConcurrency(Object.assign({}, config, {
+        aggressive: true,
+        ramPerWorkerGb: 0.25,
+        maxWorkers: 8,
+      })));
     }
     if (config.execPoolSize !== undefined && config.execPoolSize !== null) {
       const e = Number(config.execPoolSize);
@@ -1148,7 +1177,11 @@ class McpLanePool {
       const m = Number(config.maxWorkers);
       if (Number.isFinite(m) && m >= 1) return Math.floor(m);
     }
-    return computeAdaptiveConcurrency(config);
+    return computeAdaptiveConcurrency(Object.assign({}, config, {
+      aggressive: true,
+      ramPerWorkerGb: 0.75,
+      maxWorkers: 12,
+    }));
   }
 
   _selectWorker() {
@@ -1166,7 +1199,8 @@ class McpLanePool {
     const idleNoBackoff = activeWorkers.find((w) => w.inFlightCount === 0 && now >= w.backoffUntil);
     if (idleNoBackoff) return idleNoBackoff;
 
-    if (activeWorkers.length < this.maxSize) {
+    const liveFreeRamGb = os.freemem() / (1024 ** 3);
+    if (activeWorkers.length < this.maxSize && (activeWorkers.length === 0 || liveFreeRamGb >= 4)) {
       const worker = new McpLaneWorker(this.serverKey, this.lane, {
         rfchuntRoot: this.rfchuntRoot,
         pythonExecutable: this.pythonExe,
@@ -7385,6 +7419,7 @@ module.exports = {
   HITL_INVARIANTS,
   DIRECTOR_STAGES,
   computeAdaptiveConcurrency,
+  computeDynamicConcurrency,
   McpLaneWorker,
   McpLanePool,
   RfcHuntMcpClient,

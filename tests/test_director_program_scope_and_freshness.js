@@ -26,12 +26,18 @@ const MCP_RFCHUNT = path.join(REPO_ROOT, 'mcp', 'rfchunt');
 const {
   DirectorDaemon,
   DEFAULT_INTERVAL_MINUTES,
+  DEFAULT_CLEAN_CYCLE_BREATHER_SEC,
+  GMAIL_RL_SYNC_INTERVAL_MINUTES,
   normalizeIntervalMinutes,
   normalizeMaxDrafts,
   loadAndSummarizeEmailRules,
   isProgramTestingFreezeActive,
   verifyTargetFreshnessAndLatestUpstream,
   parseCliArgs,
+  runStage6Dag,
+  runWithDynamicConcurrency,
+  normalizeCandidateFinding,
+  extractFindingsFromToolResult,
 } = require(path.join(REPO_ROOT, 'IDE', 'director_orchestrator.js'));
 const bridge = require(path.join(REPO_ROOT, 'IDE', 'rfchunt_ide_bridge.js'));
 
@@ -1194,6 +1200,491 @@ async function main() {
       if (prevKeyAlt !== undefined) process.env.HACKERONE_API_KEY = prevKeyAlt;
       if (daemon) await daemon.dispose();
       await cdpSrv.close();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('13. Stage 7b defers Lean 4 DraftQualityGate until post-synthesis (passing structured_scopes + enforce_lean4_gate) & preserves patch_delta_certified discrepancy fields', async () => {
+    // 13a. extractFindingsFromToolResult + normalizeCandidateFinding preserve target_line & patch_delta_certified fields without fabricating taint_source/taint_path
+    const extractedDiff = extractFindingsFromToolResult('run_formal_diff_fuzzer', {
+      discrepancies: [
+        {
+          spec_origin: 'rfc9112',
+          suite: 'http_framing',
+          case_id: 'cl_te_smuggle',
+          target_file: 'src/http_parser.py',
+          target_line: 88,
+          target_symbol: 'parse_chunked_body',
+          payload_repr: 'Transfer-Encoding: chunked\\r\\n0\\r\\n\\r\\nGET /admin',
+          target_output: 'accepted_smuggled_req',
+          epistemic_status: 'PROVEN_RUNTIME',
+          patch_delta_certified: true,
+          independent_oracle_id: 'rfc9112_oracle',
+          patch_delta_result: {
+            failed_before_fix: true,
+            passed_after_fix: true,
+            unpatched_output: '200 OK /admin',
+            patched_output: '400 Bad Request',
+          },
+        },
+      ],
+    });
+    assert.strictEqual(extractedDiff.length, 1);
+    const normDiff = normalizeCandidateFinding(extractedDiff[0], 'run_formal_diff_fuzzer');
+    assert.strictEqual(normDiff.line, 88);
+    assert.strictEqual(normDiff.line_number, 88);
+    assert.strictEqual(normDiff.file_path, 'src/http_parser.py');
+    assert.strictEqual(normDiff.function_name, 'parse_chunked_body');
+    assert.strictEqual(normDiff.poc_verified, true);
+    assert.strictEqual(normDiff.poc_verified_runtime, true);
+    assert.strictEqual(normDiff.runtime_poe_verified, true);
+    assert.strictEqual(normDiff.has_independent_runtime_oracle, true);
+    assert.strictEqual(normDiff.verification_backend, 'rfc9112_oracle');
+    assert.ok(normDiff.sink_expression.startsWith('parse_chunked_body('));
+    assert.ok(normDiff.poc_transcript.includes('spec_origin=rfc9112'));
+    assert.ok(normDiff.poc_transcript.includes('unpatched_output=200 OK /admin'));
+    assert.ok(normDiff.poc_transcript.includes('patched_output=400 Bad Request'));
+    assert.strictEqual(normDiff.taint_source, undefined, 'Must NOT fabricate taint_source');
+    assert.strictEqual(normDiff.taint_path, undefined, 'Must NOT fabricate taint_path');
+
+    // 13b. Stage 7b does NOT run Lean 4 pre-synthesis on raw Stage 6 candidates; runs post-synthesis fail-closed double-check
+    const tmpDir = makeTempDir('mf_s7b_order_');
+    const tmpRfc = path.join(tmpDir, 'rfchunt');
+    const h1Dir = path.join(tmpRfc, 'reports', 'hackerone');
+    const targetRepo = path.join(tmpDir, 'target_repo');
+    fs.mkdirSync(path.join(tmpRfc, 'engine'), { recursive: true });
+    fs.mkdirSync(h1Dir, { recursive: true });
+    fs.mkdirSync(targetRepo, { recursive: true });
+    fs.writeFileSync(path.join(tmpRfc, 'mcp_server.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'host_containment.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'program_scope_schema.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(targetRepo, 'app.py'), 'print(1)\n', 'utf8');
+
+    const prevOffline = process.env.RFCHUNT_OFFLINE;
+    process.env.RFCHUNT_OFFLINE = '1';
+    const origInvokeMcp = bridge.invokeRfcHuntMcpToolAsync;
+    const callSeq = [];
+    let synthArgsCaptured = null;
+
+    bridge.invokeRfcHuntMcpToolAsync = async (_srv, toolName, toolArgs) => {
+      callSeq.push(toolName);
+      if (toolName === 'bb_rank_programs') {
+        return {
+          ranked_programs: [
+            {
+              handle: 'shopify',
+              offers_bounties: true,
+              is_vdp: false,
+              structured_scopes: [
+                { asset_identifier: '*.shopify.com', asset_type: 'WILDCARD', eligible_for_submission: true },
+              ],
+            },
+          ],
+        };
+      }
+      if (toolName === 'bb_run_fast_ooda') {
+        return {
+          status: 'completed',
+          top_candidates: [
+            { id: 'raw_1', title: 'Candidate One', file_path: 'app.py', line: 1, severity: 'HIGH', poc_verified: true },
+            { id: 'raw_2', title: 'Candidate Two Noise', file_path: 'app.py', line: 1, severity: 'LOW' },
+          ],
+        };
+      }
+      if (toolName === 'bb_synthesize_and_stage_drafts') {
+        synthArgsCaptured = toolArgs;
+        return {
+          status: 'completed',
+          total_input_findings: toolArgs.findings.length,
+          qa_passed_count: 2,
+          staged_count: 2,
+          filtered_noise_count: 0,
+          staged_drafts: [
+            {
+              id: 1,
+              title: 'Verified Staged Draft',
+              program_handle: 'shopify',
+              staged: true,
+              json_path: path.join(h1Dir, 'd1.json'),
+              vulnerability_information: 'Body 1',
+              lean4_quality_gate: { passed: true, kernel_checked: true, reasons: [] },
+            },
+            {
+              id: 2,
+              title: 'Unverified Staged Draft',
+              program_handle: 'shopify',
+              staged: true,
+              json_path: path.join(h1Dir, 'd2.json'),
+              vulnerability_information: 'Body 2',
+            },
+          ],
+        };
+      }
+      return { status: 'ok', findings: [] };
+    };
+
+    const daemon = new DirectorDaemon({
+      rfchuntRoot: tmpRfc,
+      logDir: path.join(tmpDir, 'logs'),
+      verbose: false,
+    });
+    const leanCalls = [];
+    try {
+      const rep = await daemon.runOnce({
+        dryRun: false,
+        localOnlyDrafts: true,
+        explicitTarget: true,
+        target: targetRepo,
+        program: 'shopify',
+        enforceLean4DraftGate: true,
+        stages: ['program_rank', 'fast_ooda', 'qa_and_handoff'],
+        invokeBridgeCliOverride: async (subcmd, payload) => {
+          if (subcmd === 'program-schema-build') {
+            return {
+              ok: true,
+              program_handle: 'shopify',
+              schema_sha256: 'abc'.repeat(21) + 'a',
+              schema: {
+                program_handle: 'shopify',
+                in_scope_assets: [{ asset_identifier: '*.shopify.com', asset_type: 'WILDCARD', eligible_for_submission: true }],
+              },
+            };
+          }
+          if (subcmd === 'program-schema-evaluate') {
+            return { ok: true, allowed: true, schema_parsed: true, status: 'allowed', violated_rules: [] };
+          }
+          if (subcmd === 'draft-gate-verify') {
+            leanCalls.push({ stageSeen: callSeq.includes('bb_synthesize_and_stage_drafts') ? 'post_synth' : 'pre_synth', payload });
+            const title = String((payload && payload.title) || '');
+            if (title === 'Unverified Staged Draft') {
+              return { ok: true, passed: false, kernel_checked: true, reasons: ['missing_runtime_poe'] };
+            }
+            return { ok: true, passed: true, kernel_checked: true, reasons: [] };
+          }
+          return { ok: true };
+        },
+      });
+
+      assert.strictEqual(rep.status, 'ok');
+      assert.ok(synthArgsCaptured, 'bb_synthesize_and_stage_drafts must be called');
+      assert.strictEqual(synthArgsCaptured.findings.length, 2, 'ALL 2 non-blocked candidates must reach synthesizer without pre-synth Lean4 killing them');
+      assert.strictEqual(synthArgsCaptured.enforce_lean4_gate, true);
+      assert.ok(Array.isArray(synthArgsCaptured.structured_scopes) && synthArgsCaptured.structured_scopes.length === 1);
+      assert.ok(leanCalls.every((c) => c.stageSeen === 'post_synth'), `Expected zero pre-synth Lean4 calls, got: ${JSON.stringify(leanCalls.map((c) => c.stageSeen))}`);
+      assert.strictEqual(leanCalls.length, 1, 'Post-synth Lean4 fallback runs only on draft missing lean4_quality_gate');
+      assert.strictEqual(rep.summary.staged_count, 1, 'Post-synth Lean4 rejection reduces staged_count from 2 to 1');
+      const s7 = rep.stages_executed.find((s) => s.stage === 'qa_and_handoff');
+      assert.strictEqual(s7.details.lean4_draft_gates.length, 2);
+      assert.strictEqual(s7.details.lean4_draft_gates[0].passed, true);
+      assert.strictEqual(s7.details.lean4_draft_gates[1].passed, false);
+      assert.strictEqual(s7.details.synthesize_and_stage.staged_drafts.length, 1);
+      assert.strictEqual(s7.details.synthesize_and_stage.staged_drafts[0].title, 'Verified Staged Draft');
+    } finally {
+      bridge.invokeRfcHuntMcpToolAsync = origInvokeMcp;
+      if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
+      else process.env.RFCHUNT_OFFLINE = prevOffline;
+      await daemon.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('14. Cooldown ONLY on violation/block/rate-limit (15s clean breather), hourly 60m Gmail RL cache, and continuous draft staging', async () => {
+    assert.strictEqual(DEFAULT_CLEAN_CYCLE_BREATHER_SEC, 15);
+    assert.strictEqual(GMAIL_RL_SYNC_INTERVAL_MINUTES, 60);
+
+    const tmpDir = makeTempDir('mf_clean_breather_');
+    const tmpRfc = path.join(tmpDir, 'rfchunt');
+    const targetRepo = path.join(tmpDir, 'target_repo');
+    fs.mkdirSync(path.join(tmpRfc, 'engine'), { recursive: true });
+    fs.mkdirSync(targetRepo, { recursive: true });
+    fs.writeFileSync(path.join(tmpRfc, 'mcp_server.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'host_containment.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'program_scope_schema.py'), '# marker\n', 'utf8');
+
+    const prevOffline = process.env.RFCHUNT_OFFLINE;
+    process.env.RFCHUNT_OFFLINE = '1';
+    const origInvokeMcp = bridge.invokeRfcHuntMcpToolAsync;
+    let gmailCalls = 0;
+    let portalSyncCalls = 0;
+
+    bridge.invokeRfcHuntMcpToolAsync = async (_srv, toolName) => {
+      if (toolName === 'art_sync_gmail_hackerone_rl') {
+        gmailCalls++;
+        return { status: 'ok', events_parsed: 1, new_events_ingested: 0, private_invitations_count: 0 };
+      }
+      if (toolName === 'bb_rank_programs') {
+        return { ranked_programs: [{ handle: 'shopify', offers_bounties: true, is_vdp: false }] };
+      }
+      if (toolName === 'bb_synthesize_and_stage_drafts') {
+        return {
+          status: 'completed',
+          qa_passed_count: 1,
+          staged_count: 1,
+          filtered_noise_count: 0,
+          staged_drafts: [{ id: 1, title: 'Clean Draft', staged: true, vulnerability_information: 'Body' }],
+        };
+      }
+      if (toolName === 'post_ready_drafts') {
+        portalSyncCalls++;
+        return { status: 'completed', auto_submitted: false, staged_count: 1, results: [{ staged: true, program_handle: 'shopify' }] };
+      }
+      return { status: 'ok', findings: [] };
+    };
+
+    const sleepWaitsClean = [];
+    const sleepWaitsViol = [];
+    let daemonClean = null;
+    let daemonViol = null;
+
+    try {
+      // 14a. Clean 24/7 loop (NO explicit intervalMinutes) -> 15s breather between cycles + Gmail cached on Cycle #2
+      daemonClean = new DirectorDaemon({
+        rfchuntRoot: tmpRfc,
+        logDir: path.join(tmpDir, 'logs_clean'),
+        verbose: true,
+        sleepHook: async (ms) => {
+          sleepWaitsClean.push(ms);
+          await new Promise((r) => setTimeout(r, 10));
+        },
+      });
+      await daemonClean.start247({
+        target: targetRepo,
+        program: 'shopify',
+        maxCycles: 2,
+        stages: ['gmail_rl_sync', 'qa_and_handoff'],
+      });
+      const dl1 = Date.now() + 8000;
+      while (Date.now() < dl1 && daemonClean.state.loop_state !== 'stopped') {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.strictEqual(daemonClean.state.loop_state, 'stopped');
+      assert.strictEqual(daemonClean.state.cycle_number, 2);
+      assert.deepStrictEqual(sleepWaitsClean, [15000], 'Clean cycle without explicit intervalMinutes must use 15s breather, NOT 60m');
+      assert.strictEqual(gmailCalls, 1, 'Cycle #2 must reuse cached Gmail RL sync (<60m cadence)');
+      assert.strictEqual(portalSyncCalls, 2, 'Both clean cycles continue posting drafts (Draft-Only HITL)');
+      assert.strictEqual(daemonClean.state.submission_allowed, false);
+      assert.strictEqual(daemonClean.state.auto_submit_forbidden, true);
+      const s2Cache = daemonClean.state.last_report.stages_executed.find((s) => s.stage === 'gmail_rl_sync');
+      assert.ok(s2Cache && s2Cache.key_output.includes('cached (<60m Gmail cadence)'));
+
+      // 14b. Violation/block cycle -> enters full 60m violation cooldown
+      daemonViol = new DirectorDaemon({
+        rfchuntRoot: tmpRfc,
+        logDir: path.join(tmpDir, 'logs_viol'),
+        verbose: true,
+        sleepHook: async (ms) => {
+          sleepWaitsViol.push(ms);
+          await new Promise((r) => setTimeout(r, 10));
+        },
+      });
+      let violCycle = 0;
+      daemonViol._executeCycle = async () => {
+        violCycle++;
+        daemonViol.state.cycle_number++;
+        return {
+          status: 'ok',
+          violatesProgramSchemaRule: violCycle === 1,
+          rate_limited_or_transient_error: false,
+          stages_executed: violCycle === 1 ? [{ stage: 'program_rank', status: 'blocked_program_schema' }] : [],
+        };
+      };
+      await daemonViol.start247({ maxCycles: 2 });
+      const dl2 = Date.now() + 8000;
+      while (Date.now() < dl2 && daemonViol.state.loop_state !== 'stopped') {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.strictEqual(daemonViol.state.loop_state, 'stopped');
+      assert.deepStrictEqual(sleepWaitsViol, [60 * 60 * 1000], 'Violation/blocked cycle must enter full 60m cooldown');
+    } finally {
+      bridge.invokeRfcHuntMcpToolAsync = origInvokeMcp;
+      if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
+      else process.env.RFCHUNT_OFFLINE = prevOffline;
+      if (daemonClean) await daemonClean.dispose();
+      if (daemonViol) await daemonViol.dispose();
+      removeDirSafe(tmpDir);
+    }
+  });
+
+  await runTest('15. Aggressive hardware-aware concurrency, live DAG throttling, parallel pre-hunt ProgramScopeSchema batching, and concurrent Stage 7a-bis sink verification', async () => {
+    // 15a. computeAdaptiveConcurrency aggressive vs backward-compatible non-aggressive mode
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ freeRamGb: 32, cpuBusyPct: 20, physicalCores: 8 }), 4);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ aggressive: true, freeRamGb: 4.5, cpuBusyPct: 10, physicalCores: 8, logicalCores: 16 }), 1);
+    assert.strictEqual(bridge.computeAdaptiveConcurrency({ aggressive: true, freeRamGb: 32, cpuBusyPct: 85, physicalCores: 8, logicalCores: 16 }), 1);
+    const modLaptop = bridge.computeAdaptiveConcurrency({ aggressive: true, freeRamGb: 12, cpuBusyPct: 20, physicalCores: 8, logicalCores: 16 });
+    assert.ok(modLaptop >= 2 && modLaptop <= 4, `12 GB laptop aggressive concurrency must be <=4 (got ${modLaptop})`);
+    const hiWorkstation = bridge.computeAdaptiveConcurrency({ aggressive: true, freeRamGb: 48, cpuBusyPct: 20, physicalCores: 8, logicalCores: 16 });
+    assert.strictEqual(hiWorkstation, 12, '48 GB 16-thread workstation aggressive concurrency scales to floor(16*0.75)=12');
+
+    // 15b. runStage6Dag live getDynamicMaxConcurrent scales up & throttles down while keeping dbWriter exclusion
+    let dynLimit = 4;
+    let curDb = 0;
+    let maxDb = 0;
+    let curInFlight = 0;
+    let peakInFlight = 0;
+    const dagSpecs = [
+      { tool: 'mantis_scan', priority: 90 },
+      { tool: 'rea_analyze_surface', priority: 89 },
+      { tool: 'raptor_scan_project', priority: 80 },
+      { tool: 'run_pqc_cbom_scan', priority: 79 },
+      { tool: 'run_physics_code_field_audit', priority: 78 },
+      { tool: 'run_web_llm_security_audit', priority: 77 },
+    ];
+    const dagRes = await runStage6Dag(dagSpecs, async (spec) => {
+      const isDb = spec.tool === 'mantis_scan' || spec.tool === 'rea_analyze_surface';
+      curInFlight++;
+      peakInFlight = Math.max(peakInFlight, curInFlight);
+      if (isDb) {
+        curDb++;
+        maxDb = Math.max(maxDb, curDb);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      if (spec.tool === 'raptor_scan_project') {
+        dynLimit = 1; // throttle down mid-run
+      }
+      if (isDb) curDb--;
+      curInFlight--;
+      return { tool: spec.tool, status: 'ok' };
+    }, {
+      maxConcurrent: 4,
+      getDynamicMaxConcurrent: () => dynLimit,
+    });
+    assert.strictEqual(dagRes.length, dagSpecs.length);
+    assert.strictEqual(maxDb, 1, 'dbWriterTools mutual exclusion preserved under dynamic concurrency');
+    assert.ok(peakInFlight >= 2, `Expected parallel DAG burst >=2, got ${peakInFlight}`);
+
+    // 15c. Stage 4 pre-hunt ProgramScopeSchema batching builds all ranked programs once, enforces automated_scanning_prohibited, and Stage 7a-bis verifies unique sinks concurrently
+    const tmpDir = makeTempDir('mf_prehunt_s7_conc_');
+    const tmpRfc = path.join(tmpDir, 'rfchunt');
+    const reposCache = path.join(tmpRfc, 'out', 'autonomous_hunt', 'repos_cache');
+    const repoBlocked = path.join(reposCache, 'prog_blocked__app');
+    const repoAllowed = path.join(reposCache, 'prog_allowed__app');
+    fs.mkdirSync(path.join(tmpRfc, 'engine'), { recursive: true });
+    fs.mkdirSync(repoBlocked, { recursive: true });
+    fs.mkdirSync(repoAllowed, { recursive: true });
+    fs.writeFileSync(path.join(tmpRfc, 'mcp_server.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'host_containment.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(tmpRfc, 'engine', 'program_scope_schema.py'), '# marker\n', 'utf8');
+    fs.writeFileSync(path.join(repoAllowed, 'vuln.py'), 'print(1)\n', 'utf8');
+
+    const prevOffline = process.env.RFCHUNT_OFFLINE;
+    process.env.RFCHUNT_OFFLINE = '1';
+    const origInvokeMcp = bridge.invokeRfcHuntMcpToolAsync;
+    const schemaBuilds = [];
+    const schemaEvals = [];
+    const s7VerifyOrder = [];
+
+    bridge.invokeRfcHuntMcpToolAsync = async (_srv, toolName, toolArgs) => {
+      if (toolName === 'bb_rank_programs') {
+        return {
+          ranked_programs: [
+            { handle: 'prog_blocked', offers_bounties: true, is_vdp: false },
+            { handle: 'prog_allowed', offers_bounties: true, is_vdp: false },
+          ],
+        };
+      }
+      if (toolName === 'replenish_hunt_queue') {
+        return {
+          status: 'ok',
+          replenished_targets: [
+            { local_path: repoBlocked, program_handle: 'prog_blocked' },
+            { local_path: repoAllowed, program_handle: 'prog_allowed' },
+          ],
+        };
+      }
+      if (toolName === 'bb_run_fast_ooda') {
+        return {
+          status: 'completed',
+          top_candidates: [
+            { id: 'c1', title: 'Sink A1', file_path: 'vuln.py', line: 1, rule_id: 'r_a', severity: 'HIGH' },
+            { id: 'c2', title: 'Sink A2 dup', file_path: 'vuln.py', line: 1, rule_id: 'r_a', severity: 'HIGH' },
+            { id: 'c3', title: 'Sink B', file_path: 'vuln.py', line: 10, rule_id: 'r_b', severity: 'HIGH' },
+          ],
+        };
+      }
+      if (toolName === 'plan_language_verification_ladder' || toolName === 'run_multi_prover_validation') {
+        s7VerifyOrder.push(`${toolName}:${toolArgs.finding.id}`);
+        return { status: 'ok', plan: { steps: ['static'] }, epistemic_status: 'UNCONFIRMED' };
+      }
+      if (toolName === 'run_evidence_verifier') {
+        s7VerifyOrder.push(`run_evidence_verifier:${toolArgs.finding.id}`);
+        return {
+          status: 'confirmed_runtime',
+          annotated_finding: {
+            verification_status: 'confirmed_runtime',
+            epistemic_status: 'PROVEN_RUNTIME',
+            poc_verified_runtime: true,
+            poe_level: 3,
+            poc_transcript: 'OK',
+          },
+        };
+      }
+      if (toolName === 'bb_synthesize_and_stage_drafts') {
+        return { status: 'completed', qa_passed_count: 0, staged_count: 0, filtered_noise_count: 0, staged_drafts: [] };
+      }
+      return { status: 'ok', findings: [] };
+    };
+
+    const daemon = new DirectorDaemon({
+      rfchuntRoot: tmpRfc,
+      logDir: path.join(tmpDir, 'logs'),
+      workspaceRoot: tmpDir,
+      explicitTarget: false,
+      verbose: false,
+    });
+    try {
+      const rep = await daemon.runOnce({
+        dryRun: false,
+        explicitTarget: false,
+        localOnlyDrafts: true,
+        enforceLean4DraftGate: false,
+        stages: ['program_rank', 'fast_ooda', 'qa_and_handoff'],
+        invokeBridgeCliOverride: async (subcmd, payload) => {
+          if (subcmd === 'program-schema-build') {
+            schemaBuilds.push(payload.program_handle);
+            const isBlocked = payload.program_handle === 'prog_blocked';
+            return {
+              ok: true,
+              program_handle: payload.program_handle,
+              schema_sha256: 'deadbeef'.repeat(8),
+              schema: {
+                program_handle: payload.program_handle,
+                schema_sha256: 'deadbeef'.repeat(8),
+                testing_constraints: {
+                  automated_scanning_prohibited: isBlocked,
+                  max_rps: isBlocked ? 0 : 2,
+                  required_headers: isBlocked ? [] : ['X-HackerOne-Research'],
+                },
+              },
+            };
+          }
+          if (subcmd === 'program-schema-evaluate') {
+            schemaEvals.push(payload.program_handle);
+            return { ok: true, allowed: true, schema_parsed: true, status: 'allowed', violated_rules: [] };
+          }
+          return { ok: true, passed: true, reasons: [] };
+        },
+      });
+
+      assert.strictEqual(rep.status, 'ok');
+      assert.strictEqual(schemaBuilds.filter((h) => h === 'prog_blocked').length, 1, 'prog_blocked built once in pre-hunt batch');
+      assert.strictEqual(schemaBuilds.filter((h) => h === 'prog_allowed').length, 1, 'prog_allowed built once and reused in O(1)');
+      assert.strictEqual(rep.program, 'prog_allowed', 'prog_blocked excluded by pre-hunt automated_scanning_prohibited rule');
+      assert.strictEqual(rep.target, repoAllowed);
+      const s4 = rep.stages_executed.find((s) => s.stage === 'program_rank');
+      assert.strictEqual(s4.details.pre_hunt_program_schemas.programs, 2);
+      assert.strictEqual(s4.details.pre_hunt_program_schemas.blocked_by_rules, 1);
+      assert.deepStrictEqual(s4.details.testing_constraints.required_headers, ['X-HackerOne-Research']);
+
+      const s7 = rep.stages_executed.find((s) => s.stage === 'qa_and_handoff');
+      assert.strictEqual(s7.details.pre_staging_verification.candidates_inspected, 3);
+      assert.strictEqual(s7.details.pre_staging_verification.sink_cache_hits, 1, 'Duplicate c2 must hit sink group dedup');
+      assert.strictEqual(s7.details.pre_staging_verification.evidence_verifiers_count, 2, 'Only 2 unique sinks verified');
+      assert.ok(s7VerifyOrder.indexOf('run_multi_prover_validation:c1') < s7VerifyOrder.indexOf('run_evidence_verifier:c1'));
+    } finally {
+      bridge.invokeRfcHuntMcpToolAsync = origInvokeMcp;
+      if (prevOffline === undefined) delete process.env.RFCHUNT_OFFLINE;
+      else process.env.RFCHUNT_OFFLINE = prevOffline;
+      await daemon.dispose();
       removeDirSafe(tmpDir);
     }
   });

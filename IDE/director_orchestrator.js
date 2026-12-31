@@ -59,6 +59,8 @@ const LOCK_STALE_MS = 45000;
 const PARENT_WATCHDOG_MS = 2000;
 const MIN_INTERVAL_MINUTES = 5;
 const DEFAULT_INTERVAL_MINUTES = 60;
+const DEFAULT_CLEAN_CYCLE_BREATHER_SEC = 15;
+const GMAIL_RL_SYNC_INTERVAL_MINUTES = 60;
 const PROVISION_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 
 const DEC_2026_EMAIL_RULES_BASELINE = Object.freeze([
@@ -1666,11 +1668,102 @@ function formatTrainingTier(rawTier) {
   return String(rawTier);
 }
 
+async function runWithDynamicConcurrency(items, workerFn, opts = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const signal = opts.signal || null;
+  const shouldStop = typeof opts.shouldStop === 'function'
+    ? opts.shouldStop
+    : () => Boolean(signal && signal.aborted);
+  const getMaxConcurrent = typeof opts.getMaxConcurrent === 'function'
+    ? opts.getMaxConcurrent
+    : () => {
+      const staticMax = Number(opts.maxConcurrent);
+      if (Number.isFinite(staticMax) && staticMax >= 1) return Math.floor(staticMax);
+      return computeAdaptiveConcurrency({
+        aggressive: opts.aggressive !== false,
+        maxWorkers: opts.maxWorkers || 12,
+        ramPerWorkerGb: opts.ramPerWorkerGb || 0.5,
+      });
+    };
+
+  const results = new Array(list.length);
+  let nextIdx = 0;
+  let inFlight = 0;
+
+  await new Promise((resolveAll, rejectAll) => {
+    let settled = false;
+    const finishIfDone = () => {
+      if (settled) return;
+      if ((nextIdx >= list.length || shouldStop()) && inFlight === 0) {
+        settled = true;
+        resolveAll();
+      }
+    };
+    const pump = () => {
+      if (settled) return;
+      if (shouldStop()) {
+        finishIfDone();
+        return;
+      }
+      let limit = 1;
+      try {
+        limit = Math.max(1, Math.floor(Number(getMaxConcurrent()) || 1));
+      } catch (_) {
+        limit = 1;
+      }
+      while (nextIdx < list.length && inFlight < limit && !shouldStop()) {
+        const idx = nextIdx++;
+        const item = list[idx];
+        inFlight++;
+        Promise.resolve()
+          .then(() => workerFn(item, idx, list.length))
+          .then((res) => {
+            results[idx] = res;
+          })
+          .catch((err) => {
+            if (opts.rethrow === true) {
+              if (!settled) {
+                settled = true;
+                rejectAll(err);
+              }
+              return;
+            }
+            results[idx] = { error: (err && err.message) ? err.message : String(err) };
+          })
+          .finally(() => {
+            inFlight--;
+            pump();
+            finishIfDone();
+          });
+        try {
+          limit = Math.max(1, Math.floor(Number(getMaxConcurrent()) || 1));
+        } catch (_) {
+          limit = 1;
+        }
+      }
+      finishIfDone();
+    };
+    pump();
+  });
+
+  return results;
+}
+
 async function runStage6Dag(specs, executor, opts = {}) {
   if (!Array.isArray(specs) || specs.length === 0) {
     return [];
   }
-  const maxConcurrent = Math.max(1, Math.floor(Number(opts.maxConcurrent) || 1));
+  const staticMaxConcurrent = Math.max(1, Math.floor(Number(opts.maxConcurrent) || 1));
+  const getDynamicMax = typeof opts.getDynamicMaxConcurrent === 'function' ? opts.getDynamicMaxConcurrent : null;
+  const resolveCurrentLimit = () => {
+    if (!getDynamicMax) return staticMaxConcurrent;
+    try {
+      const dyn = Number(getDynamicMax());
+      if (Number.isFinite(dyn) && dyn >= 1) return Math.floor(dyn);
+    } catch (_) {}
+    return staticMaxConcurrent;
+  };
   const dependencies = opts.dependencies !== undefined ? opts.dependencies : DEFAULT_STAGE6_DEPENDENCIES;
   const dbWriterTools = opts.dbWriterTools !== undefined ? opts.dbWriterTools : DEFAULT_STAGE6_DB_WRITER_TOOLS;
   const toolWeights = opts.toolWeights !== undefined ? opts.toolWeights : DEFAULT_STAGE6_TOOL_WEIGHTS;
@@ -1683,8 +1776,7 @@ async function runStage6Dag(specs, executor, opts = {}) {
       ? (dependencies.get(tool) || [])
       : ((dependencies && Array.isArray(dependencies[tool])) ? dependencies[tool] : []);
     const deps = rawDeps.filter((d) => d && d !== tool && presentTools.has(d));
-    const rawWeight = Number((toolWeights && toolWeights[tool]) || 1) || 1;
-    const effectiveWeight = Math.min(maxConcurrent, Math.max(1, rawWeight));
+    const rawWeight = Math.max(1, Number((toolWeights && toolWeights[tool]) || 1) || 1);
     const isDbWriter = dbWriterTools instanceof Set
       ? dbWriterTools.has(tool)
       : Boolean(dbWriterTools && dbWriterTools[tool]);
@@ -1694,7 +1786,7 @@ async function runStage6Dag(specs, executor, opts = {}) {
       tool,
       priority: Number((spec && spec.priority) || 0) || 0,
       deps,
-      effectiveWeight,
+      rawWeight,
       isDbWriter,
       started: false,
       done: false,
@@ -1729,9 +1821,10 @@ async function runStage6Dag(specs, executor, opts = {}) {
         if (shouldStop && shouldStop()) {
           break;
         }
+        const curMaxConcurrent = resolveCurrentLimit();
         const candidates = nodes.filter(
           (n) => !n.started && !n.done && areDepsDone(n)
-            && (usedSlots + n.effectiveWeight <= maxConcurrent)
+            && (usedSlots + Math.min(curMaxConcurrent, n.rawWeight) <= curMaxConcurrent)
             && (!n.isDbWriter || !dbWriterBusy)
         );
         if (candidates.length === 0) {
@@ -1739,8 +1832,9 @@ async function runStage6Dag(specs, executor, opts = {}) {
         }
         candidates.sort((a, b) => (b.priority - a.priority) || (a.idx - b.idx));
         const chosen = candidates[0];
+        const chosenWeight = Math.min(curMaxConcurrent, chosen.rawWeight);
         chosen.started = true;
-        usedSlots += chosen.effectiveWeight;
+        usedSlots += chosenWeight;
         if (chosen.isDbWriter) {
           dbWriterBusy = true;
         }
@@ -1762,7 +1856,7 @@ async function runStage6Dag(specs, executor, opts = {}) {
             };
           })
           .finally(() => {
-            usedSlots = Math.max(0, usedSlots - chosen.effectiveWeight);
+            usedSlots = Math.max(0, usedSlots - chosenWeight);
             if (chosen.isDbWriter) {
               dbWriterBusy = false;
             }
@@ -1774,9 +1868,10 @@ async function runStage6Dag(specs, executor, opts = {}) {
               if (!anyPending || (shouldStop && shouldStop())) {
                 maybeResolve();
               } else {
+                const limitNow = resolveCurrentLimit();
                 const canDispatchAny = nodes.some(
                   (n) => !n.started && !n.done && areDepsDone(n)
-                    && (usedSlots + n.effectiveWeight <= maxConcurrent)
+                    && (usedSlots + Math.min(limitNow, n.rawWeight) <= limitNow)
                     && (!n.isDbWriter || !dbWriterBusy)
                 );
                 if (!canDispatchAny) {
@@ -2637,6 +2732,7 @@ function normalizeCandidateFinding(rawF, toolName = '') {
   const filePath = String(
     rawF.file_path ||
     rawF.file ||
+    rawF.target_file ||
     rawF.path ||
     rawF.asset ||
     ''
@@ -2645,7 +2741,9 @@ function normalizeCandidateFinding(rawF, toolName = '') {
     ? rawF.line
     : (rawF.line_number !== undefined && rawF.line_number !== null && rawF.line_number !== ''
       ? rawF.line_number
-      : (rawF.start_line !== undefined && rawF.start_line !== null && rawF.start_line !== '' ? rawF.start_line : null));
+      : (rawF.target_line !== undefined && rawF.target_line !== null && rawF.target_line !== ''
+        ? rawF.target_line
+        : (rawF.start_line !== undefined && rawF.start_line !== null && rawF.start_line !== '' ? rawF.start_line : null)));
 
   if (!norm.rule_id) norm.rule_id = ruleId;
   if (!norm.title) norm.title = title;
@@ -2655,6 +2753,12 @@ function normalizeCandidateFinding(rawF, toolName = '') {
   if (!norm.file && filePath) norm.file = filePath;
   if (norm.line === undefined || norm.line === null || norm.line === '') {
     norm.line = lineVal;
+  }
+  if ((norm.line_number === undefined || norm.line_number === null || norm.line_number === '') && lineVal !== null) {
+    norm.line_number = lineVal;
+  }
+  if (!norm.function_name && rawF.target_symbol) {
+    norm.function_name = rawF.target_symbol;
   }
   if (!norm.source_tool && toolName) {
     norm.source_tool = toolName;
@@ -2783,6 +2887,48 @@ function extractFindingsFromToolResult(toolName, res) {
         if (!copy.function_name && copy.target_symbol) copy.function_name = copy.target_symbol;
         if (!copy.rule_id && copy.case_id) copy.rule_id = `formal_diff_${copy.case_id}`;
         if (!copy.finding_id && copy.suite && copy.case_id) copy.finding_id = `DIFF-${copy.suite}-${copy.case_id}`;
+        if (Number.isFinite(Number(copy.target_line)) && Number(copy.target_line) > 0) {
+          const targetLineNum = Number(copy.target_line);
+          if (copy.line === undefined || copy.line === null || copy.line === '') copy.line = targetLineNum;
+          if (copy.line_number === undefined || copy.line_number === null || copy.line_number === '') copy.line_number = targetLineNum;
+        }
+        if (
+          copy.patch_delta_certified === true &&
+          copy.patch_delta_result &&
+          copy.patch_delta_result.failed_before_fix === true &&
+          copy.patch_delta_result.passed_after_fix === true &&
+          String(copy.epistemic_status || '').trim().toUpperCase() === 'PROVEN_RUNTIME'
+        ) {
+          copy.poc_verified = true;
+          copy.poc_verified_runtime = true;
+          copy.runtime_poe_verified = true;
+          copy.has_independent_runtime_oracle = true;
+          copy.verification_backend = copy.verification_backend || copy.independent_oracle_id || 'formal_spec_diff_fuzzer';
+          if (!copy.sink_expression && copy.target_symbol) {
+            copy.sink_expression = `${copy.target_symbol}(${String(copy.payload_repr || '').slice(0, 120)})`;
+          }
+          if (!copy.poc_transcript) {
+            const pdr = copy.patch_delta_result;
+            const transcriptParts = [];
+            if (copy.spec_origin) transcriptParts.push(`spec_origin=${copy.spec_origin}`);
+            if (copy.suite) transcriptParts.push(`suite=${copy.suite}`);
+            if (copy.case_id) transcriptParts.push(`case_id=${copy.case_id}`);
+            if (copy.target_symbol) transcriptParts.push(`target_symbol=${copy.target_symbol}`);
+            if (copy.payload_repr !== undefined && copy.payload_repr !== null && copy.payload_repr !== '') {
+              transcriptParts.push(`payload_repr=${typeof copy.payload_repr === 'string' ? copy.payload_repr : JSON.stringify(copy.payload_repr)}`);
+            }
+            if (copy.target_output !== undefined && copy.target_output !== null && copy.target_output !== '') {
+              transcriptParts.push(`target_output=${typeof copy.target_output === 'string' ? copy.target_output : JSON.stringify(copy.target_output)}`);
+            }
+            if (pdr.unpatched_output !== undefined && pdr.unpatched_output !== null && pdr.unpatched_output !== '') {
+              transcriptParts.push(`unpatched_output=${typeof pdr.unpatched_output === 'string' ? pdr.unpatched_output : JSON.stringify(pdr.unpatched_output)}`);
+            }
+            if (pdr.patched_output !== undefined && pdr.patched_output !== null && pdr.patched_output !== '') {
+              transcriptParts.push(`patched_output=${typeof pdr.patched_output === 'string' ? pdr.patched_output : JSON.stringify(pdr.patched_output)}`);
+            }
+            copy.poc_transcript = transcriptParts.join('\n');
+          }
+        }
       }
       out.push(copy);
     }
@@ -3433,7 +3579,9 @@ class DirectorDaemon {
     this.parentPid = options.parentPid ? Number(options.parentPid) : null;
     this.serverPort = Number(options.port || 5000);
     this.cdpPort = Number(options.cdpPort || 9222);
-    this.intervalMinutes = normalizeIntervalMinutes(options.intervalMinutes);
+    const rawInitInterval = options.intervalMinutes !== undefined ? options.intervalMinutes : options.interval_minutes;
+    this._explicitIntervalMinutes = Number.isFinite(Number(rawInitInterval)) && Number(rawInitInterval) > 0;
+    this.intervalMinutes = normalizeIntervalMinutes(rawInitInterval);
     this.maxCycles = Number(options.maxCycles || 0); // 0 = continuous 24/7
     this.defaultConfig = {
       target: options.target || '',
@@ -3915,9 +4063,11 @@ class DirectorDaemon {
     if (proxied) return proxied;
 
     if (params.intervalMinutes !== undefined || params.interval_minutes !== undefined) {
-      this.intervalMinutes = normalizeIntervalMinutes(
-        params.intervalMinutes !== undefined ? params.intervalMinutes : params.interval_minutes
-      );
+      const rawInterval = params.intervalMinutes !== undefined ? params.intervalMinutes : params.interval_minutes;
+      if (Number.isFinite(Number(rawInterval)) && Number(rawInterval) > 0) {
+        this._explicitIntervalMinutes = true;
+      }
+      this.intervalMinutes = normalizeIntervalMinutes(rawInterval);
     }
     if (params.maxCycles !== undefined || params.max_cycles !== undefined) {
       this.maxCycles = Math.max(0, Number(params.maxCycles !== undefined ? params.maxCycles : params.max_cycles));
@@ -4113,6 +4263,13 @@ class DirectorDaemon {
   }
 
   _applyRunParams(params = {}) {
+    if (params.intervalMinutes !== undefined || params.interval_minutes !== undefined) {
+      const rawInterval = params.intervalMinutes !== undefined ? params.intervalMinutes : params.interval_minutes;
+      if (Number.isFinite(Number(rawInterval)) && Number(rawInterval) > 0) {
+        this._explicitIntervalMinutes = true;
+      }
+      this.intervalMinutes = normalizeIntervalMinutes(rawInterval);
+    }
     if (params.workspaceRoot || params.workspace_root) {
       this.defaultConfig.workspaceRoot = String(params.workspaceRoot || params.workspace_root).trim();
     }
@@ -4252,16 +4409,42 @@ class DirectorDaemon {
         }
 
         let waitMs;
+        let waitKind = 'explicit';
+        const hasViolationOrBlock = Boolean(
+          report && (
+            report.violatesProgramSchemaRule === true ||
+            (report.summary && report.summary.violation_breaker_tripped === true) ||
+            (Array.isArray(report.stages_executed) && report.stages_executed.some((s) => s && s.status === 'blocked_program_schema'))
+          )
+        );
         if (report && report.rate_limited_or_transient_error) {
           const backoffSec = computeBackoffSec(this.state.consecutive_errors);
           this.state.consecutive_errors = (this.state.consecutive_errors || 0) + 1;
           this.state.backoff_sec = backoffSec;
           waitMs = backoffSec * 1000;
+          waitKind = 'backoff';
           this.logRouter.warn('director', 'backoff', `Rate-limit / transient error backoff: sleeping ${backoffSec}s`);
-        } else {
+        } else if (hasViolationOrBlock) {
           this.state.consecutive_errors = 0;
           this.state.backoff_sec = 0;
           waitMs = this.intervalMinutes * 60 * 1000;
+          waitKind = 'violation';
+        } else if (this._explicitIntervalMinutes) {
+          this.state.consecutive_errors = 0;
+          this.state.backoff_sec = 0;
+          waitMs = this.intervalMinutes * 60 * 1000;
+          waitKind = 'explicit';
+        } else {
+          this.state.consecutive_errors = 0;
+          this.state.backoff_sec = 0;
+          const rawBreather = (this.options && this.options.cleanCycleBreatherSec !== undefined)
+            ? Number(this.options.cleanCycleBreatherSec)
+            : DEFAULT_CLEAN_CYCLE_BREATHER_SEC;
+          const cleanCycleBreatherSec = (Number.isFinite(rawBreather) && rawBreather >= 0)
+            ? rawBreather
+            : DEFAULT_CLEAN_CYCLE_BREATHER_SEC;
+          waitMs = Math.round(cleanCycleBreatherSec * 1000);
+          waitKind = 'clean_breather';
         }
 
         if (this.maxCycles > 0 && sessionCycles >= this.maxCycles) {
@@ -4275,10 +4458,22 @@ class DirectorDaemon {
           current_stage: null,
           next_tick_at: nextTickIso,
         });
-        this._logVerbose(
-          'loop',
-          `⏳ Cycle #${this.state.cycle_number} complete — entering cooldown_wait for ${Math.round(waitMs / 60000)}m (next cycle at ${nextTickIso}).`
-        );
+        if (waitKind === 'violation') {
+          this._logVerbose(
+            'loop',
+            `⚠️ Cycle #${this.state.cycle_number} hit a violation/policy block — entering cooldown_wait for ${Math.round(waitMs / 60000)}m (next cycle at ${nextTickIso}).`
+          );
+        } else if (waitKind === 'clean_breather') {
+          this._logVerbose(
+            'loop',
+            `🔄 Cycle #${this.state.cycle_number} complete (clean, no violations) — advancing to next target in ${Math.round(waitMs / 1000)}s (continuous local & portal draft staging; cooldown only on violations/rate-limits).`
+          );
+        } else {
+          this._logVerbose(
+            'loop',
+            `⏳ Cycle #${this.state.cycle_number} complete — entering cooldown_wait for ${Math.round(waitMs / 60000)}m (next cycle at ${nextTickIso}).`
+          );
+        }
 
         await this._sleepInterruptible(waitMs);
         if (['paused_hitl', 'paused_user', 'stopped'].includes(this.state.loop_state) || this._disposed) {
@@ -4964,6 +5159,50 @@ class DirectorDaemon {
             stageRec.key_output = `tools=${toolsReady}, vb=${anyViolationBreaker ? 'TRIPPED' : 'CLEAN'}, ap=${autoProvNote}, h1_api=${h1Env.username_configured && h1Env.token_configured ? 'ok' : 'missing'}, server:${this.serverPort}=${mfHealth.ok ? (serverAutoWoke ? 'online(auto_woke)' : 'online') : 'offline'}, ollama=${ollamaTags.ok ? ollamaModels.length : 'offline'} (vision=${visionModels.length})`;
           }
         } else if (stage === 'gmail_rl_sync') {
+          const gmailCadenceMs = GMAIL_RL_SYNC_INTERVAL_MINUTES * 60 * 1000;
+          const lastGmailSyncMs = this.state.last_gmail_rl_sync_at ? Date.parse(String(this.state.last_gmail_rl_sync_at)) : NaN;
+          const gmailSyncAgeMs = Number.isFinite(lastGmailSyncMs) ? (Date.now() - lastGmailSyncMs) : Infinity;
+          if (
+            !dryRun &&
+            Boolean(cycleOptions.isAutonomousLoop) &&
+            !cycleOptions.forceGmailSync &&
+            Number.isFinite(lastGmailSyncMs) &&
+            gmailSyncAgeMs >= 0 &&
+            gmailSyncAgeMs < gmailCadenceMs
+          ) {
+            stage2EmailRules = loadAndSummarizeEmailRules(rfchuntRoot);
+            const activeFreezeHit = isProgramTestingFreezeActive(activeProgram, stage2EmailRules);
+            const activeFreezesCount = (stage2EmailRules.active_freezes || []).length;
+            summary.gmail_sync_interval_minutes = GMAIL_RL_SYNC_INTERVAL_MINUTES;
+            summary.last_gmail_rl_sync_at = this.state.last_gmail_rl_sync_at;
+            summary.email_rules_summary = stage2EmailRules;
+            summary.private_invites_count = (this.state.pending_targets_queue || []).length;
+            summary.auto_accept_forbidden = true;
+            summary.unread_notifications_count = Number(this.state.unread_notifications_count || 0);
+            summary.needs_action_reports_count = Number(this.state.needs_action_reports_count || 0);
+            summary.needs_action_reports = Array.isArray(this.state.needs_action_reports) ? this.state.needs_action_reports : [];
+            this.state.gmail_sync_interval_minutes = GMAIL_RL_SYNC_INTERVAL_MINUTES;
+            this.state.email_rules_summary = stage2EmailRules;
+            this._logVerbose(
+              'gmail_rl_sync',
+              `Using cached Gmail RL & email rules (last sync ${Math.round(gmailSyncAgeMs / 1000)}s ago < ${GMAIL_RL_SYNC_INTERVAL_MINUTES}m cadence) | active_freezes=${activeFreezesCount}${activeFreezeHit ? ` (FROZEN: ${activeProgram})` : ''}`,
+              cycleOptions
+            );
+            stageRec.status = 'ok';
+            stageRec.key_output = `cached (<${GMAIL_RL_SYNC_INTERVAL_MINUTES}m Gmail cadence); active_freezes=${activeFreezesCount}${liveSignalScore != null ? `, signal=${liveSignalScore}` : ''}`;
+            stageRec.details = {
+              source: 'cached_hourly_cadence',
+              cached: true,
+              last_gmail_rl_sync_at: this.state.last_gmail_rl_sync_at,
+              age_ms: gmailSyncAgeMs,
+              gmail_sync_interval_minutes: GMAIL_RL_SYNC_INTERVAL_MINUTES,
+              email_rules_summary: stage2EmailRules,
+              auto_accept_forbidden: true,
+              signal_score: liveSignalScore,
+              signal_established: liveSignalEstablished,
+              reputation_score: liveReputationScore,
+            };
+          } else {
           let sr = null;
           let lbData = null;
           let gmailSyncSource = 'mcp';
@@ -5306,7 +5545,7 @@ class DirectorDaemon {
           summary.auto_accept_forbidden = true;
 
           stage2EmailRules = loadAndSummarizeEmailRules(rfchuntRoot, [sr, lbData]);
-          const syncIntervalMin = normalizeIntervalMinutes(cycleOptions.gmailSyncIntervalMinutes ?? this.intervalMinutes);
+          const syncIntervalMin = normalizeIntervalMinutes(cycleOptions.gmailSyncIntervalMinutes ?? GMAIL_RL_SYNC_INTERVAL_MINUTES);
           const syncedAtIso = new Date().toISOString();
           summary.gmail_sync_interval_minutes = syncIntervalMin;
           summary.last_gmail_rl_sync_at = syncedAtIso;
@@ -5388,6 +5627,7 @@ class DirectorDaemon {
           } else {
             stageRec.status = dryRun ? 'dry_run' : 'ok';
             stageRec.key_output = `invites=${invites}, parsed=${events}, ingested=${ingested}, queue=${(this.state.pending_targets_queue || []).length}${!dryRun ? `, unread_notif=${summary.unread_notifications_count}, needs_info=${summary.needs_action_reports_count}` : ''}${liveSignalScore != null ? `, signal=${liveSignalScore}` : ''}`;
+          }
           }
         } else if (stage === 'hackerone_vision_cdp') {
           const useVision = cycleOptions.useVision !== undefined
@@ -5836,6 +6076,151 @@ class DirectorDaemon {
             const normCachePrefix = path.resolve(reposCacheDir).toLowerCase() + path.sep;
             const h1ApiCache = new Map();
 
+            const preBuiltSchemas = new Map();
+            const preHuntSchemaStats = {
+              programs: 0,
+              parsed: 0,
+              blocked_by_rules: 0,
+              concurrency: 0,
+              blocked_handles: [],
+            };
+            if (canBuildSchema) {
+              const handleMap = new Map();
+              const addHandleEntry = (rawH, metaObj = null) => {
+                const h = String(rawH || '').trim();
+                if (!h || h.toLowerCase() === 'generic' || !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(h)) return;
+                const key = h.toLowerCase();
+                if (!handleMap.has(key)) {
+                  handleMap.set(key, { handle: h, meta: metaObj });
+                } else if (metaObj && !handleMap.get(key).meta) {
+                  handleMap.get(key).meta = metaObj;
+                }
+              };
+              for (const rp of ranked) {
+                if (!rp || typeof rp !== 'object') continue;
+                addHandleEntry(rp.handle || rp.program_handle || rp.name, rp);
+              }
+              for (const ct of candidatesToTry) {
+                if (!ct || typeof ct !== 'object') continue;
+                const hHint = ct.inferredProgram || ct.programHint || inferProgramFromRepoDir(ct.basename, ranked);
+                const matchedRp = ranked.find(
+                  (p) => String((p && (p.handle || p.program_handle || p.name)) || '').trim().toLowerCase() === String(hHint || '').toLowerCase()
+                ) || null;
+                addHandleEntry(hHint, matchedRp);
+              }
+              if (activeProgram && activeProgram.toLowerCase() !== 'generic') {
+                const matchedAct = ranked.find(
+                  (p) => String((p && (p.handle || p.program_handle || p.name)) || '').trim().toLowerCase() === activeProgram.toLowerCase()
+                ) || null;
+                addHandleEntry(activeProgram, matchedAct);
+              }
+
+              const handlesToBuild = Array.from(handleMap.values());
+              preHuntSchemaStats.programs = handlesToBuild.length;
+              if (handlesToBuild.length > 0) {
+                const schemaConcurrencyFn = (bridge && typeof bridge.computeAdaptiveConcurrency === 'function')
+                  ? bridge.computeAdaptiveConcurrency
+                  : computeAdaptiveConcurrency;
+                const schemaBatchConcurrency = Math.max(1, Math.min(handlesToBuild.length, schemaConcurrencyFn({
+                  aggressive: true,
+                  maxWorkers: 8,
+                  ramPerWorkerGb: 0.25,
+                  freeRamGb: os.freemem() / (1024 ** 3),
+                })));
+                preHuntSchemaStats.concurrency = schemaBatchConcurrency;
+                await runWithDynamicConcurrency(
+                  handlesToBuild,
+                  async (entry) => {
+                    const meta = entry.meta && typeof entry.meta === 'object' ? entry.meta : {};
+                    const extUrls = [];
+                    const pushExt = (u) => {
+                      const s = String(u || '').trim();
+                      if (!s || !/^https:\/\//i.test(s)) return;
+                      if (!/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !extUrls.includes(s)) {
+                        extUrls.push(s);
+                      }
+                    };
+                    if (Array.isArray(cycleOptions.externalPolicyUrls)) cycleOptions.externalPolicyUrls.forEach(pushExt);
+                    if (Array.isArray(meta.external_policy_urls)) meta.external_policy_urls.forEach(pushExt);
+                    const pTxt = String(meta.policy_text || meta.policy || '');
+                    (pTxt.match(/https:\/\/[^\s"'<>)\]]+/gi) || [])
+                      .filter((u) => /(?:bounty|criteria|ineligible|scope|policy|rules|security)/i.test(u))
+                      .slice(0, 5)
+                      .forEach(pushExt);
+                    try {
+                      const res = await bridge.buildOrLoadProgramScopeSchemaAsync({
+                        programHandle: entry.handle,
+                        programName: meta.name || '',
+                        policyScopesUrl: `https://hackerone.com/${encodeURIComponent(entry.handle.toLowerCase())}/policy_scopes`,
+                        externalPolicyUrls: extUrls,
+                        structuredScopes: Array.isArray(meta.structured_scopes) ? meta.structured_scopes : undefined,
+                        scopeExclusions: Array.isArray(meta.scope_exclusions) ? meta.scope_exclusions : undefined,
+                        policyText: pTxt,
+                        programMeta: Object.keys(meta).length > 0 ? meta : undefined,
+                        discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
+                        reportsDir: path.join(rfchuntRoot, 'reports'),
+                        allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
+                        dryRun,
+                        persist: !dryRun,
+                        rfchuntRoot,
+                        pythonExecutable: pythonExe,
+                        bridgeCliPath: cycleOptions.bridgeCliPath,
+                        invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                      });
+                      const schemaObj = (res && res.schema && typeof res.schema === 'object') ? res.schema : null;
+                      const tc = (schemaObj && schemaObj.testing_constraints && typeof schemaObj.testing_constraints === 'object')
+                        ? schemaObj.testing_constraints
+                        : {};
+                      const freezeHit = Boolean(tc.testing_freeze_active === true || isProgramTestingFreezeActive(entry.handle, stage2EmailRules));
+                      const autoScanProhibited = tc.automated_scanning_prohibited === true || String(tc.automation_tier || '').trim().toLowerCase() === 'prohibited';
+                      const blockedByRules = autoScanProhibited || freezeHit;
+                      const blockReason = autoScanProhibited
+                        ? 'program_schema_blocked:automated_scanning_prohibited'
+                        : (freezeHit ? `program_schema_blocked:testing_freeze_active:${entry.handle}` : null);
+                      if (schemaObj) preHuntSchemaStats.parsed++;
+                      if (blockedByRules) {
+                        preHuntSchemaStats.blocked_by_rules++;
+                        preHuntSchemaStats.blocked_handles.push(entry.handle.toLowerCase());
+                      }
+                      preBuiltSchemas.set(entry.handle.toLowerCase(), {
+                        ok: true,
+                        result: res,
+                        schema: schemaObj,
+                        testing_constraints: tc,
+                        blockedByRules,
+                        blockReason,
+                        inputHasScopes: Array.isArray(meta.structured_scopes) && meta.structured_scopes.length > 0,
+                        inputHasExclusions: Array.isArray(meta.scope_exclusions) && meta.scope_exclusions.length > 0,
+                        inputHasPolicyText: Boolean(pTxt.trim()),
+                      });
+                    } catch (err) {
+                      preBuiltSchemas.set(entry.handle.toLowerCase(), {
+                        ok: false,
+                        error: (err && err.message) ? err.message : String(err),
+                        testing_constraints: {},
+                        blockedByRules: false,
+                        blockReason: null,
+                      });
+                    }
+                  },
+                  {
+                    signal,
+                    getMaxConcurrent: () => schemaConcurrencyFn({
+                      aggressive: true,
+                      maxWorkers: 8,
+                      ramPerWorkerGb: 0.25,
+                      freeRamGb: os.freemem() / (1024 ** 3),
+                    }),
+                  }
+                );
+                this._logVerbose(
+                  'program_rank',
+                  `Pre-hunt ProgramScopeSchema batch: programs=${preHuntSchemaStats.programs}, parsed=${preHuntSchemaStats.parsed}, blocked_by_rules=${preHuntSchemaStats.blocked_by_rules}, concurrency=${preHuntSchemaStats.concurrency}`,
+                  cycleOptions
+                );
+              }
+            }
+
             const evaluateCandidateTarget = async (candTarget, candProgInit, candBountyTier, isManagedCacheRepo) => {
               let candProg = candProgInit || 'generic';
               if (candProg === 'generic' && ranked.length > 0) {
@@ -6051,33 +6436,80 @@ class DirectorDaemon {
                 const textUrls = String(candProgMeta.policy_text || '').match(/https:\/\/[^\s"'<>)\]]+/gi) || [];
                 textUrls.filter((u) => /(?:bounty|criteria|ineligible|scope|policy|rules|security)/i.test(u)).slice(0, 5).forEach(addExtUrl);
 
-                try {
-                  candSchemaResult = await bridge.buildOrLoadProgramScopeSchemaAsync({
-                    programHandle: candProg,
-                    programName: candProgMeta.name || '',
-                    policyScopesUrl: `https://hackerone.com/${encodeURIComponent(candProg.toLowerCase())}/policy_scopes`,
-                    externalPolicyUrls: extCriteriaUrls,
-                    structuredScopes: candProgMeta.structured_scopes,
-                    scopeExclusions: candScopeExclusions,
-                    policyText: candProgMeta.policy_text,
-                    programMeta: candProgMeta,
-                    discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
-                    reportsDir: path.join(rfchuntRoot, 'reports'),
-                    allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
-                    dryRun,
-                    persist: !dryRun,
-                    rfchuntRoot,
-                    pythonExecutable: pythonExe,
-                    bridgeCliPath: cycleOptions.bridgeCliPath,
-                    invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
-                  });
+                const preBuilt = preBuiltSchemas.get(candProg.toLowerCase());
+                const needsApiEnrich = Boolean(
+                  preBuilt && preBuilt.ok && (
+                    (candProgMeta.structured_scopes.length > 0 && !preBuilt.inputHasScopes) ||
+                    (candScopeExclusions.length > 0 && !preBuilt.inputHasExclusions) ||
+                    (Boolean(String(candProgMeta.policy_text || '').trim()) && !preBuilt.inputHasPolicyText)
+                  )
+                );
+                if (preBuilt && preBuilt.ok && !needsApiEnrich) {
+                  candSchemaResult = preBuilt.result;
                   candSchemaParsed = Boolean(candSchemaResult && candSchemaResult.schema);
                   candSchemaSha256 = (candSchemaResult && candSchemaResult.schema_sha256) || '';
                   candSchemaPath = (candSchemaResult && candSchemaResult.schema_path) || null;
-                } catch (schemaErr) {
-                  candSchemaParsed = false;
-                  candViolatesRule = true;
-                  candBlockedReason = `program_schema_build_failed:${schemaErr.message || schemaErr}`;
+                  if (preBuilt.testing_constraints && Object.keys(preBuilt.testing_constraints).length > 0) {
+                    candProgMeta.testing_constraints = Object.assign({}, preBuilt.testing_constraints, candProgMeta.testing_constraints || {});
+                  }
+                  if (preBuilt.blockedByRules && !dryRun) {
+                    candViolatesRule = true;
+                    candBlockedReason = preBuilt.blockReason || 'program_schema_blocked:automated_scanning_prohibited';
+                  }
+                } else {
+                  try {
+                    candSchemaResult = await bridge.buildOrLoadProgramScopeSchemaAsync({
+                      programHandle: candProg,
+                      programName: candProgMeta.name || '',
+                      policyScopesUrl: `https://hackerone.com/${encodeURIComponent(candProg.toLowerCase())}/policy_scopes`,
+                      externalPolicyUrls: extCriteriaUrls,
+                      structuredScopes: candProgMeta.structured_scopes,
+                      scopeExclusions: candScopeExclusions,
+                      policyText: candProgMeta.policy_text,
+                      programMeta: candProgMeta,
+                      discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
+                      reportsDir: path.join(rfchuntRoot, 'reports'),
+                      allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
+                      dryRun,
+                      persist: !dryRun,
+                      rfchuntRoot,
+                      pythonExecutable: pythonExe,
+                      bridgeCliPath: cycleOptions.bridgeCliPath,
+                      invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                    });
+                    candSchemaParsed = Boolean(candSchemaResult && candSchemaResult.schema);
+                    candSchemaSha256 = (candSchemaResult && candSchemaResult.schema_sha256) || '';
+                    candSchemaPath = (candSchemaResult && candSchemaResult.schema_path) || null;
+                    const builtTc = (candSchemaResult && candSchemaResult.schema && candSchemaResult.schema.testing_constraints && typeof candSchemaResult.schema.testing_constraints === 'object')
+                      ? candSchemaResult.schema.testing_constraints
+                      : null;
+                    const freezeHitElse = Boolean((builtTc && builtTc.testing_freeze_active === true) || isProgramTestingFreezeActive(candProg, stage2EmailRules));
+                    const autoScanProhibitedElse = Boolean(builtTc && (builtTc.automated_scanning_prohibited === true || String(builtTc.automation_tier || '').trim().toLowerCase() === 'prohibited'));
+                    if (builtTc) {
+                      candProgMeta.testing_constraints = Object.assign({}, builtTc, candProgMeta.testing_constraints || {});
+                    }
+                    if ((autoScanProhibitedElse || freezeHitElse) && !dryRun) {
+                      candViolatesRule = true;
+                      candBlockedReason = autoScanProhibitedElse
+                        ? 'program_schema_blocked:automated_scanning_prohibited'
+                        : `program_schema_blocked:testing_freeze_active:${candProg}`;
+                    }
+                    preBuiltSchemas.set(candProg.toLowerCase(), {
+                      ok: true,
+                      result: candSchemaResult,
+                      schema: (candSchemaResult && candSchemaResult.schema) || null,
+                      testing_constraints: builtTc || {},
+                      blockedByRules: autoScanProhibitedElse || freezeHitElse,
+                      blockReason: candBlockedReason,
+                      inputHasScopes: candProgMeta.structured_scopes.length > 0,
+                      inputHasExclusions: candScopeExclusions.length > 0,
+                      inputHasPolicyText: Boolean(String(candProgMeta.policy_text || '').trim()),
+                    });
+                  } catch (schemaErr) {
+                    candSchemaParsed = false;
+                    candViolatesRule = true;
+                    candBlockedReason = `program_schema_build_failed:${schemaErr.message || schemaErr}`;
+                  }
                 }
 
                 if (canEvalSchema && !candBlockedReason) {
@@ -6160,6 +6592,41 @@ class DirectorDaemon {
                     candProg = infLow;
                   }
                 }
+                const preBuiltCand = preBuiltSchemas.get(candProg.toLowerCase());
+                if (preBuiltCand && preBuiltCand.blockedByRules && !dryRun) {
+                  this._logVerbose(
+                    'program_rank',
+                    `[program_rank] ⏭️ Candidate ${cand.basename} (program=${candProg}) excluded by pre-hunt ProgramScopeSchema rule (${preBuiltCand.blockReason}); trying next candidate...`,
+                    cycleOptions
+                  );
+                  if (!primaryEval) {
+                    primaryEval = {
+                      candTarget: cand.targetPath,
+                      candProg,
+                      candProgMeta: { handle: candProg, testing_constraints: preBuiltCand.testing_constraints || {} },
+                      candBountyTier: cand.bountyTier || classifyProgramBountyTier(candProg, ranked),
+                      candScopeExclusions: [],
+                      gwReq: false,
+                      hasReqFields: false,
+                      exclCount: 0,
+                      latestPolicyAt: null,
+                      hackSamples: [],
+                      candFreshnessCheck: null,
+                      candSynced: true,
+                      candFreshnessLeanGate: null,
+                      candSchemaParsed: Boolean(preBuiltCand.schema),
+                      candSchemaSha256: (preBuiltCand.result && preBuiltCand.result.schema_sha256) || '',
+                      candSchemaPath: (preBuiltCand.result && preBuiltCand.result.schema_path) || null,
+                      candViolatesRule: true,
+                      candBlockedReason: preBuiltCand.blockReason || 'program_schema_blocked:automated_scanning_prohibited',
+                      candSchemaResult: preBuiltCand.result || null,
+                      candTargetCheck: null,
+                      candSource: cand.source,
+                      candBasename: cand.basename,
+                    };
+                  }
+                  continue;
+                }
                 const isManagedCacheRepo = cand.source === 'replenish_hunt_queue'
                   || cand.source === 'repos_cache'
                   || (!/^https?:\/\//i.test(cand.targetPath) && path.resolve(cand.targetPath).toLowerCase().startsWith(normCachePrefix));
@@ -6202,6 +6669,16 @@ class DirectorDaemon {
             targetSource = finalEval.candSource || targetSource;
             activeProgram = finalEval.candProg;
             activeProgramMeta = finalEval.candProgMeta;
+            const resolvedTestingConstraints = (
+              (activeProgramMeta && activeProgramMeta.testing_constraints) ||
+              (finalEval.candSchemaResult && finalEval.candSchemaResult.schema && finalEval.candSchemaResult.schema.testing_constraints) ||
+              null
+            );
+            if (resolvedTestingConstraints && typeof resolvedTestingConstraints === 'object') {
+              activeProgramMeta.testing_constraints = resolvedTestingConstraints;
+              summary.program_testing_constraints = resolvedTestingConstraints;
+              this.state.program_testing_constraints = resolvedTestingConstraints;
+            }
             const selectedBountyTier = finalEval.candBountyTier;
             const h1ProgInfo = finalEval.h1ProgInfo;
             const h1ScopeExcl = finalEval.h1ScopeExcl;
@@ -6281,6 +6758,8 @@ class DirectorDaemon {
               program_schema_check: stage4TargetCheck,
               target_freshness_check: stage4FreshnessCheck,
               lean4_freshness_gate: freshnessLeanGate,
+              pre_hunt_program_schemas: preHuntSchemaStats,
+              testing_constraints: summary.program_testing_constraints || null,
               blocked_reason: stage4BlockedReason,
             };
           }
@@ -6319,6 +6798,9 @@ class DirectorDaemon {
               ? bridge.computeAdaptiveConcurrency
               : computeAdaptiveConcurrency;
             const cpuWorkers = concurrencyFn({
+              aggressive: true,
+              maxWorkers: 12,
+              ramPerWorkerGb: 0.75,
               freeRamGb: os.freemem() / (1024 ** 3),
               cpuBusyPct: oodaAdaptive.cpuBusyPct,
             });
@@ -6634,12 +7116,18 @@ class DirectorDaemon {
             const stage6ConcurrencyFn = (bridge && typeof bridge.computeAdaptiveConcurrency === 'function')
               ? bridge.computeAdaptiveConcurrency
               : computeAdaptiveConcurrency;
-            const maxStage6Concurrent = cycleOptions.maxStage6Concurrency !== undefined && cycleOptions.maxStage6Concurrency !== null
-              ? Math.max(1, Math.floor(Number(cycleOptions.maxStage6Concurrency) || 1))
-              : stage6ConcurrencyFn({
-                  freeRamGb: os.freemem() / (1024 ** 3),
-                  cpuBusyPct: adaptiveInfo.cpuBusyPct,
-                });
+            const getLiveStage6Concurrent = () => (
+              (cycleOptions.maxStage6Concurrency !== undefined && cycleOptions.maxStage6Concurrency !== null)
+                ? Math.max(1, Math.floor(Number(cycleOptions.maxStage6Concurrency) || 1))
+                : stage6ConcurrencyFn({
+                    aggressive: true,
+                    maxWorkers: 12,
+                    ramPerWorkerGb: 0.5,
+                    freeRamGb: os.freemem() / (1024 ** 3),
+                    cpuBusyPct: adaptiveInfo.cpuBusyPct,
+                  })
+            );
+            const maxStage6Concurrent = getLiveStage6Concurrent();
 
             const dagResults = await runStage6Dag(
               plannedToolSpecs,
@@ -6808,6 +7296,7 @@ class DirectorDaemon {
               },
               {
                 maxConcurrent: maxStage6Concurrent,
+                getDynamicMaxConcurrent: getLiveStage6Concurrent,
                 shouldStop: shouldStopStage6,
               }
             );
@@ -7043,6 +7532,17 @@ class DirectorDaemon {
           }
           const swarmDisabledTools = Array.from(swarmDisabledSet).sort();
 
+          const swarmConcurrencyFn = (bridge && typeof bridge.computeAdaptiveConcurrency === 'function')
+            ? bridge.computeAdaptiveConcurrency
+            : computeAdaptiveConcurrency;
+          const swarmWorkersDynamic = Math.max(1, Math.min(8, swarmConcurrencyFn({
+            aggressive: true,
+            maxWorkers: 8,
+            ramPerWorkerGb: 0.75,
+            freeRamGb: os.freemem() / (1024 ** 3),
+            cpuBusyPct: adaptiveInfo.cpuBusyPct,
+          })));
+
           let ensBuilt = bridge.buildRfcHuntEnsembleArgs({
             target: activeTarget,
             proxy,
@@ -7051,7 +7551,7 @@ class DirectorDaemon {
             rfchuntRoot,
             pythonExecutable: pythonExe,
             cpuAware: true,
-            swarmWorkers: 1,
+            swarmWorkers: swarmWorkersDynamic,
             embedded: initialEmbedded,
             noLlm: initialNoLlm,
             enableCyberStrikeAi: cycleOptions.enableCyberStrikeAi !== false,
@@ -7455,6 +7955,7 @@ class DirectorDaemon {
           let handoffSpec = null;
           let reclaimResult = null;
           let handoffErr = null;
+          const lean4DraftGateResults = [];
 
           // Build unified candidate list using monotonic non-negating union across Stage 5 + Stage 6
           const allToolRuns = [];
@@ -7507,9 +8008,12 @@ class DirectorDaemon {
             const zipCnt = Array.isArray(res.verification_zip_paths)
               ? res.verification_zip_paths.length
               : draftsArr.filter((d) => d && (d.attachment_zip_path || d.verification_zip_path)).length;
+            const poePart = (res.poe_escalation && typeof res.poe_escalation === 'object')
+              ? `, poe_escalation=${res.poe_escalation.status || 'n/a'}(eval=${res.poe_escalation.evaluated_count ?? 0},rt=${res.poe_escalation.promoted_runtime_count ?? 0},fp=${res.poe_escalation.refuted_fp_count ?? 0})`
+              : '';
             this._logVerbose(
               'qa_and_handoff',
-              `Synthesizer summary: input=${candidates.length}, triaged=${triagedCnt}, noise_filtered=${noiseCnt}, qa_passed=${qaCnt}, staged=${stgCnt}, poc_zips=${zipCnt}${res.error ? `, warn=${res.error}` : ''}`,
+              `Synthesizer summary: input=${res.total_input_findings ?? candidates.length}, triaged=${triagedCnt}, noise_filtered=${noiseCnt}, qa_passed=${qaCnt}, staged=${stgCnt}, poc_zips=${zipCnt}${poePart}${res.error ? `, warn=${res.error}` : ''}`,
               cycleOptions
             );
             for (const d of draftsArr) {
@@ -7597,33 +8101,56 @@ class DirectorDaemon {
             try {
               // 7a. PoC Verification (bb_run_linux_poc) for unverified candidates with poc_cmd + supported language
               const supportedLangs = new Set(['rust', 'node', 'python', 'ruby', 'go']);
-              for (const cand of candidates) {
-                if (signal.aborted) break;
-                if (!cand || cand.poc_verified === true) continue;
+              const eligiblePocCands = candidates.filter((cand) => {
+                if (!cand || cand.poc_verified === true) return false;
                 const lang = String(cand.language || '').trim().toLowerCase();
-                if (!supportedLangs.has(lang) || !Array.isArray(cand.poc_cmd) || cand.poc_cmd.length === 0) continue;
-                try {
-                  const pocRes = await bridge.invokeRfcHuntMcpToolAsync(
-                    'rfchunt-bugbounty',
-                    'bb_run_linux_poc',
-                    {
-                      language: lang,
-                      repo_path: String(cand.repo_path || activeTarget),
-                      cmd: cand.poc_cmd,
-                      timeout_sec: 120,
-                    },
-                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
-                  );
-                  const transcript = typeof pocRes === 'string'
-                    ? pocRes
-                    : String((pocRes && (pocRes.transcript || pocRes.stdout || pocRes.output)) || JSON.stringify(pocRes || ''));
-                  cand.poc_transcript = transcript;
-                  if (pocRes && (pocRes.verified === true || pocRes.poc_verified === true || pocRes.exit_code === 0 || pocRes.status === 'ok' || transcript.trim().length > 0)) {
-                    cand.poc_verified = true;
+                return supportedLangs.has(lang) && Array.isArray(cand.poc_cmd) && cand.poc_cmd.length > 0;
+              });
+              const s7ConcurrencyFn = (bridge && typeof bridge.computeAdaptiveConcurrency === 'function')
+                ? bridge.computeAdaptiveConcurrency
+                : computeAdaptiveConcurrency;
+              if (eligiblePocCands.length > 0 && !signal.aborted) {
+                const pocResults = await runWithDynamicConcurrency(
+                  eligiblePocCands,
+                  async (cand) => {
+                    const lang = String(cand.language || '').trim().toLowerCase();
+                    try {
+                      const pocRes = await bridge.invokeRfcHuntMcpToolAsync(
+                        'rfchunt-bugbounty',
+                        'bb_run_linux_poc',
+                        {
+                          language: lang,
+                          repo_path: String(cand.repo_path || activeTarget),
+                          cmd: cand.poc_cmd,
+                          timeout_sec: 120,
+                        },
+                        { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                      );
+                      const transcript = typeof pocRes === 'string'
+                        ? pocRes
+                        : String((pocRes && (pocRes.transcript || pocRes.stdout || pocRes.output)) || JSON.stringify(pocRes || ''));
+                      cand.poc_transcript = transcript;
+                      if (pocRes && (pocRes.verified === true || pocRes.poc_verified === true || pocRes.exit_code === 0 || pocRes.status === 'ok' || transcript.trim().length > 0)) {
+                        cand.poc_verified = true;
+                      }
+                      return { title: cand.title || 'candidate', language: lang, verified: Boolean(cand.poc_verified) };
+                    } catch (pocErr) {
+                      return { title: cand.title || 'candidate', language: lang, verified: false, error: pocErr.message || String(pocErr) };
+                    }
+                  },
+                  {
+                    signal,
+                    shouldStop: () => signal.aborted,
+                    getMaxConcurrent: () => s7ConcurrencyFn({
+                      aggressive: true,
+                      maxWorkers: 8,
+                      ramPerWorkerGb: 0.75,
+                      freeRamGb: os.freemem() / (1024 ** 3),
+                    }),
                   }
-                  pocVerifications.push({ title: cand.title || 'candidate', language: lang, verified: Boolean(cand.poc_verified) });
-                } catch (pocErr) {
-                  pocVerifications.push({ title: cand.title || 'candidate', language: lang, verified: false, error: pocErr.message || String(pocErr) });
+                );
+                for (const pr of pocResults) {
+                  if (pr) pocVerifications.push(pr);
                 }
               }
 
@@ -7683,12 +8210,10 @@ class DirectorDaemon {
                 'poc_transcript',
                 'lean4_quality_gate',
               ];
-              const sinkVerifyCache = new Map();
-
+              const uniqueSinkGroups = [];
+              const sinkGroupByKey = new Map();
               for (const cand of topVerifyCandidates) {
-                if (signal.aborted) break;
                 if (!cand || typeof cand !== 'object') continue;
-
                 const rawCandFile = String(cand.file_path || cand.file || cand.path || '').trim();
                 const normFile = rawCandFile ? rawCandFile.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase() : '';
                 const candLineNum = Number(cand.line || cand.line_number || cand.start_line || 0) || 0;
@@ -7697,47 +8222,61 @@ class DirectorDaemon {
                   cand.category || cand.cwe || cand.weakness_cwe || cand.title || ''
                 ).trim().toLowerCase();
                 const sinkKey = (normFile && candLineNum > 0) ? `${normFile}|${candLineNum}|${normRule}` : '';
-                if (sinkKey && sinkVerifyCache.has(sinkKey)) {
-                  const cached = sinkVerifyCache.get(sinkKey);
-                  for (const field of SINK_VERIFY_CACHE_FIELDS) {
-                    if (cached[field] !== undefined) {
-                      cand[field] = cached[field];
-                    }
-                  }
+                if (sinkKey && sinkGroupByKey.has(sinkKey)) {
+                  sinkGroupByKey.get(sinkKey).duplicates.push(cand);
                   preStagingVerification.sink_cache_hits++;
-                  continue;
+                } else {
+                  const grp = { sinkKey, primary: cand, duplicates: [] };
+                  if (sinkKey) sinkGroupByKey.set(sinkKey, grp);
+                  uniqueSinkGroups.push(grp);
                 }
+              }
 
-                const ladderRes = await bridge.invokeRfcHuntMcpToolAsync(
-                  'rfchunt',
-                  'plan_language_verification_ladder',
-                  { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
-                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
-                if (ladderRes && !ladderRes.error) {
-                  cand.verification_ladder = ladderRes.plan || ladderRes;
-                  preStagingVerification.verification_ladders_count++;
-                }
-
-                // Upgrade 1 Handoff Order: run formal proof oracles & multi-prover validation FIRST
-                // so any counterexample typed_seed is populated on `cand.formal_seed_inputs` BEFORE
-                // `run_evidence_verifier` (Hypothesis/FastCheck/Container PoE) replays runtime tests.
-                const oracleSpec = mapCandidateToProofOracleSpec(cand);
-                if (oracleSpec) {
-                  const oracleRes = await bridge.invokeRfcHuntMcpToolAsync(
+              await runWithDynamicConcurrency(
+                uniqueSinkGroups,
+                async (grp) => {
+                  const cand = grp.primary;
+                  const oracleSpec = mapCandidateToProofOracleSpec(cand);
+                  const ladderPromise = bridge.invokeRfcHuntMcpToolAsync(
                     'rfchunt',
-                    'run_mathematical_proof_oracle',
-                    {
-                      technique: oracleSpec.technique,
-                      template: oracleSpec.template,
-                      params: oracleSpec.params,
-                    },
+                    'plan_language_verification_ladder',
+                    { finding: cand, repo_path: activeTarget },
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                  ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+
+                  const oraclePromise = oracleSpec
+                    ? bridge.invokeRfcHuntMcpToolAsync(
+                      'rfchunt',
+                      'run_mathematical_proof_oracle',
+                      {
+                        technique: oracleSpec.technique,
+                        template: oracleSpec.template,
+                        params: oracleSpec.params,
+                      },
+                      { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                    ).catch((e) => ({ error: e.message || String(e), non_fatal: true }))
+                    : Promise.resolve(null);
+
+                  // Upgrade 1 Handoff Order: run formal proof oracles & multi-prover validation FIRST
+                  // so any counterexample typed_seed is populated on `cand.formal_seed_inputs` BEFORE
+                  // `run_evidence_verifier` (Hypothesis/FastCheck/Container PoE) replays runtime tests.
+                  const mpPromise = bridge.invokeRfcHuntMcpToolAsync(
+                    'rfchunt',
+                    'run_multi_prover_validation',
+                    { finding: cand, repo_path: activeTarget },
                     { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
                   ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+
+                  const [ladderRes, oracleRes, mpRes] = await Promise.all([ladderPromise, oraclePromise, mpPromise]);
+
+                  if (ladderRes && !ladderRes.error) {
+                    cand.verification_ladder = ladderRes.plan || ladderRes;
+                    preStagingVerification.verification_ladders_count++;
+                  }
                   if (oracleRes && !oracleRes.error) {
                     const oracleBody = (oracleRes.result && typeof oracleRes.result === 'object') ? oracleRes.result : oracleRes;
                     cand.proof_oracle_result = oracleBody;
-                    if (oracleSpec.fromCandidateParams) {
+                    if (oracleSpec && oracleSpec.fromCandidateParams) {
                       cand.proof_oracle_from_candidate_params = true;
                     }
                     if (!cand.formal_seed_inputs && oracleBody && oracleBody.witness && typeof oracleBody.witness === 'object') {
@@ -7749,95 +8288,97 @@ class DirectorDaemon {
                     }
                     preStagingVerification.proof_oracles_count++;
                   }
-                }
+                  if (mpRes && !mpRes.error) {
+                    cand.multi_prover_validation = mpRes;
+                    preStagingVerification.multi_prover_validations_count++;
+                    // Unwrap MCP `result` envelope (`{ status, status_only, result: { finding, results, epistemic_status } }`)
+                    const mpBody = (mpRes.result && typeof mpRes.result === 'object') ? mpRes.result : mpRes;
+                    const mpCandidatesCe = [
+                      mpBody.counterexample,
+                      mpBody.finding && mpBody.finding.counterexample,
+                      mpRes.counterexample,
+                      mpRes.finding && mpRes.finding.counterexample,
+                    ];
+                    if (Array.isArray(mpBody.results)) {
+                      for (const item of mpBody.results) {
+                        if (item && typeof item === 'object' && item.counterexample) {
+                          mpCandidatesCe.push(item.counterexample);
+                        }
+                      }
+                    }
+                    if (!cand.formal_seed_inputs) {
+                      const foundSeed = mpCandidatesCe.find((ce) => ce && typeof ce === 'object' && ce.typed_seed && typeof ce.typed_seed === 'object');
+                      if (foundSeed) {
+                        cand.formal_seed_inputs = foundSeed.typed_seed;
+                      } else if (mpBody.finding && mpBody.finding.formal_seed_inputs && typeof mpBody.finding.formal_seed_inputs === 'object') {
+                        cand.formal_seed_inputs = mpBody.finding.formal_seed_inputs;
+                      }
+                    }
+                    const mpEp = String(
+                      mpBody.epistemic_status
+                      || (mpBody.verdict && mpBody.verdict.epistemic_status)
+                      || mpRes.epistemic_status
+                      || (mpRes.verdict && mpRes.verdict.epistemic_status)
+                      || ''
+                    ).trim().toUpperCase();
+                    if (mpEp === 'REFUTED') {
+                      cand.formal_prover_refuted = true;
+                    }
+                  }
 
-                const mpRes = await bridge.invokeRfcHuntMcpToolAsync(
-                  'rfchunt',
-                  'run_multi_prover_validation',
-                  { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
-                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
-                if (mpRes && !mpRes.error) {
-                  cand.multi_prover_validation = mpRes;
-                  preStagingVerification.multi_prover_validations_count++;
-                  // Unwrap MCP `result` envelope (`{ status, status_only, result: { finding, results, epistemic_status } }`)
-                  const mpBody = (mpRes.result && typeof mpRes.result === 'object') ? mpRes.result : mpRes;
-                  const mpCandidatesCe = [
-                    mpBody.counterexample,
-                    mpBody.finding && mpBody.finding.counterexample,
-                    mpRes.counterexample,
-                    mpRes.finding && mpRes.finding.counterexample,
-                  ];
-                  if (Array.isArray(mpBody.results)) {
-                    for (const item of mpBody.results) {
-                      if (item && typeof item === 'object' && item.counterexample) {
-                        mpCandidatesCe.push(item.counterexample);
+                  const evRes = await bridge.invokeRfcHuntMcpToolAsync(
+                    'rfchunt',
+                    'run_evidence_verifier',
+                    { finding: cand, repo_path: activeTarget },
+                    { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
+                  ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
+                  if (evRes && !evRes.error) {
+                    mergeEvidenceVerifierResult(cand, evRes);
+                    preStagingVerification.evidence_verifiers_count++;
+                  }
+
+                  const candTitle = String(cand.title || cand.name || cand.summary || cand.rule_id || cand.category || cand.id || 'candidate').slice(0, 64);
+                  const candFile = cand.file_path || cand.file || cand.path || '';
+                  const candLine = cand.line != null && cand.line !== '' ? `:${cand.line}` : '';
+                  const candLoc = candFile ? ` (${path.basename(String(candFile))}${candLine})` : '';
+                  const candLabel = `${candTitle}${candLoc}`;
+                  const evStatus = cand.evidence_verifier_result && (cand.evidence_verifier_result.status || cand.evidence_verifier_result.epistemic_status);
+                  const z3Status = cand.proof_oracle_result && cand.proof_oracle_result.status;
+                  const mpStatus = cand.multi_prover_validation && (
+                    cand.multi_prover_validation.epistemic_status
+                    || (cand.multi_prover_validation.verdict && cand.multi_prover_validation.verdict.epistemic_status)
+                    || cand.multi_prover_validation.status
+                  );
+                  if (evStatus || z3Status || mpStatus) {
+                    this._logVerbose(
+                      'qa_and_handoff',
+                      `Candidate verify (${candLabel}): evidence_verifier=${evStatus || 'n/a'}, z3_oracle=${z3Status || 'skipped'}, multi_prover=${mpStatus || 'skipped'}`,
+                      cycleOptions
+                    );
+                  }
+                  if (cand.lean4_quality_gate) {
+                    logLean4QualityGate(cand.lean4_quality_gate, candLabel);
+                  }
+
+                  for (const dupCand of grp.duplicates) {
+                    for (const field of SINK_VERIFY_CACHE_FIELDS) {
+                      if (cand[field] !== undefined) {
+                        dupCand[field] = cand[field];
                       }
                     }
                   }
-                  if (!cand.formal_seed_inputs) {
-                    const foundSeed = mpCandidatesCe.find((ce) => ce && typeof ce === 'object' && ce.typed_seed && typeof ce.typed_seed === 'object');
-                    if (foundSeed) {
-                      cand.formal_seed_inputs = foundSeed.typed_seed;
-                    } else if (mpBody.finding && mpBody.finding.formal_seed_inputs && typeof mpBody.finding.formal_seed_inputs === 'object') {
-                      cand.formal_seed_inputs = mpBody.finding.formal_seed_inputs;
-                    }
-                  }
-                  const mpEp = String(
-                    mpBody.epistemic_status
-                    || (mpBody.verdict && mpBody.verdict.epistemic_status)
-                    || mpRes.epistemic_status
-                    || (mpRes.verdict && mpRes.verdict.epistemic_status)
-                    || ''
-                  ).trim().toUpperCase();
-                  if (mpEp === 'REFUTED') {
-                    cand.formal_prover_refuted = true;
-                  }
+                },
+                {
+                  signal,
+                  shouldStop: () => signal.aborted,
+                  getMaxConcurrent: () => s7ConcurrencyFn({
+                    aggressive: true,
+                    maxWorkers: 12,
+                    ramPerWorkerGb: 0.5,
+                    freeRamGb: os.freemem() / (1024 ** 3),
+                  }),
                 }
-
-                const evRes = await bridge.invokeRfcHuntMcpToolAsync(
-                  'rfchunt',
-                  'run_evidence_verifier',
-                  { finding: cand, repo_path: activeTarget },
-                  { rfchuntRoot, pythonExecutable: pythonExe, lane: 'exec', timeoutMs: 0, quietMcpLog: mcpQuiet }
-                ).catch((e) => ({ error: e.message || String(e), non_fatal: true }));
-                if (evRes && !evRes.error) {
-                  mergeEvidenceVerifierResult(cand, evRes);
-                  preStagingVerification.evidence_verifiers_count++;
-                }
-
-                const candTitle = String(cand.title || cand.name || cand.summary || cand.rule_id || cand.category || cand.id || 'candidate').slice(0, 64);
-                const candFile = cand.file_path || cand.file || cand.path || '';
-                const candLine = cand.line != null && cand.line !== '' ? `:${cand.line}` : '';
-                const candLoc = candFile ? ` (${path.basename(String(candFile))}${candLine})` : '';
-                const candLabel = `${candTitle}${candLoc}`;
-                const evStatus = cand.evidence_verifier_result && (cand.evidence_verifier_result.status || cand.evidence_verifier_result.epistemic_status);
-                const z3Status = cand.proof_oracle_result && cand.proof_oracle_result.status;
-                const mpStatus = cand.multi_prover_validation && (
-                  cand.multi_prover_validation.epistemic_status
-                  || (cand.multi_prover_validation.verdict && cand.multi_prover_validation.verdict.epistemic_status)
-                  || cand.multi_prover_validation.status
-                );
-                if (evStatus || z3Status || mpStatus) {
-                  this._logVerbose(
-                    'qa_and_handoff',
-                    `Candidate verify (${candLabel}): evidence_verifier=${evStatus || 'n/a'}, z3_oracle=${z3Status || 'skipped'}, multi_prover=${mpStatus || 'skipped'}`,
-                    cycleOptions
-                  );
-                }
-                if (cand.lean4_quality_gate) {
-                  logLean4QualityGate(cand.lean4_quality_gate, candLabel);
-                }
-                if (sinkKey) {
-                  const cacheEntry = {};
-                  for (const field of SINK_VERIFY_CACHE_FIELDS) {
-                    if (cand[field] !== undefined) {
-                      cacheEntry[field] = cand[field];
-                    }
-                  }
-                  sinkVerifyCache.set(sinkKey, cacheEntry);
-                }
-              }
+              );
 
               // Formal Signal Shield batch check (Lean 4 Theorems 13-14: fail-closed UNRESOLVED, never overrides PROVEN_RUNTIME)
               const shieldCandidates = topVerifyCandidates.filter(
@@ -7896,63 +8437,42 @@ class DirectorDaemon {
               );
 
               // 7b. Synthesize structured HackerOne drafts & stage locally via bb_synthesize_and_stage_drafts
-              // Fail-closed ProgramScopeSchema + Lean 4 DraftQualityGate check BEFORE staging/portal sync
+              // Fail-closed ProgramScopeSchema + freshness + freeze guards BEFORE synthesis;
+              // Lean 4 DraftQualityGate runs INSIDE bb_synthesize_and_stage_drafts (after PoE escalation & noise filtering)
+              // and is fail-closed double-checked post-synthesis on returned staged drafts.
               const activeFreezeS7 = Boolean(isProgramTestingFreezeActive(activeProgram, stage2EmailRules));
-              const lean4DraftGateResults = [];
-              let stagingCandidates = candidates;
-              if (stage4BlockedReason) {
+              const cycleBlockedReason = stage4BlockedReason
+                || (summary.violatesProgramSchemaRule ? 'violates_program_schema_rule' : '')
+                || (summary.targetSyncedToLatestUpstream === false ? 'stale_checkout_not_synced_to_latest' : '')
+                || (activeFreezeS7 ? `program_testing_freeze_active:${activeProgram}` : '');
+              let stagingCandidates = [];
+              if (cycleBlockedReason) {
                 stagingCandidates = [];
                 this._logVerbose(
                   'qa_and_handoff',
-                  `⛔ Fail-closed ProgramScopeSchema / freshness gate blocked draft staging: ${stage4BlockedReason}`,
+                  `⛔ Fail-closed ProgramScopeSchema / freshness gate blocked draft staging: ${cycleBlockedReason}`,
                   cycleOptions
                 );
               } else {
-                const gatedCandidates = [];
                 for (const cand of candidates) {
                   if (!cand || typeof cand !== 'object') continue;
                   cand.program_schema_parsed = summary.programSchemaParsed !== false;
                   cand.violates_program_schema_rule = Boolean(summary.violatesProgramSchemaRule || cand.violates_program_schema_rule);
                   cand.target_synced_to_latest_upstream = summary.targetSyncedToLatestUpstream !== false;
                   cand.is_program_testing_freeze_active = Boolean(activeFreezeS7 || cand.is_program_testing_freeze_active);
-
-                  const hasLeanBridge = typeof bridge.verifyDraftQualityWithLean4Async === 'function'
-                    && (fs.existsSync(path.join(rfchuntRoot, 'engine', 'lean_formal_verifier.py')) || typeof cycleOptions.invokeBridgeCliOverride === 'function');
-                  if (hasLeanBridge && cycleOptions.enforceLean4DraftGate !== false && cand.lean4_quality_gate === undefined) {
-                    const gateOut = await bridge.verifyDraftQualityWithLean4Async({
-                      rfchuntRoot,
-                      pythonExecutable: pythonExe,
-                      bridgeCliPath: cycleOptions.bridgeCliPath,
-                      invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
-                      candidateFacts: Object.assign({}, cand, {
-                        matched_structured_scope: cand.matched_structured_scope !== undefined ? cand.matched_structured_scope : true,
-                        eligible_for_submission: cand.eligible_for_submission !== undefined ? cand.eligible_for_submission : true,
-                        explicitly_out_of_scope: Boolean(cand.explicitly_out_of_scope || summary.violatesProgramSchemaRule),
-                        target_synced_to_latest_upstream: summary.targetSyncedToLatestUpstream !== false,
-                        program_schema_parsed: summary.programSchemaParsed !== false,
-                        violates_program_schema_rule: Boolean(summary.violatesProgramSchemaRule || cand.violates_program_schema_rule),
-                        is_program_testing_freeze_active: Boolean(activeFreezeS7 || cand.is_program_testing_freeze_active),
-                        auto_submit_forbidden: true,
-                        submission_allowed: false,
-                        requires_archive: Boolean(createVerificationZip && cand.requires_archive),
-                      }),
-                    });
-                    cand.lean4_quality_gate = gateOut;
-                    lean4DraftGateResults.push({
-                      title: String(cand.title || cand.rule_id || 'candidate').slice(0, 80),
-                      passed: Boolean(gateOut && gateOut.passed),
-                      reasons: (gateOut && gateOut.reasons) || [],
-                    });
-                    logLean4QualityGate(gateOut, String(cand.title || cand.rule_id || 'candidate').slice(0, 64));
-                    if (!gateOut || gateOut.passed !== true) {
-                      continue;
+                  if (activeProgramMeta && activeProgramMeta.testing_constraints && typeof activeProgramMeta.testing_constraints === 'object') {
+                    cand.program_testing_constraints = activeProgramMeta.testing_constraints;
+                    if (Array.isArray(activeProgramMeta.testing_constraints.required_headers) && activeProgramMeta.testing_constraints.required_headers.length > 0 && !cand.required_headers) {
+                      cand.required_headers = activeProgramMeta.testing_constraints.required_headers;
+                    }
+                    if (activeProgramMeta.testing_constraints.min_severity_floor && !cand.min_severity_floor) {
+                      cand.min_severity_floor = activeProgramMeta.testing_constraints.min_severity_floor;
                     }
                   }
                   if (!cand.violates_program_schema_rule && cand.target_synced_to_latest_upstream !== false && !cand.is_program_testing_freeze_active) {
-                    gatedCandidates.push(cand);
+                    stagingCandidates.push(cand);
                   }
                 }
-                stagingCandidates = gatedCandidates;
               }
 
               const h1OutDir = path.join(rfchuntRoot, 'reports', 'hackerone');
@@ -7960,28 +8480,44 @@ class DirectorDaemon {
               const synthTimeoutMs = stagingCandidates.length > 5
                 ? Math.max(synthBaseTimeoutMs, Math.min(600000, stagingCandidates.length * 15000))
                 : synthBaseTimeoutMs;
+              const synthArgs = {
+                findings: stagingCandidates,
+                program_handle: activeProgram,
+                repo_path: activeTarget,
+                out_dir: h1OutDir,
+                max_drafts: effectiveMaxDrafts,
+                create_verification_zip: createVerificationZip,
+                run_sandbox_verification: runSandboxVerification,
+                enforce_lean4_gate: cycleOptions.enforceLean4DraftGate !== false,
+                dry_run: false,
+              };
+              if (activeProgramMeta && Array.isArray(activeProgramMeta.structured_scopes) && activeProgramMeta.structured_scopes.length > 0) {
+                synthArgs.structured_scopes = activeProgramMeta.structured_scopes;
+              } else if (stage4SchemaResult && stage4SchemaResult.schema && Array.isArray(stage4SchemaResult.schema.in_scope_assets)) {
+                const mappedScopes = stage4SchemaResult.schema.in_scope_assets
+                  .filter((a) => a && typeof a === 'object' && a.eligible_for_submission !== false && String(a.asset_identifier || a.asset || a.identifier || '').trim() !== '')
+                  .map((a) => ({
+                    asset_identifier: String(a.asset_identifier || a.asset || a.identifier).trim(),
+                    asset_type: String(a.asset_type || a.type || 'URL').trim() || 'URL',
+                    eligible_for_submission: true,
+                  }));
+                if (mappedScopes.length > 0) {
+                  synthArgs.structured_scopes = mappedScopes;
+                }
+              }
               this._logVerbose(
                 'qa_and_handoff',
                 `▶ Starting bb_synthesize_and_stage_drafts (candidates=${stagingCandidates.length}/${candidates.length}, max_drafts=${maxDraftsLabel}, program=${activeProgram}, dryRun=false)...`,
                 cycleOptions
               );
               try {
-                const synthRetry = stagingCandidates.length === 0 && stage4BlockedReason
-                  ? { result: { status: 'blocked_program_schema', blocked_reason: stage4BlockedReason, staged_drafts: [], staged_count: 0, qa_passed_count: 0, filtered_noise_count: candidates.length } }
+                const synthRetry = stagingCandidates.length === 0 && cycleBlockedReason
+                  ? { result: { status: 'blocked_program_schema', blocked_reason: cycleBlockedReason, staged_drafts: [], staged_count: 0, qa_passed_count: 0, filtered_noise_count: candidates.length } }
                   : await runMcpToolWithDynamicRetry(
                   {
                     server: 'rfchunt-bugbounty',
                     tool: 'bb_synthesize_and_stage_drafts',
-                    args: {
-                      findings: stagingCandidates,
-                      program_handle: activeProgram,
-                      repo_path: activeTarget,
-                      out_dir: h1OutDir,
-                      max_drafts: effectiveMaxDrafts,
-                      create_verification_zip: createVerificationZip,
-                      run_sandbox_verification: runSandboxVerification,
-                      dry_run: false,
-                    },
+                    args: synthArgs,
                     timeoutMs: synthTimeoutMs,
                     lane: runSandboxVerification ? 'exec' : 'query',
                   },
@@ -8033,24 +8569,107 @@ class DirectorDaemon {
                 }
               }
 
-              const synthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
+              const rawSynthDrafts = (synthResult && Array.isArray(synthResult.staged_drafts))
                 ? synthResult.staged_drafts
                 : ((synthResult && Array.isArray(synthResult.drafts)) ? synthResult.drafts : []);
-              for (const sd of synthDrafts) {
-                if (sd && typeof sd === 'object' && sd.lean4_quality_gate) {
-                  logLean4QualityGate(sd.lean4_quality_gate, String(sd.title || 'staged_draft').slice(0, 64));
+              const hasLeanBridge = typeof bridge.verifyDraftQualityWithLean4Async === 'function'
+                && (fs.existsSync(path.join(rfchuntRoot, 'engine', 'lean_formal_verifier.py')) || typeof cycleOptions.invokeBridgeCliOverride === 'function');
+              const verifiedSynthDrafts = [];
+              if (cycleOptions.enforceLean4DraftGate !== false) {
+                const needFallbackLean = [];
+                for (let idx = 0; idx < rawSynthDrafts.length; idx++) {
+                  const sd = rawSynthDrafts[idx];
+                  if (!sd || typeof sd !== 'object') continue;
+                  if (!(sd.lean4_quality_gate && typeof sd.lean4_quality_gate === 'object') && hasLeanBridge) {
+                    needFallbackLean.push({ idx, sd });
+                  }
                 }
+                if (needFallbackLean.length > 0) {
+                  await runWithDynamicConcurrency(
+                    needFallbackLean,
+                    async ({ sd }) => {
+                      const gateOut = await bridge.verifyDraftQualityWithLean4Async({
+                        rfchuntRoot,
+                        pythonExecutable: pythonExe,
+                        bridgeCliPath: cycleOptions.bridgeCliPath,
+                        invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                        candidateFacts: Object.assign({}, sd, {
+                          repo_path: activeTarget,
+                          matched_structured_scope: sd.matched_structured_scope !== undefined ? sd.matched_structured_scope : true,
+                          eligible_for_submission: sd.eligible_for_submission !== undefined ? sd.eligible_for_submission : true,
+                          explicitly_out_of_scope: Boolean(sd.explicitly_out_of_scope || summary.violatesProgramSchemaRule),
+                          program_schema_parsed: summary.programSchemaParsed !== false,
+                          violates_program_schema_rule: Boolean(summary.violatesProgramSchemaRule || sd.violates_program_schema_rule),
+                          target_synced_to_latest_upstream: summary.targetSyncedToLatestUpstream !== false,
+                          is_program_testing_freeze_active: Boolean(activeFreezeS7 || sd.is_program_testing_freeze_active),
+                          auto_submit_forbidden: true,
+                          submission_allowed: false,
+                          requires_archive: Boolean(createVerificationZip && sd.requires_archive),
+                        }),
+                      });
+                      sd.lean4_quality_gate = gateOut;
+                    },
+                    {
+                      signal,
+                      shouldStop: () => signal.aborted,
+                      getMaxConcurrent: () => s7ConcurrencyFn({
+                        aggressive: true,
+                        maxWorkers: 8,
+                        ramPerWorkerGb: 0.25,
+                        freeRamGb: os.freemem() / (1024 ** 3),
+                      }),
+                    }
+                  );
+                }
+                for (const sd of rawSynthDrafts) {
+                  if (!sd || typeof sd !== 'object') continue;
+                  const sdTitle = String(sd.title || sd.rule_id || 'staged_draft').slice(0, 80);
+                  if (sd.lean4_quality_gate && typeof sd.lean4_quality_gate === 'object') {
+                    logLean4QualityGate(sd.lean4_quality_gate, sdTitle.slice(0, 64));
+                    lean4DraftGateResults.push({
+                      title: sdTitle,
+                      passed: Boolean(sd.lean4_quality_gate.passed),
+                      reasons: sd.lean4_quality_gate.reasons || [],
+                    });
+                    if (sd.lean4_quality_gate.passed === true) {
+                      verifiedSynthDrafts.push(sd);
+                    }
+                  } else {
+                    verifiedSynthDrafts.push(sd);
+                  }
+                }
+              } else {
+                for (const sd of rawSynthDrafts) {
+                  if (sd && typeof sd === 'object') {
+                    if (sd.lean4_quality_gate) {
+                      logLean4QualityGate(sd.lean4_quality_gate, String(sd.title || 'staged_draft').slice(0, 64));
+                    }
+                    verifiedSynthDrafts.push(sd);
+                  }
+                }
+              }
+              const synthDrafts = verifiedSynthDrafts;
+              if (synthResult && typeof synthResult === 'object') {
+                if (Array.isArray(synthResult.staged_drafts)) synthResult.staged_drafts = synthDrafts;
+                if (Array.isArray(synthResult.drafts)) synthResult.drafts = synthDrafts;
               }
               filteredNoiseCount = Number(
                 (synthResult && (synthResult.filtered_noise_count ?? synthResult.noise_filtered_count)) ?? 0
               ) || 0;
-              stagedCount = Number(
+              const rejectedByPostLean4 = Math.max(0, rawSynthDrafts.length - synthDrafts.length);
+              const rawStagedCount = Number(
                 (synthResult && synthResult.staged_count != null)
                   ? synthResult.staged_count
-                  : synthDrafts.filter((d) => d && (d.staged === true || d.json_path || d.out_path || d.staged_path)).length
+                  : rawSynthDrafts.filter((d) => d && (d.staged === true || d.json_path || d.out_path || d.staged_path)).length
               ) || 0;
+              stagedCount = rejectedByPostLean4 > 0
+                ? Math.max(0, Math.min(rawStagedCount, synthDrafts.length))
+                : rawStagedCount;
+              if (synthResult && typeof synthResult === 'object' && rejectedByPostLean4 > 0) {
+                synthResult.staged_count = stagedCount;
+              }
               qaPassedCount = Number((synthResult && synthResult.qa_passed_count) ?? 0) || 0;
-              if (synthResult && (synthResult.staged_draft_path || synthResult.first_staged_path)) {
+              if (rejectedByPostLean4 === 0 && synthResult && (synthResult.staged_draft_path || synthResult.first_staged_path)) {
                 stagedDraftPath = String(synthResult.staged_draft_path || synthResult.first_staged_path);
               } else {
                 const firstSynth = synthDrafts.find((d) => d && (d.json_path || d.out_path || d.staged_path));
@@ -8546,22 +9165,38 @@ class DirectorDaemon {
               `▶ Starting bb_synthesize_and_stage_drafts (candidates=${candidates.length}, max_drafts=${maxDraftsLabel}, program=${activeProgram}, dryRun=true)...`,
               cycleOptions
             );
+            const drySynthArgs = {
+              findings: candidates,
+              program_handle: activeProgram,
+              repo_path: activeTarget,
+              out_dir: path.join(rfchuntRoot, 'reports', 'hackerone'),
+              max_drafts: effectiveMaxDrafts,
+              create_verification_zip: createVerificationZip,
+              run_sandbox_verification: runSandboxVerification,
+              enforce_lean4_gate: cycleOptions.enforceLean4DraftGate !== false,
+              dry_run: true,
+            };
+            if (activeProgramMeta && Array.isArray(activeProgramMeta.structured_scopes) && activeProgramMeta.structured_scopes.length > 0) {
+              drySynthArgs.structured_scopes = activeProgramMeta.structured_scopes;
+            } else if (stage4SchemaResult && stage4SchemaResult.schema && Array.isArray(stage4SchemaResult.schema.in_scope_assets)) {
+              const mappedDryScopes = stage4SchemaResult.schema.in_scope_assets
+                .filter((a) => a && typeof a === 'object' && a.eligible_for_submission !== false && String(a.asset_identifier || a.asset || a.identifier || '').trim() !== '')
+                .map((a) => ({
+                  asset_identifier: String(a.asset_identifier || a.asset || a.identifier).trim(),
+                  asset_type: String(a.asset_type || a.type || 'URL').trim() || 'URL',
+                  eligible_for_submission: true,
+                }));
+              if (mappedDryScopes.length > 0) {
+                drySynthArgs.structured_scopes = mappedDryScopes;
+              }
+            }
             synthResult = await this._withHeartbeat(
               'qa_and_handoff',
               'bb_synthesize_and_stage_drafts',
               () => bridge.invokeRfcHuntMcpToolAsync(
                 'rfchunt-bugbounty',
                 'bb_synthesize_and_stage_drafts',
-                {
-                  findings: candidates,
-                  program_handle: activeProgram,
-                  repo_path: activeTarget,
-                  out_dir: path.join(rfchuntRoot, 'reports', 'hackerone'),
-                  max_drafts: effectiveMaxDrafts,
-                  create_verification_zip: createVerificationZip,
-                  run_sandbox_verification: runSandboxVerification,
-                  dry_run: true,
-                },
+                drySynthArgs,
                 { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 60000, quietMcpLog: mcpQuiet }
               ).catch((e) => ({ error: e.message || String(e) })),
               cycleOptions
@@ -8750,6 +9385,7 @@ class DirectorDaemon {
             handoff_error: handoffErr,
             ready_md_path: paths.readyMd,
             program_schema_enforced: true,
+            lean4_draft_gates: lean4DraftGateResults,
             programSchemaParsed: summary.programSchemaParsed,
             violatesProgramSchemaRule: summary.violatesProgramSchemaRule,
             targetSyncedToLatestUpstream: summary.targetSyncedToLatestUpstream,
@@ -9012,6 +9648,8 @@ module.exports = {
   PARENT_WATCHDOG_MS,
   MIN_INTERVAL_MINUTES,
   DEFAULT_INTERVAL_MINUTES,
+  DEFAULT_CLEAN_CYCLE_BREATHER_SEC,
+  GMAIL_RL_SYNC_INTERVAL_MINUTES,
   isProcessAlive,
   killChildTree,
   resolveDirectorPaths,
@@ -9033,6 +9671,7 @@ module.exports = {
   DEFAULT_STAGE6_DB_WRITER_TOOLS,
   DEFAULT_STAGE6_TOOL_WEIGHTS,
   formatTrainingTier,
+  runWithDynamicConcurrency,
   runStage6Dag,
   selectToolsForProgramAndSurface,
   normalizeCandidateFinding,
