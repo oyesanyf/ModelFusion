@@ -7957,6 +7957,15 @@ pub fn validate_rfchunt_director_payload(
         }
     }
 
+    if let Some(md) = payload.get("max_drafts").or_else(|| payload.get("maxDrafts")) {
+        if !md.is_null() {
+            let n = md
+                .as_u64()
+                .ok_or_else(|| (400, "Invalid max_drafts: expected non-negative integer".to_string()))?;
+            out.insert("max_drafts".to_string(), serde_json::Value::Number(n.into()));
+        }
+    }
+
     if let Some(mca) = payload.get("max_concurrent_audits").or_else(|| payload.get("maxConcurrentAudits")) {
         if !mca.is_null() {
             let n = mca
@@ -8549,36 +8558,40 @@ pub async fn run_rfchunt_director_action_ex(
             None => true,
         };
         if !director_dry_run && stages_include_qa {
-            let mut facts = modelfusion_core::rfchunt_bridge::DraftGateFactsInput::default();
-            facts.matched_structured_scope = true;
-            facts.eligible_for_submission = true;
-            facts.verification_kind = "runtimeExploit".to_string();
-            facts.claimed_poe_level = 3;
-            facts.claims_proven_runtime = true;
-            facts.has_reproduced_runtime_poc = true;
-            facts.target_synced_to_latest_upstream = synced_ok;
-            facts.program_schema_parsed = schema_parsed_ok;
-            facts.violates_program_schema_rule = schema_violated;
-            facts.is_program_testing_freeze_active = false;
-            match run_rfchunt_draft_gate_verify_action(&facts).await {
-                Ok(verdict) => {
-                    if !verdict.passed {
+            if let Some(raw_facts) = payload.get("draft_gate_facts").filter(|v| v.is_object()) {
+                let facts: modelfusion_core::rfchunt_bridge::DraftGateFactsInput =
+                    serde_json::from_value(raw_facts.clone()).map_err(|e| {
+                        (400, format!("Invalid draft_gate_facts payload: {}", e))
+                    })?;
+                match run_rfchunt_draft_gate_verify_action(&facts).await {
+                    Ok(verdict) => {
+                        if !verdict.passed {
+                            return Err((
+                                409,
+                                format!(
+                                    "Lean 4 DraftQualityGate blocked staging/promotion: {}",
+                                    verdict.reasons.join(", ")
+                                ),
+                            ));
+                        }
+                        director_draft_gate = serde_json::to_value(&verdict).unwrap_or(serde_json::Value::Null);
+                    }
+                    Err((code, err_msg)) => {
                         return Err((
-                            409,
-                            format!(
-                                "Lean 4 DraftQualityGate blocked staging/promotion: {}",
-                                verdict.reasons.join(", ")
-                            ),
+                            if code == 400 { 400 } else { 409 },
+                            format!("Lean 4 DraftQualityGate verification failed closed: {}", err_msg),
                         ));
                     }
-                    director_draft_gate = serde_json::to_value(&verdict).unwrap_or(serde_json::Value::Null);
                 }
-                Err((code, err_msg)) => {
-                    return Err((
-                        if code == 400 { 400 } else { 409 },
-                        format!("Lean 4 DraftQualityGate verification failed closed: {}", err_msg),
-                    ));
-                }
+            } else {
+                director_draft_gate = serde_json::json!({
+                    "enforced_in_stage7": true,
+                    "pre_launch_scope_ok": !schema_violated,
+                    "pre_launch_schema_parsed": schema_parsed_ok,
+                    "pre_launch_synced_ok": synced_ok,
+                    "submission_allowed": false,
+                    "auto_submit_forbidden": true,
+                });
             }
         }
     }
@@ -8673,13 +8686,23 @@ pub async fn run_rfchunt_director_action_ex(
             extra_args.push("--proxy".to_string());
             extra_args.push(prx.to_string());
         }
-        if let Some(iv) = normalized.get("interval_minutes").and_then(|v| v.as_u64()) {
-            extra_args.push("--interval-minutes".to_string());
-            extra_args.push(iv.to_string());
+        let has_explicit_interval = payload
+            .get("interval_minutes")
+            .or_else(|| payload.get("intervalMinutes"))
+            .is_some_and(|v| !v.is_null());
+        if has_explicit_interval {
+            if let Some(iv) = normalized.get("interval_minutes").and_then(|v| v.as_u64()) {
+                extra_args.push("--interval-minutes".to_string());
+                extra_args.push(iv.to_string());
+            }
         }
         if let Some(mc) = normalized.get("max_cycles").and_then(|v| v.as_u64()) {
             extra_args.push("--max-cycles".to_string());
             extra_args.push(mc.to_string());
+        }
+        if let Some(md) = normalized.get("max_drafts").and_then(|v| v.as_u64()) {
+            extra_args.push("--max-drafts".to_string());
+            extra_args.push(md.to_string());
         }
         if let Some(cdp) = normalized.get("cdp_port").and_then(|v| v.as_u64()) {
             extra_args.push("--cdp-port".to_string());
