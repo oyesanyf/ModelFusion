@@ -623,14 +623,37 @@ function resolveDirectorPaths(options = {}) {
 function writeJsonAtomic(filePath, dataObj) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
   const payload = JSON.stringify(dataObj, null, 2) + '\n';
   fs.writeFileSync(tmpPath, payload, 'utf8');
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
+  let renamed = false;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      renamed = true;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (!err || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) {
+        break;
+      }
+    }
+  }
+  if (!renamed) {
+    if (lastErr && ['EPERM', 'EBUSY', 'EACCES'].includes(lastErr.code)) {
+      try {
+        fs.writeFileSync(filePath, payload, 'utf8');
+        try { fs.unlinkSync(tmpPath); } catch (_) {}
+        return;
+      } catch (writeErr) {
+        try { fs.unlinkSync(tmpPath); } catch (_) {}
+        throw writeErr;
+      }
+    }
     try { fs.unlinkSync(tmpPath); } catch (_) {}
-    throw err;
+    throw lastErr;
   }
 }
 
@@ -857,18 +880,152 @@ function parseSwarmJsonFromStdout(stdoutText) {
   const txt = String(stdoutText || '').trim();
   if (!txt) return null;
   try {
-    return JSON.parse(txt);
+    const direct = JSON.parse(txt);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct;
+    }
   } catch (_) {}
+
+  const candidates = [];
+  const n = txt.length;
+  let i = 0;
+  let retries = 0;
+  while (i < n) {
+    if (txt[i] !== '{') {
+      i++;
+      continue;
+    }
+    const startIdx = i;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let matchedEnd = -1;
+    for (let j = startIdx; j < n; j++) {
+      const ch = txt[j];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch === '\\') {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          matchedEnd = j;
+          break;
+        }
+      }
+    }
+    if (matchedEnd !== -1) {
+      const slice = txt.slice(startIdx, matchedEnd + 1);
+      try {
+        const obj = JSON.parse(slice);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          candidates.push({ obj, len: slice.length });
+          i = matchedEnd + 1;
+          continue;
+        }
+      } catch (_) {}
+    }
+    retries++;
+    if (retries > 200) break;
+    i = startIdx + 1;
+  }
+
+  if (candidates.length > 0) {
+    const hasReportKey = (o) => (
+      Object.prototype.hasOwnProperty.call(o, 'findings') ||
+      Object.prototype.hasOwnProperty.call(o, 'clusters') ||
+      Object.prototype.hasOwnProperty.call(o, 'ensemble') ||
+      Object.prototype.hasOwnProperty.call(o, 'acdso_stage2') ||
+      Object.prototype.hasOwnProperty.call(o, 'per_engine')
+    );
+    const prioritized = candidates.filter((c) => hasReportKey(c.obj));
+    if (prioritized.length > 0) {
+      return prioritized[prioritized.length - 1].obj;
+    }
+    let best = candidates[candidates.length - 1];
+    for (const c of candidates) {
+      if (c.len > best.len) best = c;
+    }
+    return best.obj;
+  }
+
   const lines = txt.split(/\r?\n/).reverse();
   for (const line of lines) {
     const t = line.trim();
     if (t.startsWith('{') && t.endsWith('}')) {
       try {
-        return JSON.parse(t);
+        const obj = JSON.parse(t);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
       } catch (_) {}
     }
   }
   return null;
+}
+
+function extractSwarmFindings(parsedJson) {
+  if (!parsedJson || typeof parsedJson !== 'object') return [];
+  if (Array.isArray(parsedJson.findings) && parsedJson.findings.length > 0) {
+    return parsedJson.findings;
+  }
+  const topClusters = Array.isArray(parsedJson.clusters) ? parsedJson.clusters : [];
+  const ensClusters = (parsedJson.ensemble && Array.isArray(parsedJson.ensemble.clusters))
+    ? parsedJson.ensemble.clusters
+    : [];
+  const ensConsensusClusters = (parsedJson.ensemble && Array.isArray(parsedJson.ensemble.consensus_clusters))
+    ? parsedJson.ensemble.consensus_clusters
+    : [];
+  const rawClusters = topClusters.length > 0
+    ? topClusters
+    : (ensClusters.length > 0 ? ensClusters : ensConsensusClusters);
+  if (rawClusters.length > 0) {
+    const normalized = [];
+    for (const c of rawClusters) {
+      if (!c || typeof c !== 'object') continue;
+      const disp = String(c.disposition || '').trim().toUpperCase();
+      if (disp === 'LOW_CONFIDENCE_NOISE') continue;
+      const engList = Array.isArray(c.engines)
+        ? c.engines
+        : (Array.isArray(c.detected_by) ? c.detected_by : []);
+      const confVal = c.confidence !== undefined ? c.confidence : c.ensemble_confidence;
+      normalized.push({
+        id: c.id || c.cluster_id || '',
+        cluster_id: c.cluster_id || c.id || '',
+        title: c.title || c.summary || c.rule_id || 'Ensemble Cluster Finding',
+        file_path: c.file_path || c.file || '',
+        line: c.line || c.line_number || 1,
+        severity: c.severity || 'MEDIUM',
+        cwe: c.cwe || c.cwe_family || '',
+        cwe_family: c.cwe_family || c.cwe || '',
+        confidence: confVal,
+        ensemble_confidence: c.ensemble_confidence !== undefined ? c.ensemble_confidence : confVal,
+        engines: engList,
+        detected_by: engList,
+        disposition: c.disposition || '',
+        summary: c.summary || c.title || '',
+        poc_verified: Boolean(c.poc_verified),
+        poc_transcript: c.poc_transcript || null,
+        rule_id: c.rule_id || c.cluster_id || c.id || '',
+      });
+    }
+    if (normalized.length > 0) return normalized;
+  }
+  const acdsoSel = (parsedJson.acdso_stage2 && Array.isArray(parsedJson.acdso_stage2.selected))
+    ? parsedJson.acdso_stage2.selected
+    : [];
+  if (acdsoSel.length > 0) {
+    return acdsoSel.filter((x) => x && typeof x === 'object');
+  }
+  return [];
 }
 
 const KNOWN_REPO_PROGRAM_ALIASES = Object.freeze({
@@ -3736,6 +3893,20 @@ class DirectorDaemon {
         base.next_tick_at = null;
       }
     }
+    const latestOnDisk = _readJsonFileSafe(this.paths.latestReportPath);
+    if (latestOnDisk) {
+      const latestCyc = Number(latestOnDisk.cycle_number || 0) || 0;
+      const stateRep = base.last_report && typeof base.last_report === 'object' ? base.last_report : null;
+      const stateCyc = stateRep ? (Number(stateRep.cycle_number || 0) || 0) : -1;
+      const latestTs = Date.parse(String(latestOnDisk.finished_at || latestOnDisk.started_at || '')) || 0;
+      const stateTs = stateRep ? (Date.parse(String(stateRep.finished_at || stateRep.started_at || '')) || 0) : -1;
+      if (!stateRep || latestCyc > stateCyc || (latestCyc === stateCyc && latestTs > stateTs)) {
+        base.last_report = _compactReportForState(latestOnDisk);
+        if (latestCyc > Number(base.cycle_number || 0)) {
+          base.cycle_number = latestCyc;
+        }
+      }
+    }
     if (!Array.isArray(base.recently_audited_targets)) {
       base.recently_audited_targets = [];
     }
@@ -3754,7 +3925,13 @@ class DirectorDaemon {
         ? Object.assign({}, this.state, { last_report: _compactReportForState(this.state.last_report) })
         : this.state;
       writeJsonAtomic(this.paths.statePath, stateToPersist);
-    } catch (_) {}
+    } catch (persistErr) {
+      try {
+        if (this.logRouter) {
+          this.logRouter.warn('director', 'state', `Failed to persist director_state.json: ${persistErr && persistErr.message ? persistErr.message : persistErr}`);
+        }
+      } catch (_) {}
+    }
     if (eventType) {
       appendNdjson(this.paths.historyPath, {
         timestamp: new Date().toISOString(),
@@ -4247,6 +4424,20 @@ class DirectorDaemon {
         stateSnap = JSON.parse(fs.readFileSync(this.paths.statePath, 'utf8'));
       } catch (_) {}
     }
+    const latestOnDisk = _readJsonFileSafe(this.paths.latestReportPath);
+    if (latestOnDisk) {
+      const curRep = stateSnap && typeof stateSnap.last_report === 'object' ? stateSnap.last_report : null;
+      const curCyc = curRep ? (Number(curRep.cycle_number || 0) || 0) : -1;
+      const latCyc = Number(latestOnDisk.cycle_number || 0) || 0;
+      const curTs = curRep ? (Date.parse(String(curRep.finished_at || curRep.started_at || '')) || 0) : -1;
+      const latTs = Date.parse(String(latestOnDisk.finished_at || latestOnDisk.started_at || '')) || 0;
+      if (!curRep || latCyc > curCyc || (latCyc === curCyc && latTs > curTs)) {
+        stateSnap = Object.assign({}, stateSnap, {
+          last_report: _compactReportForState(latestOnDisk),
+          cycle_number: Math.max(Number(stateSnap.cycle_number || 0) || 0, latCyc),
+        });
+      }
+    }
     stateSnap = Object.assign({}, stateSnap, {
       submission_allowed: false,
       auto_submit_forbidden: true,
@@ -4664,7 +4855,7 @@ class DirectorDaemon {
         child.stdout.on('data', (c) => {
           if (mirrorStdoutSplitter) mirrorStdoutSplitter.push(c);
           stdout += c;
-          if (stdout.length > 400000) stdout = stdout.slice(-400000);
+          if (stdout.length > 2000000) stdout = stdout.slice(-2000000);
         });
       }
       if (child.stderr) {
@@ -5862,9 +6053,16 @@ class DirectorDaemon {
               return sigRecRes;
             };
 
+            const recentSnapshot = Array.isArray(this.state.recently_audited_targets)
+              ? this.state.recently_audited_targets.map((x) => String(x || '').trim()).filter(Boolean)
+              : [];
+
             const runReplenishTask = async () => {
               const huntOutDir = path.join(rfchuntRoot, 'out', 'autonomous_hunt');
               const repArgs = { out_dir: huntOutDir, max_replenish: 2, dry_run: dryRun };
+              if (recentSnapshot.length > 0) {
+                repArgs.exclude_targets = recentSnapshot;
+              }
               if (liveSignalScore != null) {
                 repArgs.signal_score = liveSignalScore;
               } else if (!liveSignalDropped && !includeVdp) {
@@ -5985,9 +6183,6 @@ class DirectorDaemon {
             let chosenCand = null;
             let poolTotal = 0;
             let bbpCount = 0;
-            const recentSnapshot = Array.isArray(this.state.recently_audited_targets)
-              ? this.state.recently_audited_targets.map((x) => String(x || '').trim()).filter(Boolean)
-              : [];
             let candidatesToTry = [];
             if (!explicitTarget) {
               const repTargets = Array.isArray(replenishRes && replenishRes.replenished_targets)
@@ -6022,6 +6217,7 @@ class DirectorDaemon {
               poolTotal = candidatePool.length;
               bbpCount = candidatePool.filter((c) => c.bountyTier === 'bbp').length;
 
+              const recentLowSet = new Set(recentSnapshot.map((x) => x.toLowerCase()));
               let preferredPool = candidatePool;
               const explicitProgramMatches = activeProgram !== 'generic'
                 ? candidatePool.filter((c) => c.inferredProgram && c.inferredProgram.toLowerCase() === activeProgram.toLowerCase())
@@ -6032,8 +6228,23 @@ class DirectorDaemon {
                 preferredPool = rankTargetCandidatesCashFirst(explicitProgramMatches, ranked, { freshHandles, freshRepoSlugs });
               } else if (candidatePool.length > 0 && !includeVdp && !explicitVdpRequested) {
                 const bbpOnly = candidatePool.filter((c) => c.bountyTier === 'bbp');
-                if (bbpOnly.length > 0) {
+                const unauditedBbp = bbpOnly.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
+                if (unauditedBbp.length > 0) {
                   preferredPool = rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs });
+                } else if (bbpOnly.length > 0) {
+                  const unauditedNonVdp = candidatePool.filter(
+                    (c) => c.bountyTier !== 'vdp' && c.bountyTier !== 'bbp' && !recentLowSet.has(c.basename.toLowerCase())
+                  );
+                  const unauditedAll = candidatePool.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
+                  if (unauditedNonVdp.length > 0) {
+                    preferredPool = rankTargetCandidatesCashFirst(unauditedNonVdp, ranked, { freshHandles, freshRepoSlugs })
+                      .concat(rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs }));
+                  } else if (unauditedAll.length > 0) {
+                    preferredPool = rankTargetCandidatesCashFirst(unauditedAll, ranked, { freshHandles, freshRepoSlugs })
+                      .concat(rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs }));
+                  } else {
+                    preferredPool = rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs });
+                  }
                 } else {
                   const nonVdp = candidatePool.filter((c) => c.bountyTier !== 'vdp');
                   const baseNonVdp = nonVdp.length > 0 ? nonVdp : candidatePool;
@@ -6047,7 +6258,6 @@ class DirectorDaemon {
                 });
               }
 
-              const recentLowSet = new Set(recentSnapshot.map((x) => x.toLowerCase()));
               const unauditedCands = preferredPool.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
               const auditedCands = preferredPool.filter((c) => recentLowSet.has(c.basename.toLowerCase()));
               const lastLow = recentSnapshot.length > 0 ? recentSnapshot[recentSnapshot.length - 1].toLowerCase() : '';
@@ -6059,11 +6269,12 @@ class DirectorDaemon {
               if (preferredPool.length > 1 && unauditedCands.length === 0 && auditedCands.length > 1 && auditedCands[0].basename.toLowerCase() === lastLow) {
                 auditedCands.push(auditedCands.shift());
               }
-              let orderedCands = unauditedCands.concat(auditedCands);
+              let orderedCands;
               if (!includeVdp && !explicitVdpRequested) {
-                const nonVdpCands = orderedCands.filter((c) => c.bountyTier !== 'vdp');
-                const vdpCands = orderedCands.filter((c) => c.bountyTier === 'vdp');
-                orderedCands = nonVdpCands.concat(vdpCands);
+                const sortNonVdpFirst = (arr) => arr.filter((c) => c.bountyTier !== 'vdp').concat(arr.filter((c) => c.bountyTier === 'vdp'));
+                orderedCands = sortNonVdpFirst(unauditedCands).concat(sortNonVdpFirst(auditedCands));
+              } else {
+                orderedCands = unauditedCands.concat(auditedCands);
               }
               candidatesToTry = orderedCands.slice(0, 6);
             }
@@ -6272,16 +6483,18 @@ class DirectorDaemon {
                       return { error: apiErr.message || String(apiErr) };
                     }
                   };
-                  const [pInfo, pExcl, pPolicy, pHack] = await Promise.all([
+                  const [pInfo, pScope, pExcl, pPolicy, pHack] = await Promise.all([
                     safeProgApi({ action: 'program_info', program_handle: candProg }),
+                    safeProgApi({ action: 'program_scope', program_handle: candProg }),
                     safeProgApi({ action: 'scope_exclusions', program_handle: candProg }),
                     safeProgApi({ action: 'policy_versions', program_handle: candProg, limit: 3 }),
                     safeProgApi({ action: 'hacktivity', query: `program:${candProg}`, sort: '-disclosed_at', limit: 5 }),
                   ]);
-                  cached = { pInfo, pExcl, pPolicy, pHack };
+                  cached = { pInfo, pScope, pExcl, pPolicy, pHack };
                   h1ApiCache.set(cacheKey, cached);
                 }
                 h1ProgInfo = cached.pInfo;
+                const h1ProgScope = cached.pScope;
                 h1ScopeExcl = cached.pExcl;
                 h1PolicyVers = cached.pPolicy;
                 h1Hacktivity = cached.pHack;
@@ -6312,9 +6525,15 @@ class DirectorDaemon {
                   pAttrs.structured_scopes ||
                   (pData && pData.relationships && pData.relationships.structured_scopes && pData.relationships.structured_scopes.data) ||
                   (h1ProgInfo && h1ProgInfo.relationships && h1ProgInfo.relationships.structured_scopes && h1ProgInfo.relationships.structured_scopes.data) ||
-                  candProgMeta.structured_scopes ||
                   [];
-                candProgMeta.structured_scopes = Array.isArray(rawScopes) ? rawScopes : [];
+                const scopeApiRaw =
+                  (h1ProgScope && Array.isArray(h1ProgScope.structured_scopes) && h1ProgScope.structured_scopes) ||
+                  (h1ProgScope && Array.isArray(h1ProgScope.scopes) && h1ProgScope.scopes) ||
+                  (h1ProgScope && Array.isArray(h1ProgScope.data) && h1ProgScope.data) ||
+                  [];
+                candProgMeta.structured_scopes = (Array.isArray(rawScopes) && rawScopes.length > 0)
+                  ? rawScopes
+                  : (scopeApiRaw.length > 0 ? scopeApiRaw : (Array.isArray(candProgMeta.structured_scopes) ? candProgMeta.structured_scopes : []));
 
                 const exclItems = (h1ScopeExcl && (h1ScopeExcl.exclusions || h1ScopeExcl.scope_exclusions || h1ScopeExcl.excluded_categories || h1ScopeExcl.items || h1ScopeExcl.data)) || [];
                 candScopeExclusions = Array.isArray(exclItems) ? exclItems : [];
@@ -6437,11 +6656,20 @@ class DirectorDaemon {
                 textUrls.filter((u) => /(?:bounty|criteria|ineligible|scope|policy|rules|security)/i.test(u)).slice(0, 5).forEach(addExtUrl);
 
                 const preBuilt = preBuiltSchemas.get(candProg.toLowerCase());
+                const pbSchema = (preBuilt && preBuilt.schema && typeof preBuilt.schema === 'object') ? preBuilt.schema : null;
+                const pbInAssets = (pbSchema && Array.isArray(pbSchema.in_scope_assets)) ? pbSchema.in_scope_assets : [];
+                const pbExclusions = (pbSchema && Array.isArray(pbSchema.scope_exclusions)) ? pbSchema.scope_exclusions : [];
+                const pbPolicyExcerpt = pbSchema ? String(pbSchema.raw_policy_excerpt || pbSchema.policy_text || '').trim() : '';
+                const pbHasBountyTrue = pbInAssets.some((a) => a && a.eligible_for_bounty === true);
+                const apiHasBountyTrue = candProgMeta.structured_scopes.some(
+                  (s) => s && (s.eligible_for_bounty === true || (s.attributes && s.attributes.eligible_for_bounty === true))
+                );
                 const needsApiEnrich = Boolean(
                   preBuilt && preBuilt.ok && (
-                    (candProgMeta.structured_scopes.length > 0 && !preBuilt.inputHasScopes) ||
-                    (candScopeExclusions.length > 0 && !preBuilt.inputHasExclusions) ||
-                    (Boolean(String(candProgMeta.policy_text || '').trim()) && !preBuilt.inputHasPolicyText)
+                    (candProgMeta.structured_scopes.length > 0 && pbInAssets.length === 0 && !preBuilt.inputHasScopes) ||
+                    (apiHasBountyTrue && !pbHasBountyTrue) ||
+                    (candScopeExclusions.length > 0 && pbExclusions.length === 0 && !preBuilt.inputHasExclusions) ||
+                    (Boolean(String(candProgMeta.policy_text || '').trim()) && !pbPolicyExcerpt && !preBuilt.inputHasPolicyText)
                   )
                 );
                 if (preBuilt && preBuilt.ok && !needsApiEnrich) {
@@ -7515,7 +7743,7 @@ class DirectorDaemon {
           const isCpuOnlyHost = cpuCountS6 <= 8 && !hasDedicatedGpuS6;
           const forceLlm = Boolean(cycleOptions.forceLlm);
           const initialEmbedded = cycleOptions.embedded !== undefined ? Boolean(cycleOptions.embedded) : isCpuOnlyHost;
-          const initialNoLlm = cycleOptions.noLlm !== undefined ? Boolean(cycleOptions.noLlm) : (isCpuOnlyHost && !forceLlm);
+          const initialNoLlm = cycleOptions.noLlm !== undefined ? Boolean(cycleOptions.noLlm) : (!forceLlm && !hasDedicatedGpuS6);
 
           const swarmDisabledSet = new Set();
           for (const runRec of stage6ToolRuns) {
@@ -7704,9 +7932,7 @@ class DirectorDaemon {
             rateLimitedOrTransient = true;
           }
 
-          const swarmFindings = (!swarmErrMsg && parsedJson && Array.isArray(parsedJson.findings))
-            ? parsedJson.findings
-            : [];
+          const swarmFindings = !swarmErrMsg ? extractSwarmFindings(parsedJson) : [];
           if (!swarmErrMsg) {
             this._logVerbose(
               'ensemble_audit',
@@ -8217,11 +8443,32 @@ class DirectorDaemon {
                 const rawCandFile = String(cand.file_path || cand.file || cand.path || '').trim();
                 const normFile = rawCandFile ? rawCandFile.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase() : '';
                 const candLineNum = Number(cand.line || cand.line_number || cand.start_line || 0) || 0;
-                const normRule = String(
-                  cand.rule_id || cand.source_rule_id || cand.rule || cand.check_id ||
-                  cand.category || cand.cwe || cand.weakness_cwe || cand.title || ''
+                const rawTitleS7 = String(cand.title || cand.name || '').trim();
+                const bracketPrefixM = rawTitleS7.match(/^\[([A-Z0-9_:-]+)\]/i);
+                const rawCweS7 = String(cand.cwe || cand.cwe_id || cand.weakness_cwe || '').trim().toUpperCase();
+                const cweMatchS7 = rawCweS7.match(/CWE-\d+/i);
+                const normCweS7 = cweMatchS7 ? cweMatchS7[0].toUpperCase() : '';
+                const rawRuleS7 = String(
+                  cand.rule_id || cand.source_rule_id || cand.rule || cand.check_id || cand.category || ''
                 ).trim().toLowerCase();
-                const sinkKey = (normFile && candLineNum > 0) ? `${normFile}|${candLineNum}|${normRule}` : '';
+                const rulePrefixS7 = rawRuleS7
+                  .replace(/(?:[-_:#]\d+|[-_][a-f0-9]{6,}|\[.*\])$/i, '')
+                  .split('.')[0];
+                let sinkCategory = '';
+                if (bracketPrefixM && /taint/i.test(bracketPrefixM[1])) {
+                  sinkCategory = `taint:${bracketPrefixM[1].toLowerCase()}`;
+                } else if (/taint/i.test(rawRuleS7) || /taint/i.test(String(cand.category || ''))) {
+                  sinkCategory = `taint:${normCweS7 || rulePrefixS7 || 'taint'}`;
+                } else if (normCweS7) {
+                  sinkCategory = `cwe:${normCweS7}`;
+                } else if (bracketPrefixM) {
+                  sinkCategory = `tag:${bracketPrefixM[1].toLowerCase()}`;
+                } else if (rulePrefixS7) {
+                  sinkCategory = `rule:${rulePrefixS7}`;
+                } else {
+                  sinkCategory = rawTitleS7.toLowerCase().slice(0, 48);
+                }
+                const sinkKey = (normFile && candLineNum > 0) ? `${normFile}|${candLineNum}|${sinkCategory}` : '';
                 if (sinkKey && sinkGroupByKey.has(sinkKey)) {
                   sinkGroupByKey.get(sinkKey).duplicates.push(cand);
                   preStagingVerification.sink_cache_hits++;
@@ -9706,5 +9953,7 @@ module.exports = {
   isProgramTestingFreezeActive,
   verifyTargetFreshnessAndLatestUpstream,
   parseCliArgs,
+  parseSwarmJsonFromStdout,
+  extractSwarmFindings,
   DirectorDaemon,
 };

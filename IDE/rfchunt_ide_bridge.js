@@ -2533,7 +2533,7 @@ function spawnAsyncProcess(exe, argv, cwd, env, timeoutMs = 0, logChannel = null
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk) => {
         stdout += chunk;
-        if (stdout.length > 200000) stdout = stdout.slice(-200000);
+        if (stdout.length > 2000000) stdout = stdout.slice(-2000000);
       });
     }
     if (child.stderr) {
@@ -3080,8 +3080,30 @@ function runBridgeCliJsonAsync(subcommand, payloadObj = {}, options = {}) {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv,
     });
+    const quietStdoutLog = options.quietStdoutLog !== undefined ? Boolean(options.quietStdoutLog) : true;
     const router = options.logChannel ? getBridgeLogRouter() : null;
-    const detachLogs = router ? router.attachChildProcess(options.logChannel, child, options.logLabel || subcommand) : null;
+    let detachLogs = null;
+    if (router) {
+      if (!quietStdoutLog) {
+        detachLogs = router.attachChildProcess(options.logChannel, child, options.logLabel || subcommand);
+      } else {
+        const compLabel = String(options.logLabel || subcommand);
+        const stderrSplitter = new StreamLineSplitter((line) => {
+          const lvl = /\b(?:traceback|exception|fatal|error)\b/i.test(line) ? 'ERROR' : 'WARN';
+          router.log(options.logChannel, lvl, compLabel, line);
+        });
+        const onStderrLine = (chunk) => stderrSplitter.push(chunk);
+        if (child.stderr) {
+          child.stderr.on('data', onStderrLine);
+        }
+        detachLogs = () => {
+          try {
+            if (child.stderr) child.stderr.removeListener('data', onStderrLine);
+            stderrSplitter.flush();
+          } catch (_) {}
+        };
+      }
+    }
 
     let stdout = '';
     let stderr = '';
@@ -3134,6 +3156,30 @@ function runBridgeCliJsonAsync(subcommand, payloadObj = {}, options = {}) {
       if (!parsed) {
         reject(new Error(`rfchunt_bridge_cli.py '${subcommand}' returned invalid JSON: ${stdout.slice(0, 300)}`));
         return;
+      }
+      if (router && quietStdoutLog) {
+        const compLabel = String(options.logLabel || subcommand);
+        const hVal = parsed.program_handle
+          || (parsed.schema && parsed.schema.program_handle)
+          || (parsed.check && parsed.check.program_handle)
+          || (payloadObj && payloadObj.program_handle)
+          || '';
+        const shaVal = String(
+          parsed.schema_sha256
+          || (parsed.schema && parsed.schema.schema_sha256)
+          || (parsed.check && parsed.check.schema_sha256)
+          || ''
+        ).slice(0, 12);
+        let summaryMsg;
+        if (subcommand === 'program-schema-build') {
+          summaryMsg = `[program-schema-build] handle=${hVal || '?'} ok=${!parsed.error} sha=${shaVal || 'n/a'}`;
+        } else if (subcommand === 'program-schema-evaluate') {
+          const chk = (parsed.check && typeof parsed.check === 'object') ? parsed.check : parsed;
+          summaryMsg = `[program-schema-evaluate] handle=${hVal || '?'} allowed=${Boolean(chk.allowed)} status=${chk.status || parsed.status || 'ok'}`;
+        } else {
+          summaryMsg = `[${subcommand}] status=${parsed.status || (parsed.passed !== undefined ? `passed=${parsed.passed}` : 'ok')}`;
+        }
+        router.info(options.logChannel, compLabel, summaryMsg);
       }
       resolve(parsed);
     });
@@ -5147,6 +5193,19 @@ async function controlDirectorDaemonAsync(action, options = {}) {
   return daemon.handleControlAction(action, options);
 }
 
+function _pickNewerDirectorReport(stateReport, latestReport) {
+  const a = (stateReport && typeof stateReport === 'object') ? stateReport : null;
+  const b = (latestReport && typeof latestReport === 'object') ? latestReport : null;
+  if (!a) return b;
+  if (!b) return a;
+  const aCyc = Number(a.cycle_number || 0) || 0;
+  const bCyc = Number(b.cycle_number || 0) || 0;
+  if (bCyc !== aCyc) return bCyc > aCyc ? b : a;
+  const aTs = Date.parse(String(a.finished_at || a.started_at || '')) || 0;
+  const bTs = Date.parse(String(b.finished_at || b.started_at || '')) || 0;
+  return bTs >= aTs ? b : a;
+}
+
 function getDirectorStatus(options = {}) {
   const paths = getHunt247StatePaths(options.rfchuntRoot);
   const statePath = path.join(paths.logDir, 'director_state.json');
@@ -5164,26 +5223,30 @@ function getDirectorStatus(options = {}) {
     } catch (_) {}
   }
 
+  const newerReport = _pickNewerDirectorReport(stateObj && stateObj.last_report, report);
   const combined = Object.assign(
     {
-      loop_state: report ? (report.loop_state || report.status || 'idle') : 'idle',
+      loop_state: newerReport ? (newerReport.loop_state || newerReport.status || 'idle') : 'idle',
       submission_allowed: false,
       auto_submit_forbidden: true,
     },
     stateObj || {},
-    report && (!stateObj || !stateObj.last_report) ? { last_report: report } : {}
+    newerReport ? { last_report: newerReport } : {}
   );
+  if (newerReport && Number(newerReport.cycle_number || 0) > Number(combined.cycle_number || 0)) {
+    combined.cycle_number = newerReport.cycle_number;
+  }
   combined.submission_allowed = false;
   combined.auto_submit_forbidden = true;
 
   const markdown = formatCompactDirectorChatMarkdown(combined);
   return {
-    status: combined.loop_state || (report ? report.status : 'idle'),
-    has_report: Boolean(report || (stateObj && stateObj.last_report)),
+    status: combined.loop_state || (newerReport ? newerReport.status : 'idle'),
+    has_report: Boolean(newerReport),
     report_path: reportPath,
     state_path: statePath,
     state: combined,
-    report: report || (stateObj && stateObj.last_report) || null,
+    report: newerReport || null,
     submission_allowed: false,
     auto_submit_forbidden: true,
     markdown,
