@@ -3367,7 +3367,15 @@ async function main() {
         name: 'copilot-chat',
         contributes: {
           chatParticipants: [
-            { id: 'github.copilot.editsAgent', name: 'agent', commands: [] },
+            {
+              id: 'github.copilot.editsAgent',
+              name: 'agent',
+              commands: [
+                { name: 'computer-use', description: 'Computer Use' },
+                { name: 'save-portal-drafts', description: 'Legacy duplicate' },
+                { name: 'rfchunt', description: 'Legacy duplicate' },
+              ],
+            },
             { id: 'hugos.rfchunt', name: 'rfchunt', commands: [] },
             { id: 'hugos.hackerone', name: 'hackerone', commands: [] },
             { id: 'hugos.director', name: 'director', commands: [] },
@@ -3422,6 +3430,9 @@ print(json.dumps({
     'has_bridge_call': 'runSavePortalDraftsAsync' in upgraded,
     'has_save_cmd': 'save-portal-drafts' in upgraded,
     'has_sync_cmd': 'sync-drafts' in upgraded,
+    'has_code_participant': 'createChatParticipant("hugos.code"' in upgraded,
+    'has_history': 'conversationHistory: _context' in upgraded,
+    'has_no_auto_launch': '--no-auto-launch' in upgraded,
     'same_after_second': upgraded == upgraded_2,
 }))
 `;
@@ -3436,16 +3447,24 @@ print(json.dumps({
       const out = JSON.parse(runRes.stdout.trim());
       assert.strictEqual(out.changed_pkg_1, true);
       assert.strictEqual(out.changed_pkg_2, false, 'patch_copilot_package_json must be idempotent on second call');
-      assert.ok(out.by_id['hugos.hackerone'].includes('save-portal-drafts'), 'hugos.hackerone has /save-portal-drafts');
-      assert.ok(out.by_id['hugos.director'].includes('sync-drafts'), 'hugos.director has /sync-drafts');
-      assert.ok(out.by_id['github.copilot.editsAgent'].includes('save-portal-drafts'), '@agent has /save-portal-drafts');
-      assert.ok(out.by_id['github.copilot.editsAgent'].includes('sync-drafts'), '@agent has /sync-drafts');
+      assert.deepStrictEqual(out.by_id['hugos.code'], ['fusion', 'evolve', 'fix', 'test', 'review']);
+      assert.deepStrictEqual(out.by_id['hugos.director'], ['start', 'run', 'pause', 'resume', 'stop', 'status', 'plan', 'sync-drafts', 'scope', 'raptor', 'formal']);
+      assert.deepStrictEqual(out.by_id['hugos.help'], ['all', 'code', 'director', 'agent', 'cli', 'shortcuts']);
+      assert.strictEqual(out.by_id['hugos.rfchunt'], undefined, 'Legacy hugos.rfchunt pruned from package.json');
+      assert.strictEqual(out.by_id['hugos.hackerone'], undefined, 'Legacy hugos.hackerone pruned from package.json');
+      assert.strictEqual(out.by_id['hugos.hunt247'], undefined, 'Legacy hugos.hunt247 pruned from package.json');
+      assert.strictEqual(out.by_id['hugos.raptor'], undefined, 'Legacy hugos.raptor pruned from package.json');
+      assert.strictEqual(out.by_id['hugos.formal'], undefined, 'Legacy hugos.formal pruned from package.json');
+      assert.deepStrictEqual(out.by_id['github.copilot.editsAgent'], ['computer-use'], '@agent must have legacy duplicate slash commands pruned');
       assert.strictEqual(out.ch1, true, 'Legacy already-patched extension.js must upgrade');
       assert.strictEqual(out.ch2, false, 'Upgraded extension.js must be idempotent on second run');
       assert.strictEqual(out.syntax_ok, true, 'Upgraded extension.js passes node --check');
       assert.strictEqual(out.has_bridge_call, true);
       assert.strictEqual(out.has_save_cmd, true);
       assert.strictEqual(out.has_sync_cmd, true);
+      assert.strictEqual(out.has_code_participant, true);
+      assert.strictEqual(out.has_history, true);
+      assert.strictEqual(out.has_no_auto_launch, true);
       assert.strictEqual(out.same_after_second, true);
     } finally {
       removeDirSafe(tmpDir);
@@ -5492,18 +5511,23 @@ print(json.dumps({
     assert.strictEqual(bbRun.tool, 'bb_multi_prover_verify');
     assert.strictEqual(formalCalls[1].srv, 'rfchunt-bugbounty');
 
-    // Verify package.json & extension.js registration for hugos.formal
+    // Verify standardized 4-agent package.json & extension.js registration (routing /formal through @director + silent legacy hugos.formal)
     const pkgPath = path.join(REPO_ROOT, 'IDE', 'VSCode-win32-x64', 'resources', 'app', 'extensions', 'copilot', 'package.json');
     const pkgJson = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
     const participants = pkgJson.contributes.chatParticipants;
-    const formalPart = participants.find((p) => p.id === 'hugos.formal' && p.name === 'formal');
-    assert.ok(formalPart, 'package.json must register hugos.formal chatParticipant');
-    assert.deepStrictEqual(formalPart.commands.map((c) => c.name), [...bridge.FORMAL_PROVER_COMMANDS]);
+    const dirPart = participants.find((p) => p.id === 'hugos.director' && p.name === 'director');
+    assert.ok(dirPart && dirPart.commands.some((c) => c.name === 'formal'), 'package.json hugos.director must expose /formal');
+    assert.ok(dirPart && dirPart.commands.some((c) => c.name === 'raptor'), 'package.json hugos.director must expose /raptor');
+    assert.ok(dirPart && dirPart.commands.some((c) => c.name === 'scope'), 'package.json hugos.director must expose /scope');
+    assert.ok(dirPart && dirPart.commands.some((c) => c.name === 'sync-drafts'), 'package.json hugos.director must expose /sync-drafts');
+    const codePart = participants.find((p) => p.id === 'hugos.code' && p.name === 'code');
+    assert.ok(codePart && codePart.commands.some((c) => c.name === 'fusion'), 'package.json must register hugos.code');
     const helpPart = participants.find((p) => p.id === 'hugos.help');
-    assert.ok(helpPart && helpPart.commands.some((c) => c.name === 'formal'), 'hugos.help must include /formal');
+    assert.ok(helpPart && helpPart.commands.some((c) => c.name === 'code'), 'hugos.help must include /code');
 
     const extSrc = fs.readFileSync(path.join(REPO_ROOT, 'IDE', 'vscode', 'extensions', 'copilot', 'dist', 'extension.js'), 'utf8');
-    assert.ok(extSrc.includes('createChatParticipant("hugos.formal", _makeRfHandler("formal"))'), 'extension.js must register hugos.formal');
+    assert.ok(extSrc.includes('createChatParticipant("hugos.formal", _makeRfHandler("formal"))'), 'extension.js must keep silent hugos.formal compatibility');
+    assert.ok(extSrc.includes('dirSub === "formal"'), 'extension.js must route @director /formal');
     assert.ok(extSrc.includes('runFormalChatCommandAsync'), 'extension.js must dispatch to runFormalChatCommandAsync');
 
     // Verify director_orchestrator.js catalog, Stage 1/6/7 wiring & CPU model env override

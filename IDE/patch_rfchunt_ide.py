@@ -199,17 +199,24 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
     `hugos.director`, `hugos.help`) right after `registerMcpServerDefinitionProvider("modelfusion", provider);`.
     """
     if (
-        'createChatParticipant("hugos.rfchunt"' in content
-        and 'createChatParticipant("hugos.hackerone"' in content
-        and 'createChatParticipant("hugos.hunt247"' in content
+        'createChatParticipant("hugos.code"' in content
         and 'createChatParticipant("hugos.director"' in content
-        and 'createChatParticipant("hugos.raptor"' in content
-        and 'createChatParticipant("hugos.formal"' in content
         and 'createChatParticipant("hugos.help"' in content
+        and 'createChatParticipant("hugos.formal"' in content
+        and 'followupProvider' in content
+        and 'command: "evolve"' in content
         and 'runFormalChatCommandAsync' in content
         and 'runCyberStrikeAuditAsync' in content
         and 'runLeanGateVerifyAsync' in content
         and 'runMultiTurnCodingLoop' in content
+        and 'conversationHistory: _context' in content
+        and 'useFusion:' in content
+        and '--no-auto-launch' in content
+        and 'writeFiles:' in content
+        and 'dirSub === "scope"' in content
+        and 'dirSub === "raptor"' in content
+        and 'dirSub === "formal"' in content
+        and '_evolveModeCode' in content
         and 'leangateEvalM' in content
         and 'monorepoDiffFirst' in content
         and 'monorepoFullTreeFallback' in content
@@ -364,7 +371,126 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const firstTok = (prompt.split(/\\s+/)[0] || \"\").toLowerCase().replace(/^\\//, \"\");\n"
         f"                  const rawSub = participantRole === \"director\" ? (cmd || firstTok) : firstTok;\n"
         f"                  const isStatusQuery = !cmd && (!prompt.trim() || /\\b(?:what|doing|status|progress|happening|running|state|update)\\b/i.test(prompt));\n"
-        f"                  const dirSub = [\"run\", \"start\", \"pause\", \"resume\", \"stop\", \"plan\", \"status\"].includes(rawSub) ? rawSub : (isStatusQuery ? \"status\" : \"run\");\n"
+        f"                  const dirKnown = [\"run\", \"start\", \"pause\", \"resume\", \"stop\", \"plan\", \"status\", \"scope\", \"inspect-scope\", \"scope-schema\", \"sync-drafts\", \"save-portal-drafts\", \"raptor\", \"formal\", \"ensemble\", \"rfchunt-all\", \"rfchunt-ensemble\", \"ensemble-audit\", \"leangate\", \"cyberstrike\", \"autoprovision\", \"api\", \"package-poc\", \"poc\", \"vision\", \"gmail\"];\n"
+        f"                  const dirSub = dirKnown.includes(rawSub) ? rawSub : (isStatusQuery ? \"status\" : \"run\");\n"
+        f"                  if (dirSub === \"scope\" || dirSub === \"inspect-scope\" || dirSub === \"scope-schema\") {{\n"
+        f"                    const _scopePrompt = (cmd === dirSub ? prompt : prompt.replace(/^\\/?(?:scope|inspect-scope|scope-schema)\\b\\s*/i, \"\")).trim();\n"
+        f"                    stream.progress(\"Parsing & inspecting ProgramScopeSchema (policy_scopes, conditional chains, deprecated assets, freeze status)...\");\n"
+        f"                    const res = await _bridge.runInspectScopeSchemaCommandAsync({{ command: \"inspect-scope\", prompt: _scopePrompt, goal: _scopePrompt || prompt }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"scope\", status: res.status, schema_sha256: res.schema_sha256 || \"\" }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"sync-drafts\" || dirSub === \"save-portal-drafts\") {{\n"
+        f"                    stream.progress(\"Syncing verified drafts & API intents to HackerOne More -> Draft (Draft-Only HITL)...\");\n"
+        f"                    const res = await _bridge.runSavePortalDraftsAsync({{ prompt, goal: prompt }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"sync-drafts\", status: res.status, saved_count: res.saved_count || 0, auto_submitted: false }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"raptor\") {{\n"
+        f"                    const _wsFoldersR = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                    const _defaultTargetR = (_wsFoldersR[0] && _wsFoldersR[0].uri && _wsFoldersR[0].uri.fsPath) || \"\";\n"
+        f"                    const _rfRootR = typeof _bridge.resolveRfcHuntRoot === \"function\" ? _bridge.resolveRfcHuntRoot() : undefined;\n"
+        f"                    const _rfPyR = typeof _bridge.resolvePythonExecutable === \"function\" && _rfRootR ? _bridge.resolvePythonExecutable(_rfRootR) : undefined;\n"
+        f"                    const _rRest = (cmd === \"raptor\" ? prompt : prompt.replace(/^\\/?raptor\\b\\s*/i, \"\")).trim();\n"
+        f"                    const _rToks = _rRest ? _rRest.split(/\\s+/) : [];\n"
+        f"                    const _rCand = (_rToks[0] || \"\").toLowerCase().replace(/^\\//, \"\");\n"
+        f"                    const _rKnown = [\"url\", \"folder\", \"host\", \"scan\", \"all\", \"agentic\", \"codeql\", \"sca\", \"crypto\", \"openant\", \"analyze\", \"binary\", \"describe\", \"doctor\", \"status\", \"findings\"];\n"
+        f"                    const _rSub = _rKnown.includes(_rCand) ? _rCand : \"\";\n"
+        f"                    const _rArgs = _rSub ? _rToks.slice(1).join(\" \") : _rRest;\n"
+        f"                    stream.progress(_rSub ? `Running RAPTOR /${{_rSub}}...` : \"Running RAPTOR security audit...\");\n"
+        f"                    const res = await _bridge.runRaptorChatCommandAsync(_rSub, _rArgs, {{\n"
+        f"                      workspaceFolder: _defaultTargetR,\n"
+        f"                      rfchuntRoot: _rfRootR,\n"
+        f"                      pythonExecutable: _rfPyR,\n"
+        f"                      packageJsonPath: _pathRf.resolve(__dirname, \"..\", \"package.json\"),\n"
+        f"                    }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"raptor\", status: res.status || \"ok\", tool: res.tool || null }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"formal\") {{\n"
+        f"                    const _wsFoldersF = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                    const _defaultTargetF = (_wsFoldersF[0] && _wsFoldersF[0].uri && _wsFoldersF[0].uri.fsPath) || \"\";\n"
+        f"                    const _rfRootF = typeof _bridge.resolveRfcHuntRoot === \"function\" ? _bridge.resolveRfcHuntRoot() : undefined;\n"
+        f"                    const _rfPyF = typeof _bridge.resolvePythonExecutable === \"function\" && _rfRootF ? _bridge.resolvePythonExecutable(_rfRootF) : undefined;\n"
+        f"                    const _fRest = (cmd === \"formal\" ? prompt : prompt.replace(/^\\/?formal\\b\\s*/i, \"\")).trim();\n"
+        f"                    const _fToks = _fRest ? _fRest.split(/\\s+/) : [];\n"
+        f"                    const _fCand = (_fToks[0] || \"\").toLowerCase().replace(/^\\//, \"\");\n"
+        f"                    const _fKnown = [\"validate\", \"provision\", \"status\", \"lean4\", \"rocq\", \"isabelle\", \"fstar\", \"dafny\", \"verus\", \"kani\", \"aeneas\", \"all\", \"diff-fuzz\", \"signal-shield\", \"help\"];\n"
+        f"                    const _fSub = _fKnown.includes(_fCand) ? _fCand : (_fRest ? \"validate\" : \"status\");\n"
+        f"                    const _fArgs = _fKnown.includes(_fCand) ? _fToks.slice(1).join(\" \") : _fRest;\n"
+        f"                    stream.progress(`Running Formal Verification /${{_fSub}}...`);\n"
+        f"                    const res = await _bridge.runFormalChatCommandAsync(_fSub, _fArgs, {{\n"
+        f"                      workspaceFolder: _defaultTargetF,\n"
+        f"                      rfchuntRoot: _rfRootF,\n"
+        f"                      pythonExecutable: _rfPyF,\n"
+        f"                      packageJsonPath: _pathRf.resolve(__dirname, \"..\", \"package.json\"),\n"
+        f"                    }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"formal\", status: res.status || \"ok\", tool: res.tool || null, proverId: res.proverId || null }} }};\n"
+        f"                  }}\n"
+        f"                  if ([\"ensemble\", \"rfchunt-all\", \"rfchunt-ensemble\", \"ensemble-audit\"].includes(dirSub)) {{\n"
+        f"                    if (_logRouter) _logRouter.showChannel(\"rfchunt\", true);\n"
+        f"                    const _wsFoldersE = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                    const _defaultTargetE = (_wsFoldersE[0] && _wsFoldersE[0].uri && _wsFoldersE[0].uri.fsPath) || process.cwd();\n"
+        f"                    const _ePrompt = (cmd === dirSub ? prompt : prompt.replace(/^\\/?(?:ensemble|rfchunt-all|rfchunt-ensemble|ensemble-audit)\\b\\s*/i, \"\")).trim();\n"
+        f"                    const _eCleaned = _ePrompt.replace(/--(?:proxy|program|output-dir|cyberstrike-mode|cyberstrike-url|cyberstrike-token)(?:=|\\s+)[^\\s]+/gi, \"\").replace(/--(?:all|ensemble|dry-run|embedded|no-llm|stride|authorized|cyberstrike-ai|enable-cyberstrike-ai|no-cyberstrike-ai|leangate-path-accuracy|no-leangate-path-accuracy)\\b/gi, \"\").trim();\n"
+        f"                    const _eTarget = _eCleaned.split(/\\s+/).find((t) => t && !t.startsWith(\"-\")) || _defaultTargetE;\n"
+        f"                    stream.progress(`Running RFCHunt --all --ensemble --proxy on ${{_eTarget}}...`);\n"
+        f"                    const res = await _bridge.runRfcHuntAllEnsembleProxyAsync({{\n"
+        f"                      target: _eTarget,\n"
+        f"                      dryRun: /--dry-run\\b/i.test(_ePrompt),\n"
+        f"                      authorized: /--authorized\\b/i.test(_ePrompt),\n"
+        f"                    }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"ensemble\", status: res.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"leangate\") {{\n"
+        f"                    const stepsM = prompt.match(/--steps(?:=|\\s+)([^\\s]+)/i) || prompt.match(/\\bpath\\s+([^\\s]+)/i);\n"
+        f"                    const leangateEvalM = prompt.match(/(?:--eval(?:=|\\s+)|\\b(?:eval|evaluate)\\s+)(\\{{[\\s\\S]*\\}})\\s*$/i);\n"
+        f"                    const lgAction = leangateEvalM ? \"evaluate\" : (stepsM ? \"path\" : \"verify\");\n"
+        f"                    const lgInput = leangateEvalM ? JSON.parse(leangateEvalM[1]) : undefined;\n"
+        f"                    const res = await _bridge.runLeanGateVerifyAsync({{ action: lgAction, steps: stepsM ? stepsM[1] : undefined, input: lgInput }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"leangate\", status: res.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"cyberstrike\") {{\n"
+        f"                    const _wsFoldersC = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
+        f"                    const _defaultTargetC = (_wsFoldersC[0] && _wsFoldersC[0].uri && _wsFoldersC[0].uri.fsPath) || process.cwd();\n"
+        f"                    const _csAfter = prompt.replace(/^\\/?cyberstrike\\b\\s*/i, \"\").trim();\n"
+        f"                    const _csAction = /^(?:\\/?status|--status)(?:\\s|$)/i.test(_csAfter) ? \"status\" : \"audit\";\n"
+        f"                    const _csTarget = _csAfter.replace(/--[\\w-]+(?:=[^\\s]+|\\s+[^\\s]+)?/g, \"\").trim().split(/\\s+/).find((t) => t && !t.startsWith(\"-\") && t.toLowerCase() !== \"audit\") || _defaultTargetC;\n"
+        f"                    const res = await _bridge.runCyberStrikeAuditAsync({{ action: _csAction, target: _csTarget, mode: \"audit\", authorized: /--authorized\\b/i.test(prompt), dryRun: /--dry-run\\b/i.test(prompt) }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"cyberstrike\", status: res.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"autoprovision\") {{\n"
+        f"                    if (_logRouter) _logRouter.showChannel(\"provision\", true);\n"
+        f"                    stream.progress(\"Running RFCHunt autoprovision.py...\");\n"
+        f"                    const res = await _bridge.runRfcHuntAutoProvisionAsync({{ noModels: !/--models\\b/i.test(prompt), force: /--force\\b/i.test(prompt), noDocker: /--no-docker\\b/i.test(prompt) }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"autoprovision\", status: res.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"api\") {{\n"
+        f"                    const res = await _bridge.runHackerOneApiActionAsync({{ prompt, goal: prompt }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"api\", status: res.status, action: res.action }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"package-poc\" || dirSub === \"poc\") {{\n"
+        f"                    const res = await _bridge.runPackagePocArchiveAsync({{ prompt, goal: prompt }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"package-poc\", status: res.status, zip_path: res.zip_path || \"\" }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"vision\") {{\n"
+        f"                    const urlM = prompt.match(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/i);\n"
+        f"                    const res = await _bridge.runHackerOneVisionUrlHunt({{ url: urlM ? urlM[0] : undefined, goal: prompt, executeVisionClick: /--click\\b/i.test(prompt), cdpPort: 9222, autoLaunchBrowser: true }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"vision\", status: res.status }} }};\n"
+        f"                  }}\n"
+        f"                  if (dirSub === \"gmail\") {{\n"
+        f"                    const res = await _bridge.runGmailHackerOneSyncAsync({{ dryRun: /--dry-run\\b/i.test(prompt), cdpPort: 9222 }});\n"
+        f"                    stream.markdown(res.markdown);\n"
+        f"                    return {{ metadata: {{ command: \"gmail\", status: res.status }} }};\n"
+        f"                  }}\n"
         f"                  if (dirSub === \"status\") {{\n"
         f"                    const st = await _bridge.controlDirectorDaemonAsync(\"status\", {{}});\n"
         f"                    if (_logRouter) _logRouter.showChannel(\"director\", true);\n"
@@ -395,7 +521,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const maxDraftsM = prompt.match(/--max-drafts(?:=|\\s+)(\\d+)/i);\n"
         f"                  const cleanedDirPrompt = prompt\n"
         f"                    .replace(/--(?:proxy|program|hackerone-url|url|stages|target|cdp-port|interval-minutes|max-cycles|max-drafts)(?:=|\\s+)[^\\s]+/gi, \"\")\n"
-        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|include-vdp|no-poc-zip|no-sandbox|no-monorepo-diff-first|monorepo-full-tree-fallback|verbose|quiet|local-only|local-only-drafts|sync-drafts|auto-post-drafts)\\b/gi, \"\")\n"
+        f"                    .replace(/--(?:dry-run|no-vision|auto-launch|auto-launch-browser|no-auto-launch|no-auto-launch-browser|include-vdp|no-poc-zip|no-sandbox|no-monorepo-diff-first|monorepo-full-tree-fallback|verbose|quiet|local-only|local-only-drafts|sync-drafts|auto-post-drafts)\\b/gi, \"\")\n"
         f"                    .replace(/https:\\/\\/(?:www\\.)?hackerone\\.com\\/[^\\s\"']+/gi, \"\")\n"
         f"                    .trim();\n"
         f"                  const posTokens = cleanedDirPrompt.split(/\\s+/).filter((t) => t && !t.startsWith(\"-\") && ![\"run\", \"start\", \"resume\", \"plan\", \"direct\"].includes(t.toLowerCase()));\n"
@@ -411,7 +537,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    stages: stagesM ? stagesM[1] : undefined,\n"
         f"                    dryRun,\n"
         f"                    useVision: !/--no-vision\\b/i.test(prompt),\n"
-        f"                    autoLaunchBrowser: /--auto-launch(?:-browser)?\\b/i.test(prompt),\n"
+        f"                    autoLaunchBrowser: /--no-auto-launch(?:-browser)?\\b/i.test(prompt) ? false : true,\n"
         f"                    includeVdp: /--include-vdp\\b/i.test(prompt),\n"
         f"                    localOnlyDrafts: /--local-only(?:-drafts)?\\b/i.test(prompt),\n"
         f"                    autoPostDrafts: !/--local-only(?:-drafts)?\\b/i.test(prompt),\n"
@@ -624,23 +750,52 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  stream.markdown(res.markdown);\n"
         f"                  return {{ metadata: {{ command: \"cyberstrike\", status: res.status }} }};\n"
         f"                }}\n"
-        f"                if (cmd === \"code\" || cmd === \"coding\" || cmd === \"openfrognano\" || /^\\/?(?:code|coding|openfrognano)\\b/i.test(prompt)) {{\n"
+        f"                if (participantRole === \"code\" || cmd === \"code\" || cmd === \"coding\" || cmd === \"openfrognano\" || cmd === \"evolve\" || /^\\/?(?:code|coding|openfrognano|evolve)\\b/i.test(prompt)) {{\n"
         f"                  const _wsFoldersCode = (_vsWs && _vsWs.workspace && _vsWs.workspace.workspaceFolders) || [];\n"
         f"                  const _wsRootCode = (_wsFoldersCode[0] && _wsFoldersCode[0].uri && _wsFoldersCode[0].uri.fsPath) || process.cwd();\n"
-        f"                  const _codeGoal = prompt.replace(/^\\/?(?:code|coding|openfrognano)\\b\\s*/i, \"\").trim() || prompt;\n"
-        f"                  stream.progress(\"Running OpenFrogNano-4B Multi-Turn Loop-RL coding loop + LeanGate verification...\");\n"
+        f"                  const _activeEdCode = _vsWs && _vsWs.window ? _vsWs.window.activeTextEditor : null;\n"
+        f"                  const _activeDocCode = _activeEdCode && _activeEdCode.document ? _activeEdCode.document : null;\n"
+        f"                  const _activeFileCode = _activeDocCode && _activeDocCode.uri ? (_activeDocCode.uri.fsPath || _activeDocCode.fileName || \"\") : \"\";\n"
+        f"                  const _activeFileContentCode = _activeDocCode && typeof _activeDocCode.getText === \"function\" ? String(_activeDocCode.getText()).slice(0, 12000) : \"\";\n"
+        f"                  const _selectionTextCode = (_activeEdCode && _activeEdCode.selection && !_activeEdCode.selection.isEmpty && _activeDocCode && typeof _activeDocCode.getText === \"function\") ? String(_activeDocCode.getText(_activeEdCode.selection)).slice(0, 4000) : \"\";\n"
+        f"                  const _liveDiagsCode = (_activeDocCode && _vsWs && _vsWs.languages && typeof _vsWs.languages.getDiagnostics === \"function\") ? (_vsWs.languages.getDiagnostics(_activeDocCode.uri) || []).slice(0, 25).map((d) => ({{ line: d && d.range && d.range.start ? d.range.start.line + 1 : 0, severity: d && d.severity, message: String((d && d.message) || \"\") }})) : [];\n"
+        f"                  const _dryRunCode = (participantRole === \"code\" && cmd === \"review\") || /--(?:dry-run|preview|no-save)\\b/i.test(prompt);\n"
+        f"                  const _writeFilesCode = !_dryRunCode;\n"
+        f"                  const _useFusionCode = !/--(?:no-fusion|single)\\b/i.test(prompt);\n"
+        f"                  const _evolveModeCode = (participantRole === \"code\" && cmd === \"evolve\") || /^\\/?evolve\\b/i.test(prompt);\n"
+        f"                  const _codeMode = _evolveModeCode ? \"evolve\" : ((participantRole === \"code\" && cmd) ? cmd : \"fusion\");\n"
+        f"                  const _cleanedCodePrompt = prompt.replace(/^\\/?(?:code|coding|openfrognano|evolve)\\b\\s*/i, \"\").replace(/--(?:dry-run|preview|no-save|no-fusion|single)\\b/gi, \"\").trim();\n"
+        f"                  const _modeTagCode = (participantRole === \"code\" && cmd && ![\"code\", \"coding\", \"openfrognano\"].includes(cmd)) ? `[/${{cmd}}] ` : (_evolveModeCode ? \"[/evolve] \" : \"\");\n"
+        f"                  const _codeGoal = (_modeTagCode + (_cleanedCodePrompt || prompt || (cmd ? `Run /${{cmd}} on active file` : \"Inspect and assist with workspace code\"))).trim();\n"
+        f"                  stream.progress(_evolveModeCode ? \"Running OpenEvolve + Coding Fusion + Workspace Save + LeanGate...\" : (_useFusionCode ? \"Running Coding Fusion (OpenFrogNano-4B + local Ollama coders) + Loop-RL + LeanGate...\" : \"Running OpenFrogNano-4B Multi-Turn Loop-RL coding loop + LeanGate verification...\"));\n"
         f"                  const _loopFn = typeof _bridge.runMultiTurnCodingLoop === \"function\"\n"
         f"                    ? _bridge.runMultiTurnCodingLoop\n"
         f"                    : require(_pathRf.join(__dirname, \"openfrognano_coding_loop.js\")).runMultiTurnCodingLoop;\n"
         f"                  const _codeRes = await _loopFn({{\n"
         f"                    prompt: _codeGoal,\n"
         f"                    workspaceRoot: _wsRootCode,\n"
+        f"                    activeFile: _activeFileCode || null,\n"
+        f"                    activeFileContent: _activeFileContentCode,\n"
+        f"                    selectionText: _selectionTextCode,\n"
+        f"                    diagnostics: _liveDiagsCode,\n"
+        f"                    conversationHistory: _context,\n"
+        f"                    mode: _codeMode,\n"
+        f"                    writeFiles: _writeFilesCode,\n"
+        f"                    dryRun: _dryRunCode,\n"
+        f"                    vscodeApi: _vsWs,\n"
+        f"                    useFusion: _useFusionCode,\n"
+        f"                    useCliFusionBridge: true,\n"
         f"                    onTurnProgress: (ev) => {{\n"
         f"                      try {{\n"
         f"                        if (ev && ev.phase === \"model_pull\") {{\n"
         f"                          stream.progress(`Pulling OpenFrogNano-4B (${{ev.status || \"downloading\"}}${{ev.percent !== undefined ? ` ${{ev.percent}}%` : \"\"}})...`);\n"
+        f"                        }} else if (ev && ev.phase === \"coding_fusion\") {{\n"
+        f"                          const _mList = Array.isArray(ev.models) ? ev.models.join(\", \") : \"\";\n"
+        f"                          stream.progress(`Running Multi-Model Coding Fusion [${{_mList}}] (Turn ${{ev.turn}}/${{ev.maxTurns}})...`);\n"
         f"                        }} else if (ev && ev.phase === \"turn_start\") {{\n"
         f"                          stream.progress(`OpenFrogNano-4B Loop-RL Turn ${{ev.turn}}/${{ev.maxTurns}}...`);\n"
+        f"                        }} else if (ev && ev.phase === \"verify_command\") {{\n"
+        f"                          stream.progress(`Verifying Turn ${{ev.turn}}/${{ev.maxTurns}}...`);\n"
         f"                        }} else if (ev && ev.phase === \"leangate_verify\") {{\n"
         f"                          stream.progress(\"Running mandatory LeanGate verification...\");\n"
         f"                        }}\n"
@@ -648,7 +803,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                    }},\n"
         f"                  }});\n"
         f"                  stream.markdown(_codeRes.markdown || \"Completed OpenFrogNano-4B coding loop.\");\n"
-        f"                  return {{ metadata: {{ command: cmd || \"code\", status: _codeRes.ok ? \"ok\" : \"error\", model: _codeRes.model, turns: _codeRes.totalTurns }} }};\n"
+        f"                  return {{ metadata: {{ command: cmd || \"code\", status: _codeRes.ok ? \"ok\" : \"error\", needsClarification: Boolean(_codeRes.needsClarification), model: _codeRes.model, turns: _codeRes.totalTurns, savedFiles: (_codeRes.savedFiles || []).length, fusionUsed: Boolean(_codeRes.fusion && _codeRes.fusion.used) }} }};\n"
         f"                }}\n"
         f"                if (cmd === \"leangate\" || (participantRole === \"rfchunt\" && /^\\/?leangate\\b/i.test(prompt))) {{\n"
         f"                  if (_logRouter) _logRouter.showChannel(\"rfchunt\", true);\n"
@@ -762,13 +917,26 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                return {{ metadata: {{ command: cmd, status: \"error\" }} }};\n"
         f"              }}\n"
         f"            }};\n"
-        f"            {vs}.chat.createChatParticipant(\"hugos.rfchunt\", _makeRfHandler(\"rfchunt\"));\n"
-        f"            {vs}.chat.createChatParticipant(\"hugos.hackerone\", _makeRfHandler(\"hackerone\"));\n"
-        f"            {vs}.chat.createChatParticipant(\"hugos.hunt247\", _makeRfHandler(\"hunt247\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.director\", _makeRfHandler(\"director\"));\n"
-        f"            {vs}.chat.createChatParticipant(\"hugos.raptor\", _makeRfHandler(\"raptor\"));\n"
-        f"            {vs}.chat.createChatParticipant(\"hugos.formal\", _makeRfHandler(\"formal\"));\n"
         f"            {vs}.chat.createChatParticipant(\"hugos.help\", _makeRfHandler(\"help\"));\n"
+        f"            const _codeParticipant = {vs}.chat.createChatParticipant(\"hugos.code\", _makeRfHandler(\"code\"));\n"
+        f"            if (_codeParticipant) {{\n"
+        f"              _codeParticipant.followupProvider = {{\n"
+        f"                provideFollowups(result) {{\n"
+        f"                  if (result && result.metadata && result.metadata.needsClarification) {{ return []; }}\n"
+        f"                  return [\n"
+        f"                    {{ command: \"test\", prompt: \"Run and verify tests for the changes\", label: \"Run Tests\" }},\n"
+        f"                    {{ command: \"evolve\", prompt: \"Optimize and evolve the implementation\", label: \"OpenEvolve\" }},\n"
+        f"                    {{ command: \"review\", prompt: \"Review changes (--dry-run)\", label: \"Review Changes\" }},\n"
+        f"                  ];\n"
+        f"                }},\n"
+        f"              }};\n"
+        f"            }}\n"
+        f"            try {{ {vs}.chat.createChatParticipant(\"hugos.rfchunt\", _makeRfHandler(\"rfchunt\")); }} catch (_) {{}}\n"
+        f"            try {{ {vs}.chat.createChatParticipant(\"hugos.hackerone\", _makeRfHandler(\"hackerone\")); }} catch (_) {{}}\n"
+        f"            try {{ {vs}.chat.createChatParticipant(\"hugos.hunt247\", _makeRfHandler(\"hunt247\")); }} catch (_) {{}}\n"
+        f"            try {{ {vs}.chat.createChatParticipant(\"hugos.raptor\", _makeRfHandler(\"raptor\")); }} catch (_) {{}}\n"
+        f"            try {{ {vs}.chat.createChatParticipant(\"hugos.formal\", _makeRfHandler(\"formal\")); }} catch (_) {{}}\n"
         f"          }}\n"
         f"        }} catch (_rfPartErr) {{}}"
     )
@@ -993,166 +1161,79 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
     contributes = data.setdefault("contributes", {})
     participants = contributes.setdefault("chatParticipants", [])
 
-    h1_commands = [
-        {"name": "inspect_scope", "description": "Inspect HackerOne program scope, max severities, and rules of engagement"},
-        {"name": "inspect-scope", "description": "Parse & inspect ProgramScopeSchema (policy_scopes, external criteria, conditional chains, deprecated assets, freeze status, SHA-256)"},
-        {"name": "scope-schema", "description": "Alias for /inspect-scope — build or inspect persisted ProgramScopeSchema rules"},
-        {"name": "check_inbox", "description": "Triage HackerOne inbox report statuses with HITL controls"},
-        {"name": "stage_draft", "description": "Validate RFCHunt staged draft JSON and populate HackerOne draft fields (HITL safe)"},
-        {"name": "computer-use", "description": "Run ModelFusion UI-TARS Computer Use for interactive HackerOne workflows"},
-        {"name": "autoprovision", "description": "Run RFCHunt autoprovision.py to auto-provision all security scanners and MCP tools"},
-        {"name": "rfchunt-all", "description": "Run RFCHunt rfc_hunt_swarm.py --all --ensemble --proxy security audit"},
-        {"name": "rfchunt-ensemble", "description": "Run RFCHunt --all --ensemble --proxy multi-engine security audit"},
-        {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
-        {"name": "vision", "description": "Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)"},
-        {"name": "gmail", "description": "Read-only sync of Gmail HackerOne private invites & triage RL outcomes"},
-        {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
-        {"name": "api", "description": "Query HackerOne Hacker API v1 (balance, notifications, needs_action_reports, hacktivity, scope_exclusions, report_intents, etc.)"},
-        {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
-        {"name": "save-portal-drafts", "description": "Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
-        {"name": "cyberstrike", "description": "Run defensive read-only CyberStrikeAI config/recipe auditor or inspect full-clone status (zero C2/webshell)"},
-        {"name": "leangate", "description": "Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle (ExplorablePathAccuracyInvariants.lean)"},
-        {"name": "code", "description": "Run OpenFrogNano-4B multi-turn Loop-RL coding agent with mandatory LeanGate verification"},
-        {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
-    ]
-
-    hunt247_commands = [
-        {"name": "start", "description": "Start 24/7 continuous autonomous hunt (API sync + clone unlocked + --all --ensemble + QA + draft staging)"},
-        {"name": "status", "description": "Show live 24/7 daemon status, tool count, and READY_TO_CLICK_SUBMIT drafts"},
-        {"name": "stop", "description": "Stop the running 24/7 autonomous hunt daemon cleanly"},
-        {"name": "once", "description": "Run one full end-to-end autonomous hunt cycle (supports --dry-run)"},
-        {"name": "inbox", "description": "Open/attach live CDP (:9222) HackerOne Inbox and list ready drafts"},
-        {"name": "vision", "description": "Run local computer vision (moondream) + live CDP on any https://hackerone.com/... URL (HITL-safe)"},
-        {"name": "gmail", "description": "Read-only sync of Gmail HackerOne private invites & triage RL outcomes"},
-        {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
-    ]
-
     director_commands = [
-        {"name": "run", "description": "Run one 7-stage Threat Hunt Director cycle (streams to ModelFusion Director OutputChannel)"},
         {"name": "start", "description": "Start the continuous 24/7 Threat Hunt Director daemon inside HugOS IDE"},
+        {"name": "run", "description": "Run one 7-stage Threat Hunt Director cycle (streams to ModelFusion Director OutputChannel)"},
         {"name": "pause", "description": "Cooperatively pause the 24/7 Threat Hunt Director loop (persists checkpoint)"},
         {"name": "resume", "description": "Resume the Threat Hunt Director loop from the saved checkpoint or HITL pause"},
         {"name": "stop", "description": "Stop the 24/7 Threat Hunt Director daemon and clean up child processes"},
-        {"name": "plan", "description": "Preview and validate all 7 Threat Hunt Director stages in dry-run mode (--dry-run)"},
         {"name": "status", "description": "Show live 24/7 Director state, cycle count, queued targets, and stage summary"},
+        {"name": "plan", "description": "Preview and validate all 7 Threat Hunt Director stages in dry-run mode (--dry-run)"},
         {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
+        {"name": "scope", "description": "Parse & inspect ProgramScopeSchema (policy_scopes, conditional chains, deprecated assets, freezes, SHA-256)"},
+        {"name": "raptor", "description": "Run RAPTOR SAST, CodeQL, SCA, crypto, OpenAnt, SARIF, binary, or authorized URL/host audits"},
+        {"name": "formal", "description": "Run multi-prover formal verification, spec differential fuzzer (Python/JS/TS/HTTP + PatchDelta) & Formal Signal Shield"},
     ]
 
-    raptor_commands = [
-        {"name": "url", "description": "Audit a web URL with RAPTOR (defaults authorized: false; pass --authorized to permit active checks)"},
-        {"name": "folder", "description": "Scan a local repository or folder with RAPTOR (--mode, --policy-groups, --codeql, --model)"},
-        {"name": "host", "description": "Audit a remote host/port with RAPTOR (supports host:port, --port, --http/--https, --authorized)"},
-        {"name": "scan", "description": "Alias for /folder — run a RAPTOR scan on a repository or workspace folder"},
-        {"name": "all", "description": "Run the full RAPTOR audit suite across a target folder"},
-        {"name": "agentic", "description": "Run autonomous RAPTOR agentic SAST (--no-exploits strictly enforced)"},
-        {"name": "codeql", "description": "Run CodeQL static analysis on a target folder (--languages, --extended)"},
-        {"name": "sca", "description": "Run Software Composition Analysis (dependencies & CVEs) on a target folder"},
-        {"name": "crypto", "description": "Run cryptography & post-quantum CBOM audit on a target folder"},
-        {"name": "openant", "description": "Run OpenAnt semantic security analysis on a target folder"},
-        {"name": "analyze", "description": "Analyze and triage an existing SARIF report (--sarif / .sarif path)"},
-        {"name": "binary", "description": "Audit a compiled binary (.exe, .dll, .so, .dylib, .elf, .bin, .apk)"},
-        {"name": "describe", "description": "Describe target languages, frameworks, and attack surface"},
-        {"name": "doctor", "description": "Verify RAPTOR scanners, CodeQL, and runtime tool readiness"},
-        {"name": "status", "description": "Show RAPTOR MCP server status and database stats"},
-        {"name": "findings", "description": "List stored RAPTOR security findings (--max-items / --limit)"},
+    code_commands = [
+        {"name": "fusion", "description": "Multi-model Coding Fusion (OpenFrogNano-4B + local Ollama coders), clarifying questions, auto-save & LeanGate"},
+        {"name": "evolve", "description": "Evolutionary coding via OpenEvolve + workspace file save + LeanGate"},
+        {"name": "fix", "description": "Fix live diagnostics/errors in active file + save + verify"},
+        {"name": "test", "description": "Generate and run tests + auto-fix failures"},
+        {"name": "review", "description": "Read-only code review (--dry-run, zero file writes)"},
     ]
 
     help_commands = [
-        {"name": "all", "description": "Overview of all HugOS IDE chat participants (@help, @hunt247, @director, @rfchunt, @raptor, @formal, @hackerone, @agent, @vscode, @terminal)"},
-        {"name": "hunt247", "description": "Show @hunt247 24/7 autonomous hunter commands, flags, CDP :9222 reuse, and log tips"},
-        {"name": "director", "description": "Show @director 7-stage Threat Hunt Director commands, local_only=true note, and log tips"},
-        {"name": "rfchunt", "description": "Show @rfchunt 19 security scanner commands (incl. /inspect-scope, /scope-schema, /cyberstrike, /leangate) and CLI/ensemble flags"},
-        {"name": "raptor", "description": "Show @raptor 16 RAPTOR audit commands, auto-routing, and --authorized/--no-exploits safety notes"},
-        {"name": "formal", "description": "Show @formal 14 multi-prover formal verification, diff-fuzzer, and Signal Shield commands"},
-        {"name": "hackerone", "description": "Show @hackerone 19 HackerOne HITL workflow commands, /inspect-scope, /scope-schema, /cyberstrike, /leangate, /api, /package-poc, and /save-portal-drafts"},
+        {"name": "all", "description": "Overview of HugOS IDE chat participants (@code, @director, @agent, @help)"},
+        {"name": "code", "description": "Show @code Coding Fusion, clarifying questions, OpenEvolve, auto-save & LeanGate guide"},
+        {"name": "director", "description": "Show @director 7-stage Threat Hunt, scope, draft-sync, RAPTOR, and formal commands"},
         {"name": "agent", "description": "Show @agent Computer Use, UI-TARS, Exam Solver, Decision Engine, and update slash commands"},
         {"name": "cli", "description": "Show Master CLI binaries (cli.exe/cliide.exe/clibrowser.exe/climcp.exe), flags, and WDSI commands"},
         {"name": "shortcuts", "description": "Cheat sheet of common HugOS IDE & bug bounty workflows"},
     ]
 
-    formal_commands = [
-        {"name": "validate", "description": "Run multi-prover formal validation on a file or repo target"},
-        {"name": "provision", "description": "Provision the multi-prover formal verification stack"},
-        {"name": "status", "description": "Show availability status across all formal theorem provers & libraries"},
-        {"name": "lean4", "description": "Validate with Lean 4 (Mathlib, CSLib, SciLean, PaperLib)"},
-        {"name": "rocq", "description": "Validate with Rocq / Coq + MathComp"},
-        {"name": "isabelle", "description": "Validate with Isabelle/HOL + Archive of Formal Proofs (AFP)"},
-        {"name": "fstar", "description": "Validate with F* + Z3 + HACL* / Low*"},
-        {"name": "dafny", "description": "Validate with Dafny SMT/Boogie verifier"},
-        {"name": "verus", "description": "Validate Rust specifications with Verus SMT verifier"},
-        {"name": "kani", "description": "Validate Rust code with Kani bounded model checker"},
-        {"name": "aeneas", "description": "Translate & verify Rust via Charon MIR->LLBC + Aeneas->Lean 4"},
-        {"name": "all", "description": "Run all applicable formal provers on a file or repository"},
-        {"name": "diff-fuzz", "description": "Run formal-spec differential fuzzer across Python/JS/TS/HTTP + PatchDelta (RFC 9112, JWT/OIDC, HACL* crypto, path confinement)"},
-        {"name": "signal-shield", "description": "Run Formal Signal Shield prover-backed false-positive refutation & anti-cheat verification"},
-    ]
-
-    deprecated_cmds_by_id = {
-        "hugos.rfchunt": {"submit_approved_draft"},
-        "hugos.hackerone": {"submit_approved_draft"},
-        "hugos.hunt247": {"submit_approved_draft", "schedule", "unschedule"},
-        "hugos.director": {"submit_approved_draft", "schedule", "unschedule", "247"},
+    legacy_pruned_ids = {
+        "hugos.rfchunt",
+        "hugos.hackerone",
+        "hugos.hunt247",
+        "hugos.raptor",
+        "hugos.formal",
     }
+    filtered_participants = [
+        p for p in participants
+        if not (isinstance(p, dict) and p.get("id") in legacy_pruned_ids)
+    ]
+    if len(filtered_participants) != len(participants):
+        participants[:] = filtered_participants
+        modified = True
 
     existing_names = {p.get("name") for p in participants if isinstance(p, dict)}
     existing_ids = {p.get("id") for p in participants if isinstance(p, dict)}
 
     for np in [
         {
-            "id": "hugos.rfchunt",
-            "name": "rfchunt",
-            "fullName": "HugOS RFCHunt Security & Bug Bounty",
-            "description": "RFCHunt MCP autonomous security auditing and HackerOne interactive workflows",
+            "id": "hugos.code",
+            "name": "code",
+            "fullName": "HugOS Code Fusion Agent",
+            "description": "Natural-language Antigravity-style coding with Coding Fusion, interactive multi-turn questions, workspace auto-save, OpenEvolve, and LeanGate",
             "locations": ["panel"],
-            "commands": h1_commands,
-        },
-        {
-            "id": "hugos.hackerone",
-            "name": "hackerone",
-            "fullName": "HugOS HackerOne Interactive Computer Use",
-            "description": "HackerOne interactive Computer Use with RFCHunt draft validation and strict HITL/CAPTCHA gates",
-            "locations": ["panel"],
-            "commands": h1_commands,
-        },
-        {
-            "id": "hugos.hunt247",
-            "name": "hunt247",
-            "fullName": "HugOS 24/7 Autonomous Bug Bounty Hunter",
-            "description": "All-in-one 24/7 RFCHunt + HackerOne API + --all --ensemble --proxy + Live CDP autonomous hunter (Draft-Only HITL)",
-            "locations": ["panel"],
-            "commands": hunt247_commands,
+            "commands": code_commands,
         },
         {
             "id": "hugos.director",
             "name": "director",
             "fullName": "HugOS Threat Hunt Director",
-            "description": "Sequenced 7-stage Threat Hunt Director orchestrator (preflight -> Gmail RL -> Vision CDP -> Rank -> Fast OODA -> Ensemble -> QA/HITL)",
+            "description": "Unified autonomous 24/7 bug bounty, scope, draft-sync, RAPTOR, and formal verification hub",
             "locations": ["panel"],
             "commands": director_commands,
-        },
-        {
-            "id": "hugos.raptor",
-            "name": "raptor",
-            "fullName": "RAPTOR Security",
-            "description": "Run RAPTOR SAST, CodeQL, SCA, crypto, OpenAnt, SARIF, binary, or authorized URL/host audits",
-            "locations": ["panel"],
-            "commands": raptor_commands,
         },
         {
             "id": "hugos.help",
             "name": "help",
             "fullName": "HugOS Help",
-            "description": "Show commands, flags, and examples for @hunt247, @director, @rfchunt, @raptor, @formal, @hackerone, @agent, and CLI",
+            "description": "Quick reference for @code, @director, @agent, @help, and CLI commands",
             "locations": ["panel"],
             "commands": help_commands,
-        },
-        {
-            "id": "hugos.formal",
-            "name": "formal",
-            "fullName": "HugOS Formal Verifier",
-            "description": "Multi-prover formal verification, spec differential fuzzer & Formal Signal Shield (Lean 4/Mathlib/CSLib/SciLean/PaperLib, Rocq, Isabelle, F*, Dafny, Verus, Kani, Charon+Aeneas)",
-            "locations": ["panel"],
-            "commands": formal_commands,
         },
     ]:
         if np["name"] not in existing_names and np["id"] not in existing_ids:
@@ -1163,52 +1244,43 @@ def patch_copilot_package_json(pkg_path: Path) -> bool:
         else:
             for existing_p in participants:
                 if isinstance(existing_p, dict) and existing_p.get("id") == np["id"]:
+                    for field in ("name", "fullName", "description", "locations"):
+                        if existing_p.get(field) != np[field]:
+                            existing_p[field] = np[field]
+                            modified = True
                     cmds = existing_p.setdefault("commands", [])
-                    dep_set = deprecated_cmds_by_id.get(np["id"], set())
-                    filtered_cmds = [c for c in cmds if not (isinstance(c, dict) and c.get("name") in dep_set)]
-                    if len(filtered_cmds) != len(cmds):
-                        cmds[:] = filtered_cmds
+                    if cmds != np["commands"]:
+                        cmds[:] = [dict(c) for c in np["commands"]]
                         modified = True
-                    by_name = {c.get("name"): c for c in cmds if isinstance(c, dict) and c.get("name")}
-                    for nc in np["commands"]:
-                        existing_c = by_name.get(nc["name"])
-                        if existing_c is None:
-                            cmds.append(nc)
-                            by_name[nc["name"]] = nc
-                            modified = True
-                        elif nc.get("description") and existing_c.get("description") != nc["description"]:
-                            existing_c["description"] = nc["description"]
-                            modified = True
 
-    slash_additions = [
-        {"name": "hackerone-interactive", "description": "Process HackerOne interactive Computer Use workflows with RFCHunt MCP & HITL safety gates"},
-        {"name": "hackerone", "description": "Interactive HackerOne scope inspection, inbox triage, and RFCHunt draft staging"},
-        {"name": "h1-interactive", "description": "Alias for /hackerone-interactive Computer Use HITL workflow"},
-        {"name": "rfchunt", "description": "Invoke RFCHunt security & bug bounty MCP workflows inside HugOS IDE"},
-        {"name": "autoprovision", "description": "Run RFCHunt autoprovision.py to auto-provision all security tools and isolated Cisco scanners"},
-        {"name": "rfchunt-autoprovision", "description": "Alias for /autoprovision (runs bundled mcp/rfchunt/autoprovision.py)"},
-        {"name": "rfchunt-all", "description": "Run RFCHunt rfc_hunt_swarm.py --all --ensemble --proxy security audit"},
-        {"name": "rfchunt-ensemble", "description": "Run RFCHunt --all --ensemble --proxy multi-engine security audit"},
-        {"name": "ensemble-audit", "description": "Alias for /rfchunt-ensemble (--all --ensemble --proxy)"},
-        {"name": "247", "description": "Launch or check 24/7 autonomous RFCHunt + HackerOne hunter (@hunt247)"},
-        {"name": "package-poc", "description": "Create a redacted offline .zip verification archive for a staged draft (ready to upload to HackerOne open-source reports)"},
-        {"name": "save-portal-drafts", "description": "Sync verified, non-noise, non-duplicate drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
-        {"name": "sync-drafts", "description": "Sync verified staged drafts & API intents into HackerOne More -> Draft (Draft-Only HITL)"},
-        {"name": "cyberstrike", "description": "Run defensive read-only CyberStrikeAI auditor or inspect full-clone status (zero C2/webshell)"},
-        {"name": "leangate", "description": "Verify LeanGate explorable-path mathematical accuracy via compiled Lean 4 oracle"},
-        {"name": "code", "description": "Run OpenFrogNano-4B multi-turn Loop-RL coding agent with mandatory LeanGate verification"},
-        {"name": "inspect-scope", "description": "Parse & inspect HackerOne ProgramScopeSchema rules, freezes, and schema SHA-256"},
-        {"name": "scope-schema", "description": "Alias for /inspect-scope — build or inspect persisted ProgramScopeSchema rules"},
-        {"name": "direct", "description": "Run the 7-stage Threat Hunt Director sequence (@director)"},
-    ]
+    legacy_agent_slash_names = {
+        "hackerone-interactive",
+        "hackerone",
+        "h1-interactive",
+        "rfchunt",
+        "autoprovision",
+        "rfchunt-autoprovision",
+        "rfchunt-all",
+        "rfchunt-ensemble",
+        "ensemble-audit",
+        "247",
+        "package-poc",
+        "save-portal-drafts",
+        "sync-drafts",
+        "cyberstrike",
+        "leangate",
+        "code",
+        "inspect-scope",
+        "scope-schema",
+        "direct",
+    }
     for p in participants:
         if isinstance(p, dict) and p.get("name") in ("agent", "copilot", "workspace", "hugos", "modelfusion"):
-            cmds = p.setdefault("commands", [])
-            have = {c.get("name") for c in cmds if isinstance(c, dict)}
-            for sc in slash_additions:
-                if sc["name"] not in have:
-                    cmds.append(sc)
-                    have.add(sc["name"])
+            cmds = p.get("commands")
+            if isinstance(cmds, list):
+                cleaned_cmds = [c for c in cmds if not (isinstance(c, dict) and c.get("name") in legacy_agent_slash_names)]
+                if len(cleaned_cmds) != len(cmds):
+                    cmds[:] = cleaned_cmds
                     modified = True
 
     # Ensure OpenFrogNano-4B is configured as default coding model in copilot package.json
