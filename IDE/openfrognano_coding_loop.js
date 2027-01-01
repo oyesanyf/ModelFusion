@@ -14,6 +14,7 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
@@ -296,6 +297,9 @@ async function ensureOpenFrogNanoInstalled(ollamaBaseUrl, progressCb, options = 
   }
 
   const installedModels = Array.isArray(tagsData && tagsData.models) ? tagsData.models : [];
+  const installedNames = installedModels
+    .map((m) => String((m && (m.name || m.model)) || '').trim())
+    .filter(Boolean);
   const matched = installedModels.find((m) => isOpenFrogNanoTag(m && (m.name || m.model)));
   if (matched) {
     const matchedName = matched.name || matched.model || modelTag;
@@ -310,6 +314,7 @@ async function ensureOpenFrogNanoInstalled(ollamaBaseUrl, progressCb, options = 
       installed: true,
       pulled: false,
       model: matchedName,
+      installedModels: installedNames,
     };
   }
 
@@ -332,10 +337,12 @@ async function ensureOpenFrogNanoInstalled(ollamaBaseUrl, progressCb, options = 
     await httpNdjsonPullStream(`${baseUrl}/api/pull`, modelTag, progressCb);
   }
 
+  const allInstalled = installedNames.includes(modelTag) ? installedNames : [modelTag, ...installedNames];
   return {
     installed: true,
     pulled: true,
     model: modelTag,
+    installedModels: allInstalled,
   };
 }
 
@@ -598,7 +605,15 @@ function parseModelTurnResponse(rawText) {
   }
 
   if (parsed) {
+    const needsClarification = Boolean(
+      parsed.needsClarification !== undefined ? parsed.needsClarification : parsed.needs_clarification
+    );
+    const questions = Array.isArray(parsed.questions)
+      ? parsed.questions.map((q) => String(q || '').trim()).filter(Boolean).slice(0, 5)
+      : [];
     return {
+      needsClarification,
+      questions,
       plan: String(parsed.plan || ''),
       edits: Array.isArray(parsed.edits) ? parsed.edits : [],
       testCommand: parsed.testCommand || parsed.test_command || null,
@@ -609,12 +624,454 @@ function parseModelTurnResponse(rawText) {
   }
 
   return {
+    needsClarification: false,
+    questions: [],
     plan: '',
     edits: [],
     testCommand: null,
     summary: '',
     finalAnswer: text,
     raw: text,
+  };
+}
+
+function resolveWorkspaceSafePath(workspaceRoot, rawFilePath) {
+  const rootStr = String(workspaceRoot || '').trim();
+  if (!rootStr) {
+    throw new Error('workspaceRoot is required for workspace path confinement');
+  }
+  const rootAbs = path.resolve(rootStr);
+  const raw = String(rawFilePath || '').trim();
+  if (!raw) {
+    throw new Error('File path must not be empty');
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error(`Unsafe control or null byte in file path: ${raw}`);
+  }
+  if (/(?:%2e|%2f|%5c|%00)/i.test(raw)) {
+    throw new Error(`Percent-encoded path traversal rejected: ${raw}`);
+  }
+  if (raw.startsWith('\\\\') || raw.startsWith('//')) {
+    throw new Error(`UNC network paths are forbidden: ${raw}`);
+  }
+  const hasDrivePrefix = /^[A-Za-z]:/.test(raw);
+  if ((hasDrivePrefix && raw.slice(2).includes(':')) || (!hasDrivePrefix && raw.includes(':'))) {
+    throw new Error(`NTFS Alternate Data Stream or colon syntax rejected: ${raw}`);
+  }
+
+  const targetAbs = path.resolve(rootAbs, raw);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../') || rel.startsWith('..\\') || path.isAbsolute(rel)) {
+    throw new Error(`Workspace confinement violation: '${raw}' resolves outside '${rootAbs}'`);
+  }
+  const segments = rel.split(/[\\/]+/).filter(Boolean);
+  if (segments.some((seg) => seg.toLowerCase() === '.git')) {
+    throw new Error(`Writes inside .git directory are forbidden: '${raw}'`);
+  }
+
+  return {
+    absPath: targetAbs,
+    relPath: segments.join('/'),
+  };
+}
+
+async function applyWorkspaceEdits(edits, workspaceRoot, { dryRun = false, vscodeApi = null } = {}) {
+  const savedFiles = [];
+  const errors = [];
+  if (!Array.isArray(edits) || edits.length === 0) {
+    return { savedFiles, errors, dryRun: Boolean(dryRun) };
+  }
+
+  for (const edit of edits) {
+    const rawPath = edit && (edit.file || edit.path);
+    let resolved;
+    try {
+      resolved = resolveWorkspaceSafePath(workspaceRoot, rawPath);
+    } catch (err) {
+      errors.push({ file: String(rawPath || '<missing>'), error: err.message });
+      continue;
+    }
+
+    const { absPath, relPath } = resolved;
+    const existed = fs.existsSync(absPath);
+    let newContent = null;
+
+    const hasTargeted =
+      edit &&
+      ((typeof edit.target === 'string' && edit.target.length > 0) ||
+        (typeof edit.oldText === 'string' && edit.oldText.length > 0));
+    const hasLineRange =
+      edit && Number.isInteger(edit.startLine) && Number.isInteger(edit.endLine);
+
+    if (hasTargeted) {
+      const targetSnippet = typeof edit.target === 'string' && edit.target.length > 0 ? edit.target : edit.oldText;
+      const replacementText = edit.replacement !== undefined ? edit.replacement : edit.newText;
+      if (replacementText === undefined) {
+        errors.push({ file: relPath, error: 'Targeted edit missing replacement/newText' });
+        continue;
+      }
+      if (!existed) {
+        errors.push({ file: relPath, error: 'Target snippet not found in file (file does not exist)' });
+        continue;
+      }
+      const orig = fs.readFileSync(absPath, 'utf8');
+      const idx = orig.indexOf(targetSnippet);
+      if (idx === -1) {
+        errors.push({ file: relPath, error: 'Target snippet not found in file' });
+        continue;
+      }
+      newContent = orig.slice(0, idx) + String(replacementText) + orig.slice(idx + targetSnippet.length);
+    } else if (hasLineRange) {
+      if (edit.startLine < 1 || edit.endLine < edit.startLine) {
+        errors.push({ file: relPath, error: `Invalid line range ${edit.startLine}-${edit.endLine}` });
+        continue;
+      }
+      const orig = existed ? fs.readFileSync(absPath, 'utf8') : '';
+      const eol = orig.includes('\r\n') ? '\r\n' : '\n';
+      const lines = orig.length ? orig.split(/\r?\n/) : [];
+      if (edit.startLine > lines.length + 1) {
+        errors.push({ file: relPath, error: `startLine ${edit.startLine} exceeds file line count (${lines.length})` });
+        continue;
+      }
+      const repRaw =
+        edit.replacement !== undefined
+          ? edit.replacement
+          : edit.newText !== undefined
+            ? edit.newText
+            : edit.content !== undefined
+              ? edit.content
+              : '';
+      const repStr = String(repRaw);
+      const repLines = repStr.length ? repStr.split(/\r?\n/) : [];
+      lines.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1, ...repLines);
+      newContent = lines.join(eol);
+    } else if (edit && edit.content !== undefined) {
+      newContent = String(edit.content);
+    } else {
+      errors.push({ file: relPath, error: 'Edit must provide content, target+replacement, or startLine+endLine' });
+      continue;
+    }
+
+    const bytes = Buffer.byteLength(newContent, 'utf8');
+    if (dryRun) {
+      savedFiles.push({
+        file: relPath,
+        absPath,
+        action: existed ? 'would_update' : 'would_create',
+        bytes,
+      });
+      continue;
+    }
+
+    try {
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      let appliedViaVsCode = false;
+      if (
+        vscodeApi &&
+        vscodeApi.workspace &&
+        vscodeApi.Uri &&
+        typeof vscodeApi.Uri.file === 'function' &&
+        typeof vscodeApi.workspace.openTextDocument === 'function'
+      ) {
+        try {
+          const uri = vscodeApi.Uri.file(absPath);
+          if (
+            existed &&
+            typeof vscodeApi.WorkspaceEdit === 'function' &&
+            typeof vscodeApi.Range === 'function' &&
+            typeof vscodeApi.workspace.applyEdit === 'function'
+          ) {
+            const doc = await vscodeApi.workspace.openTextDocument(uri);
+            const lastLine = Math.max(0, doc.lineCount - 1);
+            const lastChar = doc.lineCount > 0 ? doc.lineAt(lastLine).text.length : 0;
+            const wsEdit = new vscodeApi.WorkspaceEdit();
+            wsEdit.replace(uri, new vscodeApi.Range(0, 0, lastLine, lastChar), newContent);
+            const ok = await vscodeApi.workspace.applyEdit(wsEdit);
+            if (ok && typeof doc.save === 'function') {
+              await doc.save();
+              appliedViaVsCode = true;
+            }
+          }
+        } catch (_) {
+          appliedViaVsCode = false;
+        }
+      }
+
+      if (!appliedViaVsCode) {
+        const tmpPath = path.join(
+          path.dirname(absPath),
+          `.ofn_tmp_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+        );
+        try {
+          fs.writeFileSync(tmpPath, newContent, 'utf8');
+          fs.renameSync(tmpPath, absPath);
+        } catch (writeErr) {
+          try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+          } catch (_) {}
+          throw writeErr;
+        }
+        if (
+          vscodeApi &&
+          vscodeApi.workspace &&
+          vscodeApi.Uri &&
+          typeof vscodeApi.Uri.file === 'function' &&
+          typeof vscodeApi.workspace.openTextDocument === 'function'
+        ) {
+          try {
+            const doc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(absPath));
+            if (doc && doc.isDirty && typeof doc.save === 'function') {
+              await doc.save();
+            }
+          } catch (_) {}
+        }
+      }
+
+      savedFiles.push({
+        file: relPath,
+        absPath,
+        action: existed ? 'updated' : 'created',
+        bytes,
+      });
+    } catch (err) {
+      errors.push({ file: relPath, error: err.message });
+    }
+  }
+
+  return { savedFiles, errors, dryRun: Boolean(dryRun) };
+}
+
+function extractChatHistoryMessages(chatContextOrHistory, maxTurns = 12) {
+  const rawTurns = Array.isArray(chatContextOrHistory)
+    ? chatContextOrHistory
+    : chatContextOrHistory && Array.isArray(chatContextOrHistory.history)
+      ? chatContextOrHistory.history
+      : [];
+  if (!rawTurns.length) return [];
+
+  const clip = (s) => String(s || '').trim().slice(0, 4000);
+  const normalized = [];
+
+  for (const turn of rawTurns) {
+    if (!turn || typeof turn !== 'object') continue;
+    if ((turn.role === 'user' || turn.role === 'assistant') && typeof turn.content === 'string') {
+      const text = clip(turn.content);
+      if (text) normalized.push({ role: turn.role, content: text });
+      continue;
+    }
+    if (typeof turn.prompt === 'string') {
+      const text = clip(turn.prompt);
+      if (text) normalized.push({ role: 'user', content: text });
+      continue;
+    }
+    if (Array.isArray(turn.response)) {
+      const parts = [];
+      for (const part of turn.response) {
+        if (typeof part === 'string') {
+          parts.push(part);
+        } else if (part && typeof part === 'object') {
+          if (typeof part.value === 'string') {
+            parts.push(part.value);
+          } else if (part.value && typeof part.value === 'object' && typeof part.value.value === 'string') {
+            parts.push(part.value.value);
+          } else if (typeof part.content === 'string') {
+            parts.push(part.content);
+          }
+        }
+      }
+      const joined = clip(parts.filter(Boolean).join('\n'));
+      if (joined) normalized.push({ role: 'assistant', content: joined });
+    }
+  }
+
+  const maxMsgs = Math.max(0, Number(maxTurns) || 12) * 2;
+  if (maxMsgs === 0) return [];
+  return normalized.length > maxMsgs ? normalized.slice(-maxMsgs) : normalized;
+}
+
+const CODING_FUSION_FAMILIES = [
+  'flint',
+  'qwen2.5-coder',
+  'qwen2.5',
+  'deepseek-coder',
+  'codellama',
+  'glm-4',
+  'qwen3',
+  'llama3',
+  'gemma2',
+];
+
+function parseModelParamSizeBillions(modelTag) {
+  const lower = String(modelTag || '').toLowerCase();
+  const match = lower.match(/(?:^|[:\-_/])(\d+(?:\.\d+)?)b(?=$|[:\-_@])/i) || lower.match(/(\d+(?:\.\d+)?)b\b/i);
+  if (match && match[1]) {
+    const parsed = parseFloat(match[1]);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (/\bflint\b/i.test(lower)) return 4;
+  return 7;
+}
+
+function selectCodingFusionPanel(
+  installedModels,
+  {
+    primaryModel = OPENFROGNANO_MODEL_TAG,
+    freeRamGb = os.freemem() / (1024 ** 3),
+    maxSpecialists = 3,
+  } = {}
+) {
+  const primary = String(primaryModel || OPENFROGNANO_MODEL_TAG).trim() || OPENFROGNANO_MODEL_TAG;
+  const panel = [primary];
+  const maxCompanions = Math.max(0, (Number(maxSpecialists) || 3) - 1);
+  if (maxCompanions === 0) return panel;
+
+  const availRam = Number.isFinite(Number(freeRamGb)) ? Number(freeRamGb) : os.freemem() / (1024 ** 3);
+  let maxAllowedB = 2;
+  if (availRam >= 48) maxAllowedB = 32;
+  else if (availRam >= 24) maxAllowedB = 14;
+  else if (availRam >= 12) maxAllowedB = 8;
+  else if (availRam >= 6) maxAllowedB = 4;
+
+  const seenLower = new Set([primary.toLowerCase()]);
+  const candidates = [];
+
+  for (const item of Array.isArray(installedModels) ? installedModels : []) {
+    const tag = String(typeof item === 'string' ? item : (item && (item.name || item.model)) || '').trim();
+    if (!tag) continue;
+    const lower = tag.toLowerCase();
+    if (seenLower.has(lower) || isOpenFrogNanoTag(tag)) continue;
+    if (/(?:moondream|llava|bakllava|minicpm-v|qwen[\d.]*-?vl|nomic-embed|mxbai-embed|bge-|snowflake-arctic-embed|all-minilm|whisper|tts|embed|vision)/i.test(lower)) {
+      continue;
+    }
+    const paramB = parseModelParamSizeBillions(tag);
+    if (paramB > maxAllowedB) continue;
+
+    const famIdx = CODING_FUSION_FAMILIES.findIndex((fam) => lower.includes(fam));
+    if (famIdx === -1 && !/\b(?:coder|code)\b/i.test(lower)) continue;
+
+    seenLower.add(lower);
+    candidates.push({
+      tag,
+      rank: famIdx === -1 ? CODING_FUSION_FAMILIES.length : famIdx,
+      paramB,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return b.paramB - a.paramB;
+  });
+
+  for (const c of candidates.slice(0, maxCompanions)) {
+    panel.push(c.tag);
+  }
+  return panel;
+}
+
+function extractChatResponseText(chatResp) {
+  return String(
+    (chatResp && chatResp.message && chatResp.message.content) ||
+      (chatResp && chatResp.response) ||
+      ''
+  ).trim();
+}
+
+async function runCodingFusionTurn({
+  baseUrl,
+  panel,
+  messages,
+  fetchFn = null,
+  onTurnProgress = null,
+  turn = 1,
+  maxTurns = 5,
+}) {
+  const activePanel = Array.isArray(panel) ? panel.filter(Boolean) : [];
+  if (activePanel.length < 2) {
+    return {
+      usedFusion: false,
+      panel: activePanel,
+      specialistsResponded: [],
+      specialistOutputs: [],
+      rawContent: null,
+    };
+  }
+
+  if (typeof onTurnProgress === 'function') {
+    onTurnProgress({
+      phase: 'coding_fusion',
+      turn,
+      maxTurns,
+      models: activePanel,
+    });
+  }
+
+  const settled = await Promise.allSettled(
+    activePanel.map(async (modelName) => {
+      const resp = await callOllamaChat(baseUrl, modelName, messages, { fetchFn });
+      const raw = extractChatResponseText(resp);
+      if (!raw) throw new Error(`Empty response from ${modelName}`);
+      return { model: modelName, raw };
+    })
+  );
+
+  const successful = settled
+    .filter((r) => r.status === 'fulfilled' && r.value && r.value.raw)
+    .map((r) => r.value);
+
+  if (successful.length === 0) {
+    const firstErr = settled.find((r) => r.status === 'rejected');
+    throw (firstErr && firstErr.reason) || new Error('All Coding Fusion models failed to respond');
+  }
+
+  if (successful.length === 1) {
+    return {
+      usedFusion: false,
+      panel: activePanel,
+      specialistsResponded: [successful[0].model],
+      specialistOutputs: successful,
+      rawContent: successful[0].raw,
+    };
+  }
+
+  const primaryModel = activePanel[0];
+  const proposalsBlock = successful
+    .map((s, idx) => `### Specialist ${idx + 1}: ${s.model}\n${s.raw.slice(0, 3000)}`)
+    .join('\n\n');
+
+  const arbiterMessages = [
+    {
+      role: 'system',
+      content: [
+        'You are the OpenFrogNano-4B Coding Fusion Arbiter.',
+        'Synthesize the specialist coding proposals below into ONE clean, verified, minimal JSON response with keys:',
+        '  "needsClarification", "questions", "plan", "edits", "testCommand", "summary", "finalAnswer".',
+        'If specialists agree the request is genuinely ambiguous and missing critical user decisions, preserve "needsClarification": true with concise "questions" and "edits": [].',
+        'Prefer exact targeted edits or minimal file writes, reject shell metacharacters, and reject unsafe patterns.',
+      ].join('\n'),
+    },
+    {
+      role: 'user',
+      content: `Synthesize the best unified solution from these ${successful.length} specialist proposals:\n\n${proposalsBlock}`,
+    },
+  ];
+
+  let synthesizedRaw = successful[0].raw;
+  try {
+    const arbiterResp = await callOllamaChat(baseUrl, primaryModel, arbiterMessages, { fetchFn });
+    const arbiterText = extractChatResponseText(arbiterResp);
+    if (arbiterText) {
+      synthesizedRaw = arbiterText;
+    }
+  } catch (_) {
+    synthesizedRaw = successful[0].raw;
+  }
+
+  return {
+    usedFusion: true,
+    panel: activePanel,
+    specialistsResponded: successful.map((s) => s.model),
+    specialistOutputs: successful,
+    rawContent: synthesizedRaw,
   };
 }
 
@@ -644,6 +1101,26 @@ async function callOllamaChat(baseUrl, model, messages, options = {}) {
   return httpJsonRequest(`${baseUrl}/api/chat`, 'POST', payload, options.timeoutMs || 180000);
 }
 
+async function probeCliCodingFusionHint(serverUrl, mode, taskPrompt, fetchFn = null) {
+  if (!serverUrl) return null;
+  try {
+    const base = normalizeLoopbackOllamaUrl(serverUrl);
+    const payload = { mode: mode || 'auto', ctx_tokens: 262144, task: String(taskPrompt || '').slice(0, 2000) };
+    if (fetchFn) {
+      const resp = await fetchFn(`${base}/api/flint/coding-fusion`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) return null;
+      return await resp.json();
+    }
+    return await httpJsonRequest(`${base}/api/flint/coding-fusion`, 'POST', payload, 1200);
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
  * Runs an Antigravity-style multi-turn Loop-RL coding cycle with OpenFrogNano-4B
  * and enforces LeanGate verification before returning the final result.
@@ -652,9 +1129,21 @@ async function runMultiTurnCodingLoop({
   prompt,
   workspaceRoot = process.cwd(),
   activeFile = null,
+  activeFileContent = '',
+  selectionText = '',
   diagnostics = [],
+  conversationHistory = [],
+  chatHistory = null,
+  mode = 'fusion',
   maxTurns = 5,
   ollamaBaseUrl = DEFAULT_OLLAMA_BASE_URL,
+  loopbackServerUrl = null,
+  useCliFusionBridge = false,
+  writeFiles = false,
+  dryRun = false,
+  vscodeApi = null,
+  useFusion = false,
+  freeRamGb = undefined,
   onTurnProgress = null,
   runCommandFn = null,
   runLeanGateFn = null,
@@ -668,6 +1157,7 @@ async function runMultiTurnCodingLoop({
 
   const baseUrl = normalizeLoopbackOllamaUrl(ollamaBaseUrl);
   const effectiveMaxTurns = Math.max(1, Math.min(Number(maxTurns) || 5, 12));
+  const normalizedMode = String(mode || 'fusion').trim().toLowerCase();
 
   // Step 0: Ensure OpenFrogNano-4B is installed (wait for pull completion if missing)
   const ensureRes = await ensureOpenFrogNanoInstalled(
@@ -687,29 +1177,69 @@ async function runMultiTurnCodingLoop({
 
   const modelTag = ensureRes.model || OPENFROGNANO_MODEL_TAG;
   const diagList = Array.isArray(diagnostics) ? diagnostics : diagnostics ? [diagnostics] : [];
+  const hasConversationHistory =
+    conversationHistory &&
+    ((Array.isArray(conversationHistory) && conversationHistory.length > 0) ||
+      (Array.isArray(conversationHistory.history) && conversationHistory.history.length > 0));
+  const historyMessages = extractChatHistoryMessages(hasConversationHistory ? conversationHistory : chatHistory);
+
+  const effectiveFreeRamGb =
+    typeof freeRamGb === 'number' && Number.isFinite(freeRamGb)
+      ? freeRamGb
+      : os.freemem() / (1024 ** 3);
+  const fusionPanel = useFusion
+    ? selectCodingFusionPanel(ensureRes.installedModels || [], {
+        primaryModel: modelTag,
+        freeRamGb: effectiveFreeRamGb,
+      })
+    : [modelTag];
+
+  const cliFusionHint =
+    useCliFusionBridge && (normalizedMode === 'fusion' || normalizedMode === 'evolve')
+      ? await probeCliCodingFusionHint(loopbackServerUrl || 'http://127.0.0.1:5000', normalizedMode, userPrompt, fetchFn)
+      : null;
 
   const systemPrompt = [
     'You are OpenFrogNano-4B operating inside HugOS IDE in an Antigravity-style Multi-Turn Loop-RL coding loop.',
     'Follow the 4-phase loop strictly: (1) Inspect context & plan, (2) Propose minimal exact edits & verification test command, (3) Verify via command output, (4) Pass LeanGate hygiene & security verification.',
+    'If the user natural-language request is genuinely ambiguous or missing critical decisions (such as target language, framework, file location, or desired behavior) AND has not already been clarified in prior chat history, set "needsClarification": true with 1-3 concise numbered "questions" and "edits": []. Otherwise set "needsClarification": false and "questions": [].',
     'Return valid JSON with keys:',
+    '  "needsClarification": boolean,',
+    '  "questions": string[],',
     '  "plan": string,',
-    '  "edits": array of { "file": string, "content": string, "description"?: string },',
+    '  "edits": array of { "file": string, "content"?: string, "target"?: string, "replacement"?: string, "startLine"?: number, "endLine"?: number, "description"?: string },',
     '  "testCommand": string | string[] | null,',
     '  "summary": string,',
     '  "finalAnswer": string',
     'Never emit shell metacharacters (&&, ||, ;, |, >, <) in testCommand, never use shell=true, and never mutate Windows Registry or system PATH.',
   ].join('\n');
 
+  const clippedSelection = String(selectionText || '').trim().slice(0, 4000);
+  const clippedActiveContent = String(activeFileContent || '').slice(0, 12000);
+  const modeHint =
+    normalizedMode === 'evolve'
+      ? 'Mode: OpenEvolve iterative evolutionary optimization — preserve correctness while optimizing performance, clarity, and edge-case handling.'
+      : normalizedMode === 'review'
+        ? 'Mode: Read-only code review — do not emit destructive edits; summarize findings clearly.'
+        : '';
+
   const contextSummary = [
     `Workspace Root: ${workspaceRoot}`,
+    modeHint,
+    cliFusionHint ? `CLI Coding-Fusion Telemetry: ${JSON.stringify(cliFusionHint).slice(0, 800)}` : '',
     activeFile ? `Active File: ${typeof activeFile === 'string' ? activeFile : JSON.stringify(activeFile)}` : 'Active File: (none)',
+    clippedSelection ? `Selected Code:\n\`\`\`\n${clippedSelection}\n\`\`\`` : '',
+    clippedActiveContent ? `Active File Content (excerpt):\n\`\`\`\n${clippedActiveContent}\n\`\`\`` : '',
     diagList.length ? `Diagnostics:\n${JSON.stringify(diagList, null, 2)}` : 'Diagnostics: (none)',
     '',
     `Task:\n${userPrompt}`,
-  ].join('\n');
+  ]
+    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+    .join('\n');
 
   const messages = [
     { role: 'system', content: systemPrompt },
+    ...historyMessages,
     { role: 'user', content: contextSummary },
   ];
 
@@ -718,6 +1248,10 @@ async function runMultiTurnCodingLoop({
   let lastVerification = null;
   let verificationPassed = false;
   let allEdits = [];
+  const allEditsMap = new Map();
+  const savedFilesMap = new Map();
+  let fusionUsed = false;
+  let specialistsResponded = [];
 
   for (let turn = 1; turn <= effectiveMaxTurns; turn++) {
     if (typeof onTurnProgress === 'function') {
@@ -729,26 +1263,131 @@ async function runMultiTurnCodingLoop({
       });
     }
 
-    const chatResp = await callOllamaChat(baseUrl, modelTag, messages, { fetchFn });
-    const rawContent =
-      (chatResp && chatResp.message && chatResp.message.content) ||
-      (chatResp && chatResp.response) ||
-      '';
+    let rawContent = '';
+    if (turn === 1 && useFusion && fusionPanel.length >= 2) {
+      const fusionRes = await runCodingFusionTurn({
+        baseUrl,
+        panel: fusionPanel,
+        messages,
+        fetchFn,
+        onTurnProgress,
+        turn,
+        maxTurns: effectiveMaxTurns,
+      });
+      rawContent = fusionRes.rawContent || '';
+      fusionUsed = Boolean(fusionRes.usedFusion);
+      specialistsResponded = Array.isArray(fusionRes.specialistsResponded) ? fusionRes.specialistsResponded : [];
+    } else {
+      const chatResp = await callOllamaChat(baseUrl, modelTag, messages, { fetchFn });
+      rawContent = extractChatResponseText(chatResp);
+    }
 
     messages.push({ role: 'assistant', content: rawContent });
     const parsed = parseModelTurnResponse(rawContent);
     lastParsed = parsed;
+
+    // Interactive Antigravity-style clarification: stop and ask user in chat before writing files
+    if (parsed.needsClarification && parsed.questions.length > 0 && parsed.edits.length === 0) {
+      turnRecords.push({
+        turn,
+        needsClarification: true,
+        questions: parsed.questions,
+        plan: parsed.plan,
+        edits: [],
+        testCommand: null,
+        verification: { exitCode: 0, skipped: true, clarificationRequested: true },
+        passed: true,
+      });
+      if (typeof onTurnProgress === 'function') {
+        onTurnProgress({
+          phase: 'turn_complete',
+          turn,
+          maxTurns: effectiveMaxTurns,
+          passed: true,
+          needsClarification: true,
+          exitCode: 0,
+        });
+      }
+
+      const fusionSummaryLine =
+        useFusion && fusionPanel.length >= 2
+          ? `- **Coding Fusion Panel:** \`${fusionPanel.join('`, `')}\` (${fusionUsed ? `synthesized via ${specialistsResponded.length} specialists` : 'single-model fallback'})`
+          : '';
+      const ackText = String(parsed.finalAnswer || parsed.summary || parsed.plan || '').trim();
+      const questionsBlock = parsed.questions.map((q, idx) => `${idx + 1}. ${q}`).join('\n');
+      const clarifyMarkdown = [
+        `### 💬 Quick Clarification Before Building (\`${modelTag}\`)`,
+        '',
+        fusionSummaryLine,
+        ackText ? `\n${ackText}` : '',
+        '',
+        questionsBlock,
+        '',
+        "*Reply right here in chat with your answers and I'll build, save, and verify the code.*",
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      return {
+        ok: true,
+        verified: true,
+        needsClarification: true,
+        questions: parsed.questions,
+        model: modelTag,
+        pulled: ensureRes.pulled,
+        totalTurns: turnRecords.length,
+        turns: turnRecords,
+        plan: parsed.plan,
+        edits: [],
+        savedFiles: [],
+        fusion: {
+          enabled: Boolean(useFusion),
+          used: fusionUsed,
+          panel: fusionPanel,
+          specialistsResponded,
+        },
+        historyTurnsUsed: historyMessages.length,
+        summary: parsed.summary,
+        finalAnswer: parsed.finalAnswer,
+        verification: { exitCode: 0, skipped: true, clarificationRequested: true },
+        leangate: { passed: true, gate: 'clarification_pending', details: 'Waiting for user answers before writing files' },
+        markdown: clarifyMarkdown,
+      };
+    }
+
+    let editErrors = [];
     if (parsed.edits.length > 0) {
-      allEdits = parsed.edits;
+      parsed.edits.forEach((ed, idx) => {
+        if (!ed || typeof ed !== 'object') return;
+        const key = String(ed.file || ed.path || `__anon_${turn}_${idx}`);
+        allEditsMap.set(key, ed);
+      });
+      allEdits = Array.from(allEditsMap.values());
       if (typeof applyEditsFn === 'function') {
         await applyEditsFn(parsed.edits, workspaceRoot);
+      } else if (writeFiles || dryRun) {
+        const editRes = await applyWorkspaceEdits(parsed.edits, workspaceRoot, {
+          dryRun: Boolean(dryRun) || !writeFiles,
+          vscodeApi,
+        });
+        for (const sf of editRes.savedFiles) {
+          savedFilesMap.set(sf.file, sf);
+        }
+        editErrors = editRes.errors || [];
       }
     }
 
     let execResult = null;
     let passedThisTurn = false;
 
-    if (parsed.testCommand) {
+    if (editErrors.length > 0) {
+      execResult = {
+        exitCode: 1,
+        stdout: '',
+        stderr: `File edit error(s):\n${editErrors.map((e) => `${e.file}: ${e.error}`).join('\n')}`,
+      };
+      passedThisTurn = false;
+    } else if (parsed.testCommand) {
       if (typeof onTurnProgress === 'function') {
         onTurnProgress({
           phase: 'verify_command',
@@ -825,6 +1464,7 @@ async function runMultiTurnCodingLoop({
     });
   }
 
+  const savedFiles = Array.from(savedFilesMap.values());
   const targetFiles = allEdits.map((e) => e && (e.file || e.path)).filter(Boolean);
   const leangateResult =
     typeof runLeanGateFn === 'function'
@@ -846,14 +1486,36 @@ async function runMultiTurnCodingLoop({
   const leangatePassed = Boolean(leangateResult && leangateResult.passed);
   const overallVerified = Boolean(verificationPassed && leangatePassed);
 
+  const savedFilesSection = savedFiles.length
+    ? [
+        '',
+        `**${dryRun ? 'Planned File Edits (Dry Run)' : 'Saved Workspace Files'} (${savedFiles.length}):**`,
+        ...savedFiles.map((sf) => {
+          const fileUri = `file:///${String(sf.absPath || '').replace(/\\/g, '/')}`;
+          return `- [${sf.file}](${fileUri}) (\`${sf.action}\`, \`${sf.bytes} B\`)`;
+        }),
+      ].join('\n')
+    : '';
+
+  const fusionSummaryLine =
+    useFusion && fusionPanel.length >= 2
+      ? `- **Coding Fusion Panel:** \`${fusionPanel.join('`, `')}\` (${fusionUsed ? `synthesized via ${specialistsResponded.length} specialists` : 'single-model fallback'})`
+      : '';
+
+  const naturalBody = lastParsed && (lastParsed.finalAnswer || lastParsed.summary)
+    ? String(lastParsed.finalAnswer || lastParsed.summary).trim()
+    : '';
+
   const markdown = [
     `### 🐸 OpenFrogNano-4B Multi-Turn Loop-RL (\`${modelTag}\`)`,
+    naturalBody ? `\n${naturalBody}` : '',
+    lastParsed && lastParsed.plan && lastParsed.plan !== naturalBody ? `\n**Approach:** ${lastParsed.plan}` : '',
+    savedFilesSection,
     '',
-    `- **Turns Executed:** \`${turnRecords.length}/${effectiveMaxTurns}\``,
-    `- **Execution Verification:** \`${verificationPassed ? 'PASSED' : 'FAILED'}\``,
-    `- **LeanGate Verification:** \`${leangatePassed ? 'PASSED' : 'FAILED'}\` (\`${(leangateResult && leangateResult.gate) || 'leangate'}\`)`,
-    lastParsed && lastParsed.plan ? `\n**Plan:** ${lastParsed.plan}` : '',
-    lastParsed && lastParsed.finalAnswer ? `\n${lastParsed.finalAnswer}` : '',
+    '---',
+    `- **Turns Executed:** \`${turnRecords.length}/${effectiveMaxTurns}\` · **Execution Verification:** \`${verificationPassed ? 'PASSED' : 'FAILED'}\` · **LeanGate Verification:** \`${leangatePassed ? 'PASSED' : 'FAILED'}\` (\`${(leangateResult && leangateResult.gate) || 'leangate'}\`)`,
+    historyMessages.length ? `- **Chat History Carried:** \`${historyMessages.length} message(s)\`` : '',
+    fusionSummaryLine,
     !leangatePassed && leangateResult && leangateResult.details ? `\n**LeanGate Details:** ${leangateResult.details}` : '',
   ]
     .filter(Boolean)
@@ -862,12 +1524,22 @@ async function runMultiTurnCodingLoop({
   return {
     ok: overallVerified,
     verified: overallVerified,
+    needsClarification: false,
+    questions: [],
     model: modelTag,
     pulled: ensureRes.pulled,
     totalTurns: turnRecords.length,
     turns: turnRecords,
     plan: lastParsed ? lastParsed.plan : '',
     edits: allEdits,
+    savedFiles,
+    fusion: {
+      enabled: Boolean(useFusion),
+      used: fusionUsed,
+      panel: fusionPanel,
+      specialistsResponded,
+    },
+    historyTurnsUsed: historyMessages.length,
     summary: lastParsed ? lastParsed.summary : '',
     finalAnswer: lastParsed ? lastParsed.finalAnswer : '',
     verification: lastVerification,
@@ -885,5 +1557,10 @@ module.exports = {
   parseTestCommandArgv,
   parseModelTurnResponse,
   inspectEditsForHygiene,
+  resolveWorkspaceSafePath,
+  applyWorkspaceEdits,
+  extractChatHistoryMessages,
+  selectCodingFusionPanel,
+  runCodingFusionTurn,
   runMultiTurnCodingLoop,
 };
