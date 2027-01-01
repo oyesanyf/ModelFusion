@@ -620,6 +620,84 @@ function resolveDirectorPaths(options = {}) {
   };
 }
 
+function resolveDefaultChromeCdpUserDataDir(options = {}) {
+  const explicit = (options && (options.cdpUserDataDir || options.cdp_user_data_dir))
+    ? String(options.cdpUserDataDir || options.cdp_user_data_dir).trim()
+    : '';
+  if (explicit) return path.resolve(explicit);
+  const envDir = process.env.HUGOS_CHROME_CDP_DIR ? String(process.env.HUGOS_CHROME_CDP_DIR).trim() : '';
+  if (envDir) return path.resolve(envDir);
+  const localApp = process.env.LOCALAPPDATA ? String(process.env.LOCALAPPDATA).trim() : '';
+  const rawDir = localApp
+    ? path.join(localApp, 'HugOS_Chrome_CDP')
+    : path.join(os.homedir(), '.hugos_chrome_cdp');
+  return path.resolve(rawDir);
+}
+
+function findChromeBrowserBinary(explicitPath = null, opts = {}) {
+  const allowFallback = !(opts && opts.fallback === false);
+  const candidates = [];
+  const seen = new Set();
+  const addCand = (p) => {
+    if (!p || !String(p).trim()) return;
+    const norm = path.resolve(String(p).trim());
+    const key = process.platform === 'win32' ? norm.toLowerCase() : norm;
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(norm);
+    }
+  };
+
+  if (explicitPath && String(explicitPath).trim()) {
+    addCand(explicitPath);
+  }
+  if (allowFallback) {
+    if (process.env.HUGOS_CHROME_PATH && String(process.env.HUGOS_CHROME_PATH).trim()) {
+      addCand(process.env.HUGOS_CHROME_PATH);
+    }
+    if (process.platform === 'win32') {
+      const pf = (process.env.ProgramFiles && process.env.ProgramFiles.trim())
+        || (process.env.PROGRAMFILES && process.env.PROGRAMFILES.trim())
+        || '';
+      const pf86 = (process.env['ProgramFiles(x86)'] && process.env['ProgramFiles(x86)'].trim()) || '';
+      const localApp = (process.env.LOCALAPPDATA && process.env.LOCALAPPDATA.trim()) || '';
+
+      if (pf) addCand(path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+      addCand('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+
+      if (pf86) addCand(path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+      addCand('C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe');
+
+      if (localApp) addCand(path.join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+
+      if (pf86) addCand(path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+      addCand('C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe');
+      if (pf) addCand(path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+      addCand('C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe');
+    } else if (process.platform === 'darwin') {
+      addCand('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+      addCand('/Applications/Chromium.app/Contents/MacOS/Chromium');
+      addCand('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge');
+    } else {
+      addCand('/usr/bin/google-chrome');
+      addCand('/usr/bin/google-chrome-stable');
+      addCand('/usr/bin/chromium');
+      addCand('/usr/bin/chromium-browser');
+      addCand('/snap/bin/chromium');
+      addCand('/usr/bin/microsoft-edge');
+    }
+  }
+
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
 function writeJsonAtomic(filePath, dataObj) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -3749,7 +3827,21 @@ class DirectorDaemon {
       proxy: options.proxy || 'auto',
       stages: options.stages || null,
       useVision: (options.useVision !== undefined ? options.useVision : options.use_vision) !== false,
-      autoLaunchBrowser: Boolean(options.autoLaunchBrowser !== undefined ? options.autoLaunchBrowser : options.auto_launch_browser),
+      cdpUserDataDir: resolveDefaultChromeCdpUserDataDir(options),
+      cdpAutoLaunchCooldownMs: Number(options.cdpAutoLaunchCooldownMs || 15 * 60 * 1000),
+      autoLaunchBrowser: (() => {
+        const hasExplicit = options.autoLaunchBrowser !== undefined || options.auto_launch_browser !== undefined;
+        if (hasExplicit) {
+          return Boolean(options.autoLaunchBrowser !== undefined ? options.autoLaunchBrowser : options.auto_launch_browser);
+        }
+        if (process.env.HUGOS_DISABLE_CDP_AUTO_LAUNCH === '1' || process.env.RFCHUNT_OFFLINE === '1') {
+          return false;
+        }
+        if (options.bridge != null && typeof options.wakeCdpBrowserHook !== 'function') {
+          return false;
+        }
+        return true;
+      })(),
       includeVdp: Boolean(options.includeVdp !== undefined ? options.includeVdp : options.include_vdp),
       monorepoDiffFirst: (options.monorepoDiffFirst !== undefined ? options.monorepoDiffFirst : options.monorepo_diff_first) !== false,
       monorepoFullTreeFallback: Boolean(options.monorepoFullTreeFallback !== undefined ? options.monorepoFullTreeFallback : options.monorepo_full_tree_fallback),
@@ -3793,6 +3885,7 @@ class DirectorDaemon {
     this._activeLoopPromise = null;
     this._activeCyclePromise = null;
     this._currentCycleVerbose = undefined;
+    this._lastCdpAutoLaunchAttemptMs = 0;
     this._disposed = false;
 
     this.state = this._loadInitialState();
@@ -4503,6 +4596,12 @@ class DirectorDaemon {
       ? params.autoLaunchBrowser
       : params.auto_launch_browser;
     if (rawAutoLaunch !== undefined) this.defaultConfig.autoLaunchBrowser = Boolean(rawAutoLaunch);
+    const rawCdpUserDataDir = params.cdpUserDataDir !== undefined
+      ? params.cdpUserDataDir
+      : params.cdp_user_data_dir;
+    if (rawCdpUserDataDir !== undefined && String(rawCdpUserDataDir).trim()) {
+      this.defaultConfig.cdpUserDataDir = resolveDefaultChromeCdpUserDataDir({ cdpUserDataDir: rawCdpUserDataDir });
+    }
     const rawAutoPost = params.autoPostDrafts !== undefined ? params.autoPostDrafts : params.auto_post_drafts;
     if (rawAutoPost !== undefined) this.defaultConfig.autoPostDrafts = Boolean(rawAutoPost);
     const rawLocalOnly = params.localOnlyDrafts !== undefined ? params.localOnlyDrafts : params.local_only_drafts;
@@ -4785,6 +4884,201 @@ class DirectorDaemon {
       }
     }
     return { attempted: true, recovered: false, binary: cliBin };
+  }
+
+  async _ensureChromeCdpRunning(
+    cdpPort = this.cdpPort,
+    targetUrl = 'https://hackerone.com/bugs?view=draft&substates[]=editing',
+    cycleOptions = {},
+    opts = {}
+  ) {
+    const {
+      force = false,
+      reason = 'on_demand',
+      requireExistingProfile = false,
+    } = (opts && typeof opts === 'object') ? opts : {};
+
+    if (cycleOptions && cycleOptions.dryRun === true) {
+      return { attempted: false, recovered: false, reason: 'dry_run' };
+    }
+    if (process.env.RFCHUNT_OFFLINE === '1' || process.env.HUGOS_DISABLE_CDP_AUTO_LAUNCH === '1') {
+      return {
+        attempted: false,
+        recovered: false,
+        reason: process.env.RFCHUNT_OFFLINE === '1' ? 'offline_mode' : 'auto_launch_disabled',
+      };
+    }
+
+    const portNum = Number(cdpPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { attempted: false, recovered: false, reason: 'invalid_cdp_port', cdp_port: cdpPort };
+    }
+
+    let normalizedUrl = '';
+    try {
+      const rawUrl = String(targetUrl || '').trim();
+      if (!rawUrl || /[\x00-\x1f\s]/.test(rawUrl)) {
+        return { attempted: false, recovered: false, reason: 'invalid_target_url', target_url: targetUrl };
+      }
+      const parsedUrl = new URL(rawUrl);
+      if (parsedUrl.protocol !== 'https:') {
+        return { attempted: false, recovered: false, reason: 'non_https_target_url', target_url: targetUrl };
+      }
+      const host = String(parsedUrl.hostname || '').trim().toLowerCase();
+      if (host !== 'hackerone.com' && !host.endsWith('.hackerone.com')) {
+        return { attempted: false, recovered: false, reason: 'disallowed_target_host', target_url: targetUrl };
+      }
+      normalizedUrl = parsedUrl.toString();
+    } catch (_) {
+      return { attempted: false, recovered: false, reason: 'invalid_target_url', target_url: targetUrl };
+    }
+
+    const probe = await getLoopbackJson('/json/version', portNum, 400);
+    if (probe.ok) {
+      return { attempted: false, already_online: true, recovered: true, cdp_port: portNum, probe };
+    }
+
+    const userDataDir = resolveDefaultChromeCdpUserDataDir({
+      cdpUserDataDir: (cycleOptions && (cycleOptions.cdpUserDataDir || cycleOptions.cdp_user_data_dir))
+        || this.defaultConfig.cdpUserDataDir,
+    });
+
+    if (requireExistingProfile && !force && !fs.existsSync(userDataDir)) {
+      return {
+        attempted: false,
+        recovered: false,
+        reason: 'profile_not_initialized',
+        user_data_dir: userDataDir,
+        cdp_port: portNum,
+      };
+    }
+
+    const cooldownMs = Number(this.defaultConfig.cdpAutoLaunchCooldownMs || 15 * 60 * 1000);
+    if (!force && this._lastCdpAutoLaunchAttemptMs > 0 && (Date.now() - this._lastCdpAutoLaunchAttemptMs) < cooldownMs) {
+      return {
+        attempted: false,
+        recovered: false,
+        reason: 'cooldown_active',
+        cdp_port: portNum,
+        user_data_dir: userDataDir,
+      };
+    }
+
+    this._lastCdpAutoLaunchAttemptMs = Date.now();
+
+    if (typeof this.options.wakeCdpBrowserHook === 'function') {
+      await this.options.wakeCdpBrowserHook({
+        cdpPort: portNum,
+        targetUrl: normalizedUrl,
+        userDataDir,
+        reason,
+        force,
+      });
+      const recheck = await getLoopbackJson('/json/version', portNum, 400);
+      return {
+        attempted: true,
+        recovered: Boolean(recheck.ok),
+        via: 'wakeCdpBrowserHook',
+        cdp_port: portNum,
+        user_data_dir: userDataDir,
+        target_url: normalizedUrl,
+        probe: recheck,
+      };
+    }
+
+    const chromeBin = findChromeBrowserBinary(
+      (cycleOptions && cycleOptions.chromeExecutable) || this.options.chromeExecutable
+    );
+    if (!chromeBin) {
+      return {
+        attempted: false,
+        recovered: false,
+        reason: 'chrome_binary_not_found',
+        cdp_port: portNum,
+        user_data_dir: userDataDir,
+      };
+    }
+
+    fs.mkdirSync(userDataDir, { recursive: true });
+    const argv = [
+      `--remote-debugging-port=${portNum}`,
+      `--user-data-dir=${userDataDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      normalizedUrl,
+    ];
+    try {
+      const child = spawn(chromeBin, argv, {
+        cwd: path.dirname(chromeBin),
+        detached: true,
+        windowsHide: false,
+        shell: false,
+        stdio: 'ignore',
+      });
+      child.unref();
+    } catch (spawnErr) {
+      return {
+        attempted: true,
+        recovered: false,
+        browser: chromeBin,
+        user_data_dir: userDataDir,
+        cdp_port: portNum,
+        target_url: normalizedUrl,
+        reason: 'chrome_spawn_failed',
+        error: spawnErr && spawnErr.message ? spawnErr.message : String(spawnErr),
+      };
+    }
+
+    const abortSignal = (cycleOptions && cycleOptions.signal)
+      || (this._activeAbortController && this._activeAbortController.signal)
+      || null;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      if (abortSignal && abortSignal.aborted) {
+        return {
+          attempted: true,
+          recovered: false,
+          browser: chromeBin,
+          user_data_dir: userDataDir,
+          cdp_port: portNum,
+          target_url: normalizedUrl,
+          reason: 'aborted',
+        };
+      }
+      await new Promise((r) => setTimeout(r, 500));
+      if (abortSignal && abortSignal.aborted) {
+        return {
+          attempted: true,
+          recovered: false,
+          browser: chromeBin,
+          user_data_dir: userDataDir,
+          cdp_port: portNum,
+          target_url: normalizedUrl,
+          reason: 'aborted',
+        };
+      }
+      const probeAfter = await getLoopbackJson('/json/version', portNum, 400);
+      if (probeAfter.ok) {
+        return {
+          attempted: true,
+          recovered: true,
+          browser: chromeBin,
+          user_data_dir: userDataDir,
+          cdp_port: portNum,
+          target_url: normalizedUrl,
+          probe: probeAfter,
+        };
+      }
+    }
+
+    return {
+      attempted: true,
+      recovered: false,
+      browser: chromeBin,
+      user_data_dir: userDataDir,
+      cdp_port: portNum,
+      target_url: normalizedUrl,
+      reason: 'cdp_startup_timeout',
+    };
   }
 
   _spawnLoggedProcess(channelKey, exe, argv, cwd, label, abortSignal, timeoutMs = 600000, extraEnv = null) {
@@ -5824,6 +6118,9 @@ class DirectorDaemon {
           const useVision = cycleOptions.useVision !== undefined
             ? Boolean(cycleOptions.useVision)
             : (this.defaultConfig.useVision !== false);
+          const allowAutoLaunch = cycleOptions.autoLaunchBrowser !== undefined
+            ? Boolean(cycleOptions.autoLaunchBrowser)
+            : Boolean(this.defaultConfig.autoLaunchBrowser);
           this._logVerbose(
             'hackerone_vision_cdp',
             `Probing live Chrome CDP :${this.cdpPort} + moondream vision on ${hackeroneUrl}...`,
@@ -5835,6 +6132,28 @@ class DirectorDaemon {
             summary.vision_summary = stageRec.key_output;
             stageRec.details = { planned_url: hackeroneUrl, cdp_port: this.cdpPort, use_vision: useVision };
           } else {
+            if (allowAutoLaunch) {
+              const cdpFastProbe = await getLoopbackJson('/json/version', this.cdpPort, 400);
+              if (!cdpFastProbe.ok) {
+                const cdpWake = await this._ensureChromeCdpRunning(
+                  this.cdpPort,
+                  hackeroneUrl,
+                  Object.assign({}, cycleOptions, { signal }),
+                  {
+                    force: Boolean(cycleOptions.autoLaunchBrowser === true),
+                    reason: 'stage3_hackerone_vision_cdp',
+                    requireExistingProfile: true,
+                  }
+                );
+                if (cdpWake && cdpWake.attempted) {
+                  this._logVerbose(
+                    'hackerone_vision_cdp',
+                    `On-demand Chrome CDP :${this.cdpPort} auto-launch (${cdpWake.user_data_dir || 'HugOS_Chrome_CDP'}): recovered=${Boolean(cdpWake.recovered)}${cdpWake.reason ? ` (${cdpWake.reason})` : ''}`,
+                    cycleOptions
+                  );
+                }
+              }
+            }
             let resp = null;
             let visionPostErr = null;
             if (stage1ServerOnline === false) {
@@ -5856,7 +6175,7 @@ class DirectorDaemon {
                     program_handle: activeProgram !== 'generic' ? activeProgram : undefined,
                     action: 'check_inbox',
                     live_cdp: true,
-                    auto_launch_browser: Boolean(cycleOptions.autoLaunchBrowser || this.defaultConfig.autoLaunchBrowser),
+                    auto_launch_browser: allowAutoLaunch,
                     cdp_port: this.cdpPort,
                     use_vision: useVision,
                     goal: `Inspect ${hackeroneUrl} with HackerOne computer vision and live CDP`,
@@ -9211,26 +9530,54 @@ class DirectorDaemon {
               );
 
               if (!cdpProbe.ok && hasPendingPortalDrafts) {
-                if (Boolean(cycleOptions.autoLaunchBrowser || this.defaultConfig.autoLaunchBrowser) && stage1ServerOnline !== false) {
+                const allowAutoLaunch = cycleOptions.autoLaunchBrowser !== undefined
+                  ? Boolean(cycleOptions.autoLaunchBrowser)
+                  : Boolean(this.defaultConfig.autoLaunchBrowser);
+                if (allowAutoLaunch) {
+                  const userDataDir = resolveDefaultChromeCdpUserDataDir({
+                    cdpUserDataDir: cycleOptions.cdpUserDataDir || cycleOptions.cdp_user_data_dir || this.defaultConfig.cdpUserDataDir,
+                  });
                   this._logVerbose(
                     'qa_and_handoff',
-                    `Chrome CDP :${this.cdpPort} offline with pending drafts — attempting best-effort browser wake...`,
+                    `Chrome CDP :${this.cdpPort} offline with ${portalBatchCount || existingPortalIntentsCount} pending draft(s) — auto-launching Chrome (${userDataDir}) on demand...`,
                     cycleOptions
                   );
-                  await postLoopbackJson(
-                    '/api/rfchunt/hackerone-vision',
+                  const wakeRes = await this._ensureChromeCdpRunning(
+                    this.cdpPort,
+                    portalDraftsUrl,
+                    Object.assign({}, cycleOptions, { signal }),
                     {
-                      url: portalDraftsUrl,
-                      action: 'stage_draft',
-                      live_cdp: true,
-                      auto_launch_browser: true,
-                      cdp_port: this.cdpPort,
-                      use_vision: false,
-                    },
-                    this.serverPort,
-                    20000
-                  ).catch(() => null);
-                  cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
+                      force: true,
+                      reason: 'stage7e_save_portal_drafts',
+                      requireExistingProfile: false,
+                    }
+                  );
+                  if (wakeRes && wakeRes.recovered) {
+                    cdpProbe = wakeRes.probe || await getLoopbackJson('/json/version', this.cdpPort, 1500);
+                  }
+                  if (!cdpProbe.ok && stage1ServerOnline !== false) {
+                    await postLoopbackJson(
+                      '/api/rfchunt/hackerone-vision',
+                      {
+                        url: portalDraftsUrl,
+                        action: 'stage_draft',
+                        live_cdp: true,
+                        auto_launch_browser: true,
+                        cdp_port: this.cdpPort,
+                        use_vision: false,
+                      },
+                      this.serverPort,
+                      20000
+                    ).catch(() => null);
+                    cdpProbe = await getLoopbackJson('/json/version', this.cdpPort, 1500);
+                  }
+                  if (cdpProbe.ok) {
+                    this._logVerbose(
+                      'qa_and_handoff',
+                      `Chrome CDP :${this.cdpPort} auto-launched cleanly — proceeding with Stage 7e bb_save_portal_drafts`,
+                      cycleOptions
+                    );
+                  }
                 }
               }
 
@@ -9801,6 +10148,16 @@ function parseCliArgs(argv) {
   out.enableCyberStrikeAi = !out['no-cyberstrike-ai'];
   out.cyberStrikeMode = typeof out['cyberstrike-mode'] === 'string' ? out['cyberstrike-mode'] : 'audit';
   out.enableLeanGatePathAccuracy = !out['no-leangate-path-accuracy'];
+  if (out['no-auto-launch'] || out['no-auto-launch-browser']) {
+    out.autoLaunchBrowser = false;
+  } else if (out['auto-launch'] !== undefined || out['auto-launch-browser'] !== undefined) {
+    out.autoLaunchBrowser = (
+      out['auto-launch'] !== 'false' &&
+      out['auto-launch'] !== false &&
+      out['auto-launch-browser'] !== 'false' &&
+      out['auto-launch-browser'] !== false
+    );
+  }
   return out;
 }
 
@@ -9830,7 +10187,8 @@ if (require.main === module) {
       createVerificationZip: !args['no-poc-zip'],
       runSandboxVerification: !args['no-sandbox'],
       useVision: !args['no-vision'],
-      autoLaunchBrowser: Boolean(args['auto-launch'] || args['auto-launch-browser']),
+      autoLaunchBrowser: args.autoLaunchBrowser,
+      cdpUserDataDir: typeof args['cdp-user-data-dir'] === 'string' ? args['cdp-user-data-dir'] : undefined,
       verbose: args.quiet ? false : (args.verbose !== undefined ? Boolean(args.verbose) : true),
       stages: typeof args.stages === 'string' ? args.stages : undefined,
       hackeroneUrl: typeof args['hackerone-url'] === 'string' ? args['hackerone-url'] : undefined,
@@ -9900,6 +10258,8 @@ module.exports = {
   isProcessAlive,
   killChildTree,
   resolveDirectorPaths,
+  resolveDefaultChromeCdpUserDataDir,
+  findChromeBrowserBinary,
   writeJsonAtomic,
   appendNdjson,
   readDirectorLock,
