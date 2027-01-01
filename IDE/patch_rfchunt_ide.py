@@ -766,7 +766,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  const _codeMode = _evolveModeCode ? \"evolve\" : ((participantRole === \"code\" && cmd) ? cmd : \"fusion\");\n"
         f"                  const _cleanedCodePrompt = prompt.replace(/^\\/?(?:code|coding|openfrognano|evolve)\\b\\s*/i, \"\").replace(/--(?:dry-run|preview|no-save|no-fusion|single)\\b/gi, \"\").trim();\n"
         f"                  const _modeTagCode = (participantRole === \"code\" && cmd && ![\"code\", \"coding\", \"openfrognano\"].includes(cmd)) ? `[/${{cmd}}] ` : (_evolveModeCode ? \"[/evolve] \" : \"\");\n"
-        f"                  const _codeGoal = (_modeTagCode + (_cleanedCodePrompt || prompt || (cmd ? `Run /${{cmd}} on active file` : \"Inspect and assist with workspace code\"))).trim();\n"
+        '                  const _codeGoal = (_modeTagCode + (_cleanedCodePrompt || prompt || (cmd ? `Run /${cmd} on active file` : "Inspect and assist with workspace code"))).trim();\n'
         f"                  stream.progress(_evolveModeCode ? \"Running OpenEvolve + Coding Fusion + Workspace Save + LeanGate...\" : (_useFusionCode ? \"Running Coding Fusion (OpenFrogNano-4B + local Ollama coders) + Loop-RL + LeanGate...\" : \"Running OpenFrogNano-4B Multi-Turn Loop-RL coding loop + LeanGate verification...\"));\n"
         f"                  const _loopFn = typeof _bridge.runMultiTurnCodingLoop === \"function\"\n"
         f"                    ? _bridge.runMultiTurnCodingLoop\n"
@@ -887,7 +887,7 @@ def _inject_rfchunt_chat_participants(content: str) -> Tuple[str, bool]:
         f"                  stream.progress(\"Connecting to live Chromium CDP for HackerOne HITL workflow...\");\n"
         f"                  const res = await _bridge.runHackerOneInteractiveInIde({{\n"
         f"                    action,\n"
-        f"                    goal: prompt || (cmd ? `hackerone ${{cmd}}` : \"hackerone check_inbox\"),\n"
+        '                    goal: prompt || (cmd ? `hackerone ${cmd}` : "hackerone check_inbox"),\n'
         f"                    liveCdp: true,\n"
         f"                    autoLaunchBrowser: true,\n"
         f"                    cdpPort: 9222,\n"

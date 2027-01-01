@@ -646,19 +646,22 @@ class TestIdeDirectorPatcherAndBridgeRegressions(unittest.TestCase):
             stats = patch_mod.patch_ide_tree(root, Path(r"d:\harfile\rfchunt"))
             self.assertEqual(stats["errors"], 0, stats)
             pkg = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
-            for pid in ("hugos.hackerone", "hugos.rfchunt"):
-                cmds = {
-                    c["name"]
-                    for p in pkg["contributes"]["chatParticipants"]
-                    if p.get("id") == pid
-                    for c in p.get("commands", [])
-                }
-                self.assertIn("inspect-scope", cmds)
-                self.assertIn("scope-schema", cmds)
-                self.assertIn("code", cmds)
-                self.assertEqual(len(cmds), 20)
+            by_id = {p.get("id"): p for p in pkg["contributes"]["chatParticipants"] if isinstance(p, dict)}
+            for legacy_pid in ("hugos.hackerone", "hugos.rfchunt", "hugos.hunt247", "hugos.raptor", "hugos.formal"):
+                self.assertNotIn(legacy_pid, by_id)
+            self.assertIn("hugos.director", by_id)
+            self.assertIn("hugos.code", by_id)
+            self.assertIn("hugos.help", by_id)
+            director_cmds = {c["name"] for c in by_id["hugos.director"].get("commands", [])}
+            self.assertTrue({"start", "run", "pause", "resume", "stop", "status", "plan", "sync-drafts", "scope", "raptor", "formal"}.issubset(director_cmds))
+            self.assertEqual(len(director_cmds), 11)
+            code_cmds = {c["name"] for c in by_id["hugos.code"].get("commands", [])}
+            self.assertEqual(code_cmds, {"fusion", "evolve", "fix", "test", "review"})
             ext_js = (ext_dir / "dist" / "extension.js").read_text(encoding="utf-8")
             self.assertIn("runInspectScopeSchemaCommandAsync", ext_js)
+            self.assertIn("inspect-scope", ext_js)
+            self.assertIn("scope-schema", ext_js)
+            self.assertIn('createChatParticipant("hugos.code"', ext_js)
 
         build_msi = (IDE_DIR / "build_msi.ps1").read_text(encoding="utf-8")
         self.assertIn("trackedSkillsSrc", build_msi)
