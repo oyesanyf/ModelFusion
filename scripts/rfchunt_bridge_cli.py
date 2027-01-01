@@ -1135,8 +1135,6 @@ def _cmd_phi_pii_scan(
     rfchunt_root: Path,
     stdin_data: Mapping[str, Any],
 ) -> int:
-    import hashlib
-    import hmac
     from engine.phi_scanner import PhiScanner, _normalize_scan_profile
 
     target = _coalesce_str(ns.target, stdin_data, "target", "target_path", "targetPath") or None
@@ -1210,14 +1208,14 @@ def _cmd_phi_pii_scan(
         findings = list(res.get("findings") or [])
         scrubbed_preview = "\n".join(str(f.get("evidence") or "") for f in findings[:5])[:500]
         commitments = [str(f.get("zk_commitment")) for f in findings if f.get("zk_commitment")]
-        overall_hex = hmac.new(
-            b"redactx_salt_overall",
-            scrubbed_preview.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
+        _, proof = scanner.guard.scrub_and_prove(
+            scrubbed_preview,
+            entities=[],
+            scan_profile=profile,
+        )
         quarantine_proof = {
-            "commitment_hash": overall_hex,
-            "proof_epoch_secs": int(time.time()),
+            "commitment_hash": proof.commitment_hash,
+            "proof_epoch_secs": proof.proof_epoch_secs,
             "redacted_entity_count": len(commitments),
             "zero_leakage_verified": bool(res.get("zero_leakage_enforced", True)),
             "entity_commitments": commitments[:50],
