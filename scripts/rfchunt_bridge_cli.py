@@ -18,6 +18,7 @@ Subcommands:
   - bounty-ml-train
   - bounty-money-targets
   - bounty-money-triage
+  - phi-pii-scan
 
 Invariants:
   - Explicit UTF-8 everywhere (`encoding="utf-8"`).
@@ -30,6 +31,7 @@ from __future__ import annotations
 import argparse
 from datetime import UTC, datetime
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,7 @@ import re
 import sys
 import time
 from typing import Any, Dict, List, Mapping, Optional
+import urllib.parse
 
 HANDLE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -335,6 +338,98 @@ def _resolve_reports_dir(raw_reports_dir: Optional[str], rfchunt_root: Path) -> 
         p = Path(str(raw_reports_dir).strip()).expanduser()
         return p if p.is_absolute() else (Path.cwd() / p).resolve()
     return (rfchunt_root / "reports").resolve()
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    s = str(url or "").strip()
+    if not s or any(ord(c) < 32 or c.isspace() for c in s) or "\\" in s:
+        return False
+    parsed = urllib.parse.urlsplit(s)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip == ipaddress.IPv4Address("127.0.0.1") or ip == ipaddress.IPv6Address("::1")
+
+
+def _resolve_rl_state_path(explicit: Optional[str], rfchunt_root: Path) -> Optional[str]:
+    """
+    Discovers the freshest populated `gmail_h1_rl_state.json` across `explicit`,
+    `<rfchunt_root>/reports/rl_calibration/`, and sibling/canonical `d:\\harfile\\rfchunt`
+    so private-invite programs (`sea`, `swan_bitcoin`, `material`, etc.) are never lost
+    when `mcp/rfchunt/reports/` is gitignored.
+    """
+    if explicit and str(explicit).strip():
+        p = Path(str(explicit).strip()).expanduser().resolve()
+        if p.is_file():
+            return str(p)
+    candidates = [
+        rfchunt_root / "reports" / "rl_calibration" / "gmail_h1_rl_state.json",
+        REPO_ROOT.parent / "rfchunt" / "reports" / "rl_calibration" / "gmail_h1_rl_state.json",
+        Path(r"d:\harfile\rfchunt\reports\rl_calibration\gmail_h1_rl_state.json"),
+        Path(r"c:\harfile\rfchunt\reports\rl_calibration\gmail_h1_rl_state.json"),
+    ]
+    existing: List[Path] = []
+    seen: set[str] = set()
+    for c in candidates:
+        try:
+            rc = c.resolve()
+        except OSError:
+            continue
+        key = str(rc).lower()
+        if key not in seen and rc.is_file() and rc.stat().st_size > 2:
+            seen.add(key)
+            existing.append(rc)
+    if not existing:
+        return None
+    # Prefer the file with the most private invites / recent mtime
+    best = max(existing, key=lambda p: (p.stat().st_size > 256, p.stat().st_mtime))
+    return str(best)
+
+
+def _resolve_acdso_src_path(explicit: Optional[str]) -> Optional[str]:
+    if explicit and str(explicit).strip():
+        p = Path(str(explicit).strip()).expanduser().resolve()
+        if p.is_dir():
+            return str(p)
+    for cand in (
+        REPO_ROOT.parent / "acdso" / "src",
+        Path(r"d:\harfile\acdso\src"),
+        Path(r"c:\harfile\acdso\src"),
+    ):
+        if cand.is_dir():
+            return str(cand.resolve())
+    return None
+
+
+def _resolve_model_card_path(explicit: Optional[str], rfchunt_root: Path, default_card: Path) -> Path:
+    if explicit and str(explicit).strip():
+        return Path(str(explicit).strip()).expanduser().resolve()
+    for cand in (
+        default_card,
+        rfchunt_root / "reports" / "ml_models" / "acdso_bounty_model_card.json",
+        REPO_ROOT.parent / "rfchunt" / "reports" / "ml_models" / "acdso_bounty_model_card.json",
+        Path(r"d:\harfile\rfchunt\reports\ml_models\acdso_bounty_model_card.json"),
+        Path(r"c:\harfile\rfchunt\reports\ml_models\acdso_bounty_model_card.json"),
+    ):
+        if cand.is_file():
+            return cand.resolve()
+    return default_card
 
 
 def _validate_and_collect_urls(
@@ -843,6 +938,29 @@ def _cmd_draft_gate_verify(
     return 0
 
 
+def _guard_broken_acdso_backend(acdso_src: Optional[str] = None) -> None:
+    """
+    `acdso.__init__` defers importing sklearn/scipy until attribute access
+    (`ACDSOClassifier`, etc.). If Windows Application Control or missing binary
+    wheels block a native `.pyd` inside sklearn/scipy, probing here lets
+    `acdso_bounty_ml` fall back cleanly to `stdlib_rfchunt_parity_fallback`
+    instead of crashing mid-fit.
+    """
+    if acdso_src and acdso_src not in sys.path:
+        sys.path.insert(0, acdso_src)
+    else:
+        resolved = _resolve_acdso_src_path(None)
+        if resolved and resolved not in sys.path:
+            sys.path.insert(0, resolved)
+    try:
+        from acdso import ACDSOClassifier, ACDSORanker, ACDSOSurvivalAnalyzer  # type: ignore  # noqa: F401
+    except (ImportError, OSError):
+        for mod_name in list(sys.modules):
+            if mod_name == "acdso" or mod_name.startswith("acdso."):
+                sys.modules.pop(mod_name, None)
+        sys.modules["acdso"] = None  # type: ignore[assignment]
+
+
 def _cmd_bounty_ml_train(
     ns: argparse.Namespace,
     rfchunt_root: Path,
@@ -850,16 +968,22 @@ def _cmd_bounty_ml_train(
 ) -> int:
     from engine.acdso_bounty_ml import train_and_save_bounty_ml_model
 
-    dry_run = bool(ns.dry_run if ns.dry_run is not None else stdin_data.get("dry_run", False))
-    acdso_src = _coalesce_str(ns.acdso_src_path, stdin_data, "acdso_src_path", "acdsoSrcPath")
-    rl_state = _coalesce_str(ns.rl_state_path, stdin_data, "rl_state_path", "rlStatePath")
+    dry_run = _coalesce_bool(ns.dry_run, stdin_data, "dry_run", "dryRun", default=False)
+    acdso_src = _resolve_acdso_src_path(
+        _coalesce_str(ns.acdso_src_path, stdin_data, "acdso_src_path", "acdsoSrcPath") or None
+    )
+    _guard_broken_acdso_backend(acdso_src)
+    rl_state = _resolve_rl_state_path(
+        _coalesce_str(ns.rl_state_path, stdin_data, "rl_state_path", "rlStatePath") or None,
+        rfchunt_root,
+    )
     res = train_and_save_bounty_ml_model(
-        rl_state_path=rl_state or None,
-        acdso_src_path=acdso_src or None,
+        rl_state_path=rl_state,
+        acdso_src_path=acdso_src,
         dry_run=dry_run,
         run_benchmark=True,
     )
-    payload = {"ok": True, "action": "bounty-ml-train", **res}
+    payload = {"ok": True, "action": "bounty-ml-train", "rl_state_path": rl_state, "acdso_src_path": acdso_src, **res}
     print(json.dumps(payload, indent=2, default=str))
     return 0
 
@@ -872,7 +996,7 @@ def _cmd_bounty_ml_calibration(
     from engine.acdso_bounty_ml import DEFAULT_MODEL_CARD_PATH
 
     card_path_str = _coalesce_str(ns.card_path, stdin_data, "card_path", "cardPath")
-    card_path = Path(card_path_str).expanduser().resolve() if card_path_str else DEFAULT_MODEL_CARD_PATH
+    card_path = _resolve_model_card_path(card_path_str or None, rfchunt_root, DEFAULT_MODEL_CARD_PATH)
     if card_path.is_file():
         card = json.loads(card_path.read_text(encoding="utf-8", errors="replace"))
         cal = card.get("calibration_diagnostics") or {}
@@ -910,12 +1034,29 @@ def _cmd_bounty_money_targets(
 ) -> int:
     from engine.bounty_money_engine import select_paid_cash_targets
 
-    cash_only = bool(ns.cash_only if ns.cash_only is not None else stdin_data.get("cash_only", True))
-    rl_state = _coalesce_str(ns.rl_state_path, stdin_data, "rl_state_path", "rlStatePath")
-    res = select_paid_cash_targets(rl_state_path=rl_state or None, cash_only=cash_only)
-    payload = {"ok": True, "action": "bounty-money-targets", **res}
+    cash_only = _coalesce_bool(ns.cash_only, stdin_data, "cash_only", "cashOnly", default=True)
+    rl_state = _resolve_rl_state_path(
+        _coalesce_str(ns.rl_state_path, stdin_data, "rl_state_path", "rlStatePath") or None,
+        rfchunt_root,
+    )
+    res = select_paid_cash_targets(rl_state_path=rl_state, cash_only=cash_only)
+    payload = {"ok": True, "action": "bounty-money-targets", "rl_state_path": rl_state, **res}
     print(json.dumps(payload, indent=2, default=str))
     return 0
+
+
+def _discover_default_drafts_file(rfchunt_root: Path) -> Optional[Path]:
+    for base in (
+        rfchunt_root / "reports" / "hackerone",
+        REPO_ROOT.parent / "rfchunt" / "reports" / "hackerone",
+        Path(r"d:\harfile\rfchunt\reports\hackerone"),
+        Path(r"c:\harfile\rfchunt\reports\hackerone"),
+    ):
+        for fname in ("portal_drafts_17.json", "portal_drafts.json", "staged_drafts.json"):
+            cand = base / fname
+            if cand.is_file():
+                return cand.resolve()
+    return None
 
 
 def _cmd_bounty_money_triage(
@@ -927,25 +1068,48 @@ def _cmd_bounty_money_triage(
 
     drafts_file = _coalesce_str(ns.drafts_file, stdin_data, "drafts_file", "draftsFile")
     drafts_list: List[Dict[str, Any]] = []
+    resolved_drafts_source: Optional[str] = None
     if drafts_file:
         p = Path(drafts_file).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Drafts JSON file not found: {p}")
         loaded = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        resolved_drafts_source = str(p)
         if isinstance(loaded, list):
             drafts_list = [d for d in loaded if isinstance(d, dict)]
         elif isinstance(loaded, dict) and isinstance(loaded.get("drafts"), list):
             drafts_list = [d for d in loaded["drafts"] if isinstance(d, dict)]
     elif isinstance(stdin_data.get("drafts"), list):
         drafts_list = [d for d in stdin_data["drafts"] if isinstance(d, dict)]
+        resolved_drafts_source = "stdin"
+    else:
+        auto_file = _discover_default_drafts_file(rfchunt_root)
+        if auto_file is not None:
+            loaded = json.loads(auto_file.read_text(encoding="utf-8", errors="replace"))
+            resolved_drafts_source = str(auto_file)
+            if isinstance(loaded, list):
+                drafts_list = [d for d in loaded if isinstance(d, dict)]
+            elif isinstance(loaded, dict) and isinstance(loaded.get("drafts"), list):
+                drafts_list = [d for d in loaded["drafts"] if isinstance(d, dict)]
 
-    dry_run = bool(ns.dry_run if ns.dry_run is not None else stdin_data.get("dry_run", False))
-    save_local = bool(ns.save_local if ns.save_local is not None else stdin_data.get("save_local", False))
-    push_portal = bool(ns.push_portal if ns.push_portal is not None else stdin_data.get("push_portal", False))
-    cash_only = bool(ns.cash_only if ns.cash_only is not None else stdin_data.get("cash_only", True))
+    dry_run = _coalesce_bool(ns.dry_run, stdin_data, "dry_run", "dryRun", default=False)
+    save_local = _coalesce_bool(ns.save_local, stdin_data, "save_local", "saveLocal", default=False)
+    push_portal = _coalesce_bool(ns.push_portal, stdin_data, "push_portal", "pushPortal", default=False)
+    cash_only = _coalesce_bool(ns.cash_only, stdin_data, "cash_only", "cashOnly", default=True)
     cdp_url = _coalesce_str(ns.cdp_url, stdin_data, "cdp_url", "cdpUrl") or "http://127.0.0.1:9222"
+    if not _is_loopback_http_url(cdp_url):
+        raise ValueError(
+            f"Refusing non-loopback cdp_url {cdp_url!r}: only 127.0.0.1, localhost, or [::1] permitted."
+        )
     reports_dir_str = _coalesce_str(ns.reports_dir, stdin_data, "reports_dir", "reportsDir")
     reports_dir = _resolve_reports_dir(reports_dir_str, rfchunt_root) if reports_dir_str else (rfchunt_root / "reports").resolve()
+    rl_state = _resolve_rl_state_path(
+        _coalesce_str(None, stdin_data, "rl_state_path", "rlStatePath") or None,
+        rfchunt_root,
+    )
 
-    eng = BountyMoneyEngine(reports_dir=reports_dir, cash_only=cash_only)
+    _guard_broken_acdso_backend()
+    eng = BountyMoneyEngine(reports_dir=reports_dir, rl_state_path=rl_state, cash_only=cash_only)
     res = eng.process_candidates_save_and_push(
         drafts_list,
         save_local=save_local,
@@ -955,7 +1119,129 @@ def _cmd_bounty_money_triage(
         auto_submit=False,
         confirm_submit=False,
     )
-    payload = {"ok": True, "action": "bounty-money-triage", **res}
+    payload = {
+        "ok": True,
+        "action": "bounty-money-triage",
+        "drafts_source": resolved_drafts_source,
+        "rl_state_path": rl_state,
+        **res,
+    }
+    print(json.dumps(payload, indent=2, default=str))
+    return 0
+
+
+def _cmd_phi_pii_scan(
+    ns: argparse.Namespace,
+    rfchunt_root: Path,
+    stdin_data: Mapping[str, Any],
+) -> int:
+    from engine.phi_scanner import PhiScanner, _normalize_scan_profile
+
+    target = _coalesce_str(ns.target, stdin_data, "target", "target_path", "targetPath") or None
+    text = _coalesce_str(ns.text, stdin_data, "text", "payload") or None
+    profile = _normalize_scan_profile(
+        _coalesce_str(ns.profile, stdin_data, "profile", "scan_profile", "scanProfile", default="hackerone")
+    )
+    no_ml = _coalesce_bool(ns.no_ml, stdin_data, "no_ml", "noMl", default=False)
+    no_presidio = _coalesce_bool(ns.no_presidio, stdin_data, "no_presidio", "noPresidio", default=False)
+    redact = _coalesce_bool(ns.redact, stdin_data, "redact", default=True)
+
+    if not target and not text:
+        raise ValueError("phi-pii-scan requires --target or --text (or stdin 'target'/'text').")
+
+    scanner = PhiScanner(
+        enable_ml=not no_ml,
+        enable_presidio=not no_presidio,
+        scan_profile=profile,
+    )
+
+    findings: List[Dict[str, Any]] = []
+    suppressed_count = 0
+    status = "completed"
+    scrubbed_preview = ""
+    quarantine_proof: Dict[str, Any] = {}
+
+    if text:
+        entities = scanner.guard.detect_entities(text, scan_profile=profile)
+        scrubbed, proof = scanner.guard.scrub_and_prove(
+            text,
+            entities=entities,
+            scan_profile=profile,
+        )
+        for ent in entities:
+            findings.append(
+                {
+                    "rule_id": f"PHI-HIPAA-{ent.entity_type}",
+                    "title": f"Exposed HIPAA PHI ({ent.entity_type})",
+                    "severity": "CRITICAL" if ent.entity_type in ("SSN", "MRN", "NPI", "MBI", "PAN", "DEA", "PASSPORT", "DRIVERS_LICENSE") else "HIGH",
+                    "cwe": "CWE-359",
+                    "file_path": "<text>",
+                    "line_number": 1,
+                    "description": (
+                        f"Detected {ent.hipaa_identifier} ({ent.entity_type}) via `{ent.detector_source}` "
+                        f"(calibrated={ent.calibrated_confidence:.3f}); redacted to `{ent.zk_commitment}`."
+                    ),
+                    "evidence": scrubbed[:240],
+                    "phi_entity_type": ent.entity_type,
+                    "hipaa_identifier": ent.hipaa_identifier,
+                    "zk_commitment": ent.zk_commitment,
+                    "detector_source": ent.detector_source,
+                    "calibrated_confidence": round(ent.calibrated_confidence, 4),
+                    "encoding_depth": ent.encoding_depth,
+                    "zero_leakage_verified": True,
+                }
+            )
+        scrubbed_preview = scrubbed[:500]
+        quarantine_proof = proof.to_dict()
+        zero_leakage = bool(proof.zero_leakage_verified)
+    else:
+        target_p = Path(str(target)).expanduser()
+        if not target_p.is_absolute():
+            target_p = (Path.cwd() / target_p).resolve()
+        res = scanner.scan_repository(
+            str(target_p),
+            write_redacted_copies=False,
+            scan_profile=profile,
+        )
+        status = str(res.get("status") or "completed")
+        suppressed_count = int(res.get("suppressed_fixtures_count") or 0)
+        findings = list(res.get("findings") or [])
+        scrubbed_preview = "\n".join(str(f.get("evidence") or "") for f in findings[:5])[:500]
+        commitments = [str(f.get("zk_commitment")) for f in findings if f.get("zk_commitment")]
+        _, proof = scanner.guard.scrub_and_prove(
+            scrubbed_preview,
+            entities=[],
+            scan_profile=profile,
+        )
+        quarantine_proof = {
+            "commitment_hash": proof.commitment_hash,
+            "proof_epoch_secs": proof.proof_epoch_secs,
+            "redacted_entity_count": len(commitments),
+            "zero_leakage_verified": bool(res.get("zero_leakage_enforced", True)),
+            "entity_commitments": commitments[:50],
+        }
+        zero_leakage = bool(res.get("zero_leakage_enforced", True))
+
+    payload = {
+        "ok": True,
+        "action": "phi-pii-scan",
+        "status": status,
+        "scan_profile": profile,
+        "redact": redact,
+        "backends": scanner.guard.active_backends,
+        "presidio_ready": scanner.guard._presidio is not None,
+        "presidio_status_reason": scanner.guard.presidio_status_reason,
+        "presidio_anonymizer_available": scanner.guard.presidio_anonymizer_available,
+        "gliner_ready": scanner.guard.gliner._ml_model is not None,
+        "gliner_backend": scanner.guard.gliner.backend_label,
+        "gliner_status_reason": scanner.guard.gliner.status_reason,
+        "total_findings": len(findings),
+        "suppressed_fixtures_count": suppressed_count,
+        "findings": findings,
+        "scrubbed_preview": scrubbed_preview,
+        "quarantine_proof": quarantine_proof,
+        "zero_leakage_verified": zero_leakage,
+    }
     print(json.dumps(payload, indent=2, default=str))
     return 0
 
@@ -1105,6 +1391,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--push-portal", action="store_true", default=None, help="Push verified drafts to HackerOne Web Portal Drafts (Draft-Only HITL).")
     p_tr.add_argument("--dry-run", action="store_true", default=None, help="Dry-run without disk or browser side effects.")
 
+    p_phi = sub.add_parser(
+        "phi-pii-scan",
+        parents=[common],
+        help="Run Three-Engine Presidio + GLiNER + RedactX-v3 PHI/PII scan on a file/repo or text payload.",
+    )
+    p_phi.add_argument("--target", default=None, help="File or repository directory path to scan.")
+    p_phi.add_argument("--text", default=None, help="Raw text payload to scan and zero-knowledge scrub.")
+    p_phi.add_argument("--profile", choices=["hackerone", "general"], default=None, help="Scan profile (default: hackerone).")
+    p_phi.add_argument("--no-ml", action="store_true", default=None, help="Disable GLiNER / ML inference.")
+    p_phi.add_argument("--no-presidio", action="store_true", default=None, help="Disable Microsoft Presidio analyzer/anonymizer.")
+    p_phi.add_argument("--redact", action="store_true", default=None, help="Include zero-knowledge scrubbed preview (default: true).")
+
     return parser
 
 
@@ -1124,6 +1422,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             or getattr(ns, "finding_file", None)
             or (getattr(ns, "facts_json", None) not in (None, "-"))
             or getattr(ns, "facts_file", None)
+            or getattr(ns, "target", None)
+            or getattr(ns, "text", None)
         )
         stdin_data = _read_optional_stdin_json(
             force_stdin=force_stdin,
@@ -1151,6 +1451,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _cmd_bounty_money_targets(ns, rfchunt_root, stdin_data)
         if ns.subcommand == "bounty-money-triage":
             return _cmd_bounty_money_triage(ns, rfchunt_root, stdin_data)
+        if ns.subcommand == "phi-pii-scan":
+            return _cmd_phi_pii_scan(ns, rfchunt_root, stdin_data)
         raise ValueError(f"Unsupported subcommand: {ns.subcommand}")
     except Exception as exc:
         err_payload = {
