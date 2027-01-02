@@ -109,5 +109,47 @@ if not "%CLI_BIN%"=="" (
     )
 )
 
+REM Non-blocking background AutoResearch daemon (:5015) startup
+curl -s -f --connect-timeout 1 --max-time 1 http://127.0.0.1:5015/health | findstr /i "hugos-autoresearch" >nul 2>&1
+if !errorlevel! neq 0 (
+    set "AR_SCRIPT="
+    if exist "%SCRIPT_DIR%..\autoresearch_server.py" (
+        set "AR_SCRIPT=%SCRIPT_DIR%..\autoresearch_server.py"
+    ) else if exist "%LOCALAPPDATA%\HugOS Browser\autoresearch_server.py" (
+        set "AR_SCRIPT=%LOCALAPPDATA%\HugOS Browser\autoresearch_server.py"
+    ) else if exist "D:\harfile\ModelFusion\browser\autoresearch_server.py" (
+        set "AR_SCRIPT=D:\harfile\ModelFusion\browser\autoresearch_server.py"
+    )
+    if not "!AR_SCRIPT!"=="" (
+        set "PY_BIN="
+        if exist "%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe" (
+            set "PY_BIN=%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe"
+        ) else if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
+            set "PY_BIN=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+        ) else if exist "C:\Python314\pythonw.exe" (
+            set "PY_BIN=C:\Python314\pythonw.exe"
+        ) else if exist "C:\Python314\python.exe" (
+            set "PY_BIN=C:\Python314\python.exe"
+        ) else (
+            where pythonw >nul 2>&1
+            if !errorlevel! equ 0 (
+                set "PY_BIN=pythonw"
+            ) else (
+                where python >nul 2>&1
+                if !errorlevel! equ 0 set "PY_BIN=python"
+            )
+        )
+        if not "!PY_BIN!"=="" (
+            if "!PY_BIN!"=="pythonw" (
+                start "" /B pythonw "!AR_SCRIPT!" --port 5015
+            ) else if "!PY_BIN!"=="python" (
+                start "" /B python "!AR_SCRIPT!" --port 5015
+            ) else (
+                start "" /B "!PY_BIN!" "!AR_SCRIPT!" --port 5015
+            )
+        )
+    )
+)
+
 endlocal
 exit /b 0

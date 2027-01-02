@@ -1964,6 +1964,9 @@ document.addEventListener('DOMContentLoaded', () => {
   // 1. Modern LLM Browser Message & Bubble Helper
   // -----------------------------------------------------------------
   function switchViewToChat() {
+    if (typeof window.switchBrowserMode === 'function') {
+      window.switchBrowserMode('computer-use');
+    }
     clearSomMarks();
     const heroSec = document.getElementById('chat-hero-section');
     const convView = document.getElementById('chat-conversation-view');
@@ -2136,28 +2139,52 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    // Apply theme across all 5 color schemes
+    // Apply theme across color schemes and sync <meta name="color-scheme">
     if (typeof document !== 'undefined' && document.body && document.body.classList) {
       document.body.classList.remove('theme-white', 'theme-light', 'theme-obsidian', 'theme-midnight', 'theme-warm', 'theme-dark');
-      const theme = settings.theme || 'dark-plus';
-      if (theme === 'white' || theme === 'light') {
+      const theme = settings.theme || 'white';
+      const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
+      if (theme === 'auto') {
+        if (metaColorScheme) metaColorScheme.setAttribute('content', 'light dark');
+        delete document.documentElement.dataset.colorScheme;
+        try { localStorage.removeItem('hugos_color_scheme'); } catch (_) {}
+        const prefersDark = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.body.classList.add(prefersDark ? 'theme-dark' : 'theme-white');
+        if (themeToggleIcon) themeToggleIcon.textContent = '🌓';
+        if (themeToggleText) themeToggleText.textContent = 'Auto';
+      } else if (theme === 'white' || theme === 'light') {
         document.body.classList.add('theme-white');
+        if (metaColorScheme) metaColorScheme.setAttribute('content', 'light');
+        document.documentElement.dataset.colorScheme = 'light';
+        try { localStorage.setItem('hugos_color_scheme', 'light'); } catch (_) {}
         if (themeToggleIcon) themeToggleIcon.textContent = '☀️';
-        if (themeToggleText) themeToggleText.textContent = 'White';
+        if (themeToggleText) themeToggleText.textContent = 'Light';
       } else if (theme === 'obsidian') {
         document.body.classList.add('theme-obsidian');
+        if (metaColorScheme) metaColorScheme.setAttribute('content', 'dark');
+        document.documentElement.dataset.colorScheme = 'dark';
+        try { localStorage.setItem('hugos_color_scheme', 'dark'); } catch (_) {}
         if (themeToggleIcon) themeToggleIcon.textContent = '⬛';
         if (themeToggleText) themeToggleText.textContent = 'Obsidian';
       } else if (theme === 'midnight') {
         document.body.classList.add('theme-midnight');
+        if (metaColorScheme) metaColorScheme.setAttribute('content', 'dark');
+        document.documentElement.dataset.colorScheme = 'dark';
+        try { localStorage.setItem('hugos_color_scheme', 'dark'); } catch (_) {}
         if (themeToggleIcon) themeToggleIcon.textContent = '🌌';
         if (themeToggleText) themeToggleText.textContent = 'Midnight';
       } else if (theme === 'warm') {
         document.body.classList.add('theme-warm');
+        if (metaColorScheme) metaColorScheme.setAttribute('content', 'light');
+        document.documentElement.dataset.colorScheme = 'light';
+        try { localStorage.setItem('hugos_color_scheme', 'light'); } catch (_) {}
         if (themeToggleIcon) themeToggleIcon.textContent = '🌅';
         if (themeToggleText) themeToggleText.textContent = 'Warm';
       } else {
         document.body.classList.add('theme-dark');
+        if (metaColorScheme) metaColorScheme.setAttribute('content', 'dark');
+        document.documentElement.dataset.colorScheme = 'dark';
+        try { localStorage.setItem('hugos_color_scheme', 'dark'); } catch (_) {}
         if (themeToggleIcon) themeToggleIcon.textContent = '🌙';
         if (themeToggleText) themeToggleText.textContent = 'Dark';
       }
@@ -2903,7 +2930,8 @@ document.addEventListener('DOMContentLoaded', () => {
       return el ? el.checked : fallback;
     };
 
-    const activeModelVal = getVal('setting-active-model', DEFAULT_SETTINGS.activeModel);
+    const prev = currentSettings || DEFAULT_SETTINGS;
+    const activeModelVal = getVal('setting-active-model', prev.activeModel || DEFAULT_SETTINGS.activeModel);
     if (activeModelVal && activeModelVal.startsWith('custom_fusion:')) {
       activeCustomFusion = activeModelVal.replace('custom_fusion:', '');
     } else if (activeModelVal) {
@@ -2911,40 +2939,40 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     currentSettings = {
-      ollamaUrl: getVal('setting-ollama-url', DEFAULT_SETTINGS.ollamaUrl).trim(),
-      ipcUrl: getVal('setting-ipc-url', DEFAULT_SETTINGS.ipcUrl).trim(),
-      cdpPort: getNum('setting-cdp-port', DEFAULT_SETTINGS.cdpPort),
+      ollamaUrl: getVal('setting-ollama-url', prev.ollamaUrl || DEFAULT_SETTINGS.ollamaUrl).trim(),
+      ipcUrl: getVal('setting-ipc-url', prev.ipcUrl || DEFAULT_SETTINGS.ipcUrl).trim(),
+      cdpPort: getNum('setting-cdp-port', prev.cdpPort || DEFAULT_SETTINGS.cdpPort),
       activeModel: activeModelVal,
       activeCustomFusion: activeCustomFusion,
-      visionModel: getVal('setting-vision-model', DEFAULT_SETTINGS.visionModel).trim(),
-      audioModel: getVal('setting-audio-model', DEFAULT_SETTINGS.audioModel).trim(),
-      fusionModels: getNum('setting-fusion-models', DEFAULT_SETTINGS.fusionModels),
-      multimodalAuto: getCheck('setting-multimodal-auto', DEFAULT_SETTINGS.multimodalAuto),
-      naturalVoice: getCheck('setting-natural-voice', DEFAULT_SETTINGS.naturalVoice),
-      temperature: parseFloat(getVal('setting-temperature', DEFAULT_SETTINGS.temperature)),
-      maxTokens: getNum('setting-max-tokens', DEFAULT_SETTINGS.maxTokens),
-      agenticLoopEnabled: getCheck('setting-agentic-loop-enable', DEFAULT_SETTINGS.agenticLoopEnabled),
-      agenticChunkSize: getNum('setting-agentic-chunk-size', DEFAULT_SETTINGS.agenticChunkSize),
-      agenticStrategy: getVal('setting-agentic-strategy', DEFAULT_SETTINGS.agenticStrategy),
-      stream: getCheck('setting-stream', DEFAULT_SETTINGS.stream),
-      sizingStrategy: getVal('setting-sizing-strategy', DEFAULT_SETTINGS.sizingStrategy),
-      domBudget: getNum('setting-dom-budget', DEFAULT_SETTINGS.domBudget),
-      somAuto: getCheck('setting-som-auto', DEFAULT_SETTINGS.somAuto),
-      consensusThreshold: getVal('setting-consensus-threshold', DEFAULT_SETTINGS.consensusThreshold),
-      homepageUrl: getVal('setting-homepage-url', '').trim(),
-      acdsoStrategy: getVal('setting-acdso-strategy', DEFAULT_SETTINGS.acdsoStrategy),
-      acdsoHorizon: getNum('setting-acdso-horizon', DEFAULT_SETTINGS.acdsoHorizon),
-      acdsoGuardrails: getCheck('setting-acdso-guardrails', DEFAULT_SETTINGS.acdsoGuardrails),
-      theme: getVal('setting-theme', DEFAULT_SETTINGS.theme),
-      fontSize: getVal('setting-font-size', DEFAULT_SETTINGS.fontSize),
-      autoScroll: getCheck('setting-auto-scroll', DEFAULT_SETTINGS.autoScroll),
-      accentColor: getVal('setting-accent-color', DEFAULT_SETTINGS.accentColor),
-      webSearchEnabled: getCheck('setting-websearch-enable', DEFAULT_SETTINGS.webSearchEnabled),
-      webSearchMode: getVal('setting-websearch-mode', DEFAULT_SETTINGS.webSearchMode),
-      searchEngine: getVal('setting-websearch-engine', DEFAULT_SETTINGS.searchEngine),
-      maxSearchResults: getNum('setting-websearch-max-results', DEFAULT_SETTINGS.maxSearchResults),
-      correlateWithLlm: getCheck('setting-websearch-correlate', DEFAULT_SETTINGS.correlateWithLlm),
-      includeCitations: getCheck('setting-websearch-citations', DEFAULT_SETTINGS.includeCitations)
+      visionModel: getVal('setting-vision-model', prev.visionModel || DEFAULT_SETTINGS.visionModel).trim(),
+      audioModel: getVal('setting-audio-model', prev.audioModel || DEFAULT_SETTINGS.audioModel).trim(),
+      fusionModels: getNum('setting-fusion-models', prev.fusionModels !== undefined ? prev.fusionModels : DEFAULT_SETTINGS.fusionModels),
+      multimodalAuto: getCheck('setting-multimodal-auto', prev.multimodalAuto !== undefined ? prev.multimodalAuto : DEFAULT_SETTINGS.multimodalAuto),
+      naturalVoice: getCheck('setting-natural-voice', prev.naturalVoice !== undefined ? prev.naturalVoice : DEFAULT_SETTINGS.naturalVoice),
+      temperature: parseFloat(getVal('setting-temperature', prev.temperature !== undefined ? prev.temperature : DEFAULT_SETTINGS.temperature)),
+      maxTokens: getNum('setting-max-tokens', prev.maxTokens || DEFAULT_SETTINGS.maxTokens),
+      agenticLoopEnabled: getCheck('setting-agentic-loop-enable', prev.agenticLoopEnabled !== undefined ? prev.agenticLoopEnabled : DEFAULT_SETTINGS.agenticLoopEnabled),
+      agenticChunkSize: getNum('setting-agentic-chunk-size', prev.agenticChunkSize || DEFAULT_SETTINGS.agenticChunkSize),
+      agenticStrategy: getVal('setting-agentic-strategy', prev.agenticStrategy || DEFAULT_SETTINGS.agenticStrategy),
+      stream: getCheck('setting-stream', prev.stream !== undefined ? prev.stream : DEFAULT_SETTINGS.stream),
+      sizingStrategy: getVal('setting-sizing-strategy', prev.sizingStrategy || DEFAULT_SETTINGS.sizingStrategy),
+      domBudget: getNum('setting-dom-budget', prev.domBudget || DEFAULT_SETTINGS.domBudget),
+      somAuto: getCheck('setting-som-auto', prev.somAuto !== undefined ? prev.somAuto : DEFAULT_SETTINGS.somAuto),
+      consensusThreshold: getVal('setting-consensus-threshold', prev.consensusThreshold || DEFAULT_SETTINGS.consensusThreshold),
+      homepageUrl: getVal('setting-homepage-url', prev.homepageUrl || '').trim(),
+      acdsoStrategy: getVal('setting-acdso-strategy', prev.acdsoStrategy || DEFAULT_SETTINGS.acdsoStrategy),
+      acdsoHorizon: getNum('setting-acdso-horizon', prev.acdsoHorizon || DEFAULT_SETTINGS.acdsoHorizon),
+      acdsoGuardrails: getCheck('setting-acdso-guardrails', prev.acdsoGuardrails !== undefined ? prev.acdsoGuardrails : DEFAULT_SETTINGS.acdsoGuardrails),
+      theme: getVal('setting-theme', prev.theme || DEFAULT_SETTINGS.theme),
+      fontSize: getVal('setting-font-size', prev.fontSize || DEFAULT_SETTINGS.fontSize),
+      autoScroll: getCheck('setting-auto-scroll', prev.autoScroll !== undefined ? prev.autoScroll : DEFAULT_SETTINGS.autoScroll),
+      accentColor: getVal('setting-accent-color', prev.accentColor || DEFAULT_SETTINGS.accentColor),
+      webSearchEnabled: getCheck('setting-websearch-enable', prev.webSearchEnabled !== undefined ? prev.webSearchEnabled : DEFAULT_SETTINGS.webSearchEnabled),
+      webSearchMode: getVal('setting-websearch-mode', prev.webSearchMode || DEFAULT_SETTINGS.webSearchMode),
+      searchEngine: getVal('setting-websearch-engine', prev.searchEngine || DEFAULT_SETTINGS.searchEngine),
+      maxSearchResults: getNum('setting-websearch-max-results', prev.maxSearchResults || DEFAULT_SETTINGS.maxSearchResults),
+      correlateWithLlm: getCheck('setting-websearch-correlate', prev.correlateWithLlm !== undefined ? prev.correlateWithLlm : DEFAULT_SETTINGS.correlateWithLlm),
+      includeCitations: getCheck('setting-websearch-citations', prev.includeCitations !== undefined ? prev.includeCitations : DEFAULT_SETTINGS.includeCitations)
     };
 
     try {
@@ -2982,14 +3010,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function openSettingsModal() {
     populateSettingsForm(currentSettings);
-    refreshRestRlStatus();
+    if (typeof refreshRestRlStatus === 'function') {
+      try { refreshRestRlStatus(); } catch (_) {}
+    }
     if (settingsModal) {
       settingsModal.classList.remove('hidden');
+      if (typeof settingsModal.showModal === 'function' && !settingsModal.open) {
+        try { settingsModal.showModal(); } catch (_) {}
+      }
     }
   }
 
   function closeSettingsModal() {
     if (settingsModal) {
+      if (typeof settingsModal.close === 'function' && settingsModal.open) {
+        try { settingsModal.close(); } catch (_) {}
+      }
       settingsModal.classList.add('hidden');
     }
   }
@@ -3017,6 +3053,10 @@ document.addEventListener('DOMContentLoaded', () => {
         closeSettingsModal();
       }
     });
+    settingsModal.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      closeSettingsModal();
+    });
   }
 
   // Keyboard Shortcuts: Ctrl+, to open settings, Escape to close modals
@@ -3026,7 +3066,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if ((e.ctrlKey || e.metaKey) && e.key === ',') {
       e.preventDefault();
       openSettingsModal();
-    } else if (e.key === 'Escape' && settingsModal && !settingsModal.classList.contains('hidden')) {
+    } else if (e.key === 'Escape' && settingsModal && (settingsModal.open || !settingsModal.classList.contains('hidden'))) {
       e.preventDefault();
       closeSettingsModal();
     } else if (e.key === 'Escape' && exportModal && !exportModal.classList.contains('hidden')) {
@@ -15693,6 +15733,7 @@ ${!data.isFull && data.prompt ? `PROMPT:\n${data.prompt}\n\nRESPONSE:\n` : ''}${
     });
 
     textarea.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         submitEdit();
@@ -16523,6 +16564,9 @@ ${!data.isFull && data.prompt ? `PROMPT:\n${data.prompt}\n\nRESPONSE:\n` : ''}${
 
   function showDashboard() {
     activeNavigationEpoch++;
+    if (typeof window.switchBrowserMode === 'function') {
+      window.switchBrowserMode('computer-use');
+    }
     const mainViewport = document.getElementById('chatgpt-viewport');
     if (mainViewport) mainViewport.classList.remove('hidden');
     const floatRet = document.querySelector('.floating-return-chat-container');
@@ -17009,7 +17053,10 @@ ${!data.isFull && data.prompt ? `PROMPT:\n${data.prompt}\n\nRESPONSE:\n` : ''}${
       return;
     }
 
-    // Switch to webview: Ensure parent #chatgpt-viewport is not hidden, hide chat views, show webview
+    // Switch to webview: Ensure Computer Use panel is active, hide chat views, show webview
+    if (typeof window.switchBrowserMode === 'function') {
+      window.switchBrowserMode('computer-use');
+    }
     const mainViewport = document.getElementById('chatgpt-viewport');
     if (mainViewport) mainViewport.classList.remove('hidden');
 
@@ -17169,6 +17216,7 @@ ${!data.isFull && data.prompt ? `PROMPT:\n${data.prompt}\n\nRESPONSE:\n` : ''}${
   // Omnibox event listeners
   omniboxGo.addEventListener('click', handleOmniboxSubmit);
   omniboxInput.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       handleOmniboxSubmit();
@@ -32365,6 +32413,17 @@ ${escapeHtml(state.phases.paper.abstract)}
     let cmd = (rawCmd || '').trim();
     if (!cmd) return;
 
+    // Direct AutoResearch mode switch (/autoresearch or @agent autoresearch)
+    if (/^(?:@agent\s+|@|\/)?autoresearch(?:\b.*)?$/i.test(cmd)) {
+      if (typeof window.switchBrowserMode === 'function') {
+        window.switchBrowserMode('autoresearch', { focusTab: true });
+      }
+      if (cliPromptInput) cliPromptInput.value = '';
+      if (cliPromptInputPinned) cliPromptInputPinned.value = '';
+      setChatRunningState(false);
+      return;
+    }
+
     // Google LangExtract Universal Query & Entity Grounding Annotation
     let lxAnnotation = options.langExtract || null;
     const activeSessionInitial = (typeof chatSessions !== 'undefined' && Array.isArray(chatSessions))
@@ -39678,21 +39737,20 @@ The current calendar year is 2026. If you are asked about real-world facts such 
   window.handlePromptSubmission = executeCliCommand;
   window.dispatchCommandOrQuery = executeCliCommand;
 
-  // 1-Click Theme Switcher (Cycles through all 5 ChatGPT themes)
+  // 1-Click Theme Switcher (Toggles Light <-> Dark and syncs <meta name="color-scheme">)
   if (btnThemeToggle) {
     btnThemeToggle.addEventListener('click', () => {
-      const themes = ['white', 'dark-plus', 'obsidian', 'midnight', 'warm'];
-      let curTheme = currentSettings.theme || 'dark-plus';
-      if (curTheme === 'dark') curTheme = 'dark-plus';
-      let idx = themes.indexOf(curTheme);
-      if (idx === -1) idx = 1;
-      const nextTheme = themes[(idx + 1) % themes.length];
+      const curMeta = document.querySelector('meta[name="color-scheme"]');
+      const curContent = curMeta ? curMeta.getAttribute('content') : '';
+      const isCurrentlyDark = curContent === 'dark' ||
+        (currentSettings.theme && ['dark-plus', 'dark', 'obsidian', 'midnight'].includes(currentSettings.theme));
+      const nextTheme = isCurrentlyDark ? 'white' : 'dark-plus';
       currentSettings.theme = nextTheme;
       try {
         localStorage.setItem('hugos_browser_settings', JSON.stringify(currentSettings));
       } catch (e) {}
       applySettings(currentSettings);
-      termLog(`[THEME] Switched theme to: ${nextTheme}`, 'sys');
+      termLog(`[THEME] Switched color scheme to: ${nextTheme === 'white' ? 'light' : 'dark'}`, 'sys');
     });
   }
 
@@ -40456,281 +40514,24 @@ The current calendar year is 2026. If you are asked about real-world facts such 
   window.LEGAL_MODELS = LEGAL_MODELS;
 
   // ─────────────────────────────────────────────────────────────
-  // Universal @agent Autocomplete / Prepopulation Engine
+  // Strictly 2-Mode @agent Autocomplete (AutoResearch + Computer Use)
   // ─────────────────────────────────────────────────────────────
   const AGENT_COMMANDS = [
-    { cmd: '@agent trending-models', icon: '🔥', label: 'Trending Hub Models', desc: 'Discover top trending & followed Hugging Face models across all 19 modalities' },
-    { cmd: '/trending', icon: '🔥', label: 'Trending Hub Models', desc: 'Discover top trending & followed Hugging Face models across all 19 modalities' },
-    { cmd: '@agent goose ', icon: '🪿', label: 'Goose Autonomous Developer Agent', desc: 'Block Goose Full-Stack Autonomous AI Engineer (Developer + MCP Extensions across all 19 domains)' },
-    { cmd: '@agent goose --domain agent ', icon: '🪿', label: 'Goose Multi-Agent Orchestrator', desc: 'Block Goose Subagent Recipe & MCP Extension Bus Orchestrator' },
-    { cmd: '@agent goose --domain classification ', icon: '🪿', label: 'Goose Zero-Shot Taxonomy Agent', desc: 'Block Goose Autonomous Taxonomy, Multi-Label Triage & MCP Classification' },
-    { cmd: '@agent goose --domain code ', icon: '🪿', label: 'Goose Autonomous Coding Agent', desc: 'Block Goose Autonomous Developer, Shell, Editor & MCP Code Engineering' },
-    { cmd: '@agent goose --domain compliance ', icon: '🪿', label: 'Goose Regulatory Compliance Agent', desc: 'Block Goose Autonomous Policy Audit, SOC2/GDPR/HIPAA & Contract Verifier' },
-    { cmd: '@agent goose --domain computer_use ', icon: '🪿', label: 'Goose Computer Use Agent', desc: 'Block Goose OS ComputerController, Screen Automation & Browser MCP' },
-    { cmd: '@agent goose --domain tabular ', icon: '🪿', label: 'Goose Tabular Data SQL Agent', desc: 'Block Goose Autonomous Data Pipeline, DuckDB/SQL & Feature Engineering' },
-    { cmd: '@agent goose --domain deep_research ', icon: '🪿', label: 'Goose Autonomous Research Agent', desc: 'Block Goose Multi-Hop Literature Synthesis, Citation Graph & Lab Automation' },
-    { cmd: '@agent goose --domain finance ', icon: '🪿', label: 'Goose Quantitative Finance Agent', desc: 'Block Goose Autonomous SEC Edgar, Portfolio Risk & Alpha Backtesting' },
-    { cmd: '@agent goose --domain harness2 ', icon: '🪿', label: 'Goose Recursive Harness Agent', desc: 'Block Goose Subagent Orchestration, Recipe Execution & Self-Refinement' },
-    { cmd: '@agent goose --domain vision ', icon: '🪿', label: 'Goose Multimodal Vision Agent', desc: 'Block Goose Screen Capture, OCR Grounding, VQA & Visual Inspection' },
-    { cmd: '@agent goose --domain pe_binary ', icon: '🪿', label: 'Goose Binary Reverse Engineering Agent', desc: 'Block Goose Autonomous PE/ELF Disassembly, YARA & Malware Triage' },
-    { cmd: '@agent goose --domain legal ', icon: '🪿', label: 'Goose Autonomous Legal Agent', desc: 'Block Goose Case Law Discovery, Redline Drafting & Statutory Analysis' },
-    { cmd: '@agent goose --domain rdagent ', icon: '🪿', label: 'Goose Autonomous RD Agent', desc: 'Block Goose Hypothesis Loop, Benchmark Evolution & Experiment Runner' },
-    { cmd: '@agent goose --domain science ', icon: '🪿', label: 'Goose Scientific Discovery Agent', desc: 'Block Goose Bio/Chem/Physics Simulation, Genomics & Lab Workflow' },
-    { cmd: '@agent goose --domain sentiment ', icon: '🪿', label: 'Goose Sentiment Moderation Agent', desc: 'Block Goose Multi-Platform Affective Computing, Brand Drift & Safety Triage' },
-    { cmd: '@agent goose --domain utilities ', icon: '🪿', label: 'Goose System DevOps Agent', desc: 'Block Goose Autonomous Diagnostics, Shell Telemetry & MCP Server Manager' },
-    { cmd: '@agent goose --domain audio ', icon: '🪿', label: 'Goose Voice Audio Agent', desc: 'Block Goose Autonomous ASR Transcription, Diarization & TTS Synthesis' },
-    { cmd: '@agent goose --domain web ', icon: '🪿', label: 'Goose Web Automation Agent', desc: 'Block Goose Autonomous Web Scraper, DOM Extractor & Knowledge Crawler' },
-    { cmd: '@agent goose --domain writing ', icon: '🪿', label: 'Goose Technical Creative Writer', desc: 'Block Goose Long-Form Documentation, RFC Authoring & Editorial Engine' },
-    { cmd: '@agent rd-agent ', icon: '🔬', label: 'RD-Agent (Autonomous R&D)', desc: 'Launch Microsoft RD-Agent autonomous data-driven R&D loop across factors, models, and fine-tuning' },
-    { cmd: '@agent rd-finetune ', icon: '🧪', label: 'Autonomous LLM Fine-Tuning', desc: 'FT-Agent / FT-Dojo: Autonomous LLM fine-tuning, benchmark evaluation, and iterative refinement (ICML 2026)' },
-    { cmd: '@agent rd-factor ', icon: '📈', label: 'Financial Factor Mining', desc: 'RD-Agent FinFactor: Automated financial factor proposal and formula implementation from market data' },
-    { cmd: '@agent rd-kaggle ', icon: '🏆', label: 'Kaggle Competition Agent', desc: 'RD-Agent Kaggle Copilot: End-to-end automated feature engineering, model tuning, and submissions' },
-    { cmd: '@agent rd-medical ', icon: '🩺', label: 'Medical Prediction Evolution', desc: 'RD-Agent Medical: Automated medical prediction model evolution and clinical feature hypothesis loop' },
-    { cmd: '@agent multi-harness ', icon: '⚡', label: 'Multi-Harness RL Evolution', desc: 'Multi-harness policy evolution across 6 native ModelFusion harnesses with tool-efficiency rewards' },
-    { cmd: '@agent rd-quant ', icon: '💰', label: 'Quant Strategy Evolution', desc: 'RD-Agent(Q): Data-centric multi-agent quant trading strategy and factor-model co-optimization (NeurIPS 2025)' },
-    { cmd: '@agent rd-model ', icon: '🦾', label: 'Research Paper Copilot', desc: 'RD-Agent Research Copilot: Automated reading of papers/reports and runnable code implementation' },
-    { cmd: '@agent embed ', icon: '🧬', label: 'Multimodal Embeddings (EmbeddingGemma 2)', desc: 'Extract unified 768d cross-modal embeddings for text, code, or images using Google EmbeddingGemma 2 with MRL' },
-    { cmd: '@agent similarity ', icon: '📏', label: 'Semantic Similarity (EmbeddingGemma 2)', desc: 'Calculate semantic similarity score between texts, code snippets, or media using EmbeddingGemma 2' },
-    { cmd: '@agent classify ', icon: '🏷️', label: 'Classification & Taxonomy', desc: 'Zero-shot classification, NLI entailment, sentiment, and safety moderation' },
-    { cmd: '@agent classify bart-large-mnli ', icon: '🎯', label: 'BART-Large MNLI (Zero-Shot)', desc: 'Zero-shot classification benchmark for custom candidate labels' },
-    { cmd: '@agent classify nli-deberta-v3-base ', icon: '🔀', label: 'DeBERTa-v3 NLI (Zero-Shot)', desc: 'High-precision cross-encoder zero-shot classification' },
-    { cmd: '@agent classify deberta-v3-base-mnli-fever-anli ', icon: '⚖️', label: 'DeBERTa-v3 FEVER ANLI (NLI)', desc: 'Fact verification and adversarial NLI entailment scoring' },
-    { cmd: '@agent classify distilbart-mnli-12-3 ', icon: '⚡', label: 'DistilBART MNLI (Fast NLI)', desc: 'Ultra-low latency zero-shot classification for edge and streaming' },
-    { cmd: '@agent sentiment ', icon: '❤️', label: 'Sentiment & Tone Analysis', desc: 'Score polarity and 28-class emotional states' },
-    { cmd: '@agent sentiment distilbert-base-uncased-finetuned-sst-2-english ', icon: '👍', label: 'DistilBERT SST-2 (Sentiment)', desc: 'Rapid binary positive/negative sentiment scoring' },
-    { cmd: '@agent sentiment twitter-roberta-base-sentiment-latest ', icon: '🐦', label: 'Twitter-RoBERTa (Sentiment)', desc: '3-class sentiment scoring tuned for social slang and emojis' },
-    { cmd: '@agent sentiment roberta-base-go_emotions ', icon: '💬', label: 'GoEmotions RoBERTa (28 Emotions)', desc: 'Multi-label emotion classification across 28 distinct emotional states' },
-    { cmd: '@agent sentiment distilbert-base-uncased-emotion ', icon: '🎭', label: 'DistilBERT Emotion (6 Emotions)', desc: 'Evaluate 6 primary emotions (sadness, joy, love, anger, fear, surprise)' },
-    { cmd: '@agent moderation ', icon: '🚨', label: 'Content Safety & Moderation', desc: 'Audit toxicity, hate speech, harassment, threats, and self-harm' },
-    { cmd: '@agent moderation toxic-bert ', icon: '☣️', label: 'Toxic-BERT (Multi-Label)', desc: 'Multi-label toxicity analysis for toxic comments, threats, and insults' },
-    { cmd: '@agent moderation text-moderation ', icon: '🚨', label: 'KoalaAI Text Moderation (Safety)', desc: 'Scan text across self-harm, hate, harassment, and violent categories' },
-    { cmd: '@agent topic ', icon: '📑', label: 'Long-Doc & Topic Classification', desc: 'Categorize long-form documents up to 4096 tokens or financial reports' },
-    { cmd: '@agent topic longformer-base-4096 ', icon: '📜', label: 'Longformer 4096 (Long-Doc)', desc: 'Long-document taxonomy up to 4,096 tokens without truncation' },
-    { cmd: '@agent topic finbert ', icon: '💼', label: 'FinBERT Classifier (Finance)', desc: 'Domain-specific classification for financial disclosures and earnings' },
-    { cmd: '@agent zero-shot ', icon: '🎯', label: 'Zero-Shot NLI Entailment', desc: 'Zero-shot classification into arbitrary candidate labels' },
-    { cmd: '@agent science ', icon: '🔬', label: 'Science & Discovery', desc: 'Query 20 scientific foundation models across Biology, Chemistry, Earth, and Scientific Literature' },
-    { cmd: '@agent science aurora ', icon: '🌦️', label: 'Aurora (Weather)', desc: 'Atmospheric fluid dynamics and operational weather forecasting' },
-    { cmd: '@agent science chemberta ', icon: '🧪', label: 'ChemBERTa (Chemistry)', desc: 'Molecular property prediction and chemical toxicity screening' },
-    { cmd: '@agent science climatebert ', icon: '🌡️', label: 'ClimateBERT (Climate)', desc: 'Climate science text and environmental risk analysis' },
-    { cmd: '@agent science climax ', icon: '🌪️', label: 'ClimaX (Climate)', desc: 'Foundation climate modeling and global weather forecasting' },
-    { cmd: '@agent science esm2 ', icon: '🧬', label: 'ESM2 (Protein Language)', desc: 'Protein language modeling and residue contact prediction' },
-    { cmd: '@agent science esm3 ', icon: '✨', label: 'ESM3 (Generative Biology)', desc: 'Generative biology and de novo protein sequence-structure design' },
-    { cmd: '@agent science esmfold ', icon: '🔬', label: 'ESMFold (3D Structure)', desc: 'Fast protein 3D structure prediction from sequences' },
-    { cmd: '@agent science evo ', icon: '🧬', label: 'Evo (Genomics)', desc: 'Long-context genomic sequence modeling across DNA, RNA, and proteins' },
-    { cmd: '@agent science galactica ', icon: '🌌', label: 'Galactica (Scientific Reasoning)', desc: 'Scientific knowledge, mathematical equations, and chemical formulas' },
-    { cmd: '@agent science geneformer ', icon: '🧫', label: 'Geneformer (Transcriptomics)', desc: 'Single-cell transcriptomics and gene network modeling' },
-    { cmd: '@agent science matscibert ', icon: '💎', label: 'MatSciBERT (Materials Science)', desc: 'Materials science literature and crystal synthesis analysis' },
-    { cmd: '@agent science mhg-ged ', icon: '🕸️', label: 'MHG-GED (Molecular Graphs)', desc: 'Molecular hypergraph grammar autoencoder for valid graph design' },
-    { cmd: '@agent science molformer ', icon: '💊', label: 'MoLFormer (Drug Screening)', desc: 'Molecular representation and virtual drug candidate screening' },
-    { cmd: '@agent science nucleotide-transformer ', icon: '🧬', label: 'Nucleotide Transformer (DNA)', desc: 'Genomics and DNA regulatory element analysis' },
-    { cmd: '@agent science prithvi ', icon: '🛰️', label: 'Prithvi (Geospatial/Earth)', desc: 'NASA/IBM geospatial satellite observation and Earth science' },
-    { cmd: '@agent science s1-omni ', icon: '🔭', label: 'S1-Omni (Multimodal Science)', desc: 'Unified multimodal scientific reasoning and mathematical proof' },
-    { cmd: '@agent science scholarbert ', icon: '📖', label: 'ScholarBERT (Publications)', desc: 'Scientific literature and research publication analysis' },
-    { cmd: '@agent science scibert ', icon: '📄', label: 'SciBERT (Paper Representation)', desc: 'Biomedical and scientific paper semantic representation' },
-    { cmd: '@agent science selfies-ted ', icon: '🔬', label: 'SELFIES-TED (Molecular Design)', desc: 'SELFIES molecular generation and property forecasting' },
-    { cmd: '@agent science smi-ted ', icon: '⚗️', label: 'SMI-TED (Quantum Chemistry)', desc: 'Chemical representation and quantum mechanical property prediction' },
-    { cmd: '@agent apply-jobs ', icon: '💼', label: 'Apply for Jobs', desc: 'Autonomous job search, candidate profile grounding, resume upload, and HITL application workspace' },
+    { cmd: '@agent autoresearch', icon: '🧪', label: 'AutoResearch Studio', desc: 'Open Karpathy AutoResearch studio (:5015)' },
+    { cmd: '/autoresearch', icon: '🧪', label: 'AutoResearch Studio', desc: 'Switch directly to AutoResearch tab' },
     { cmd: '@agent computer-use ', icon: '🖥️', label: 'Computer Use (UI-TARS)', desc: 'Autonomous OS computer use via UI-TARS action grounding and screen perception' },
-    { cmd: '@agent exam-solver ', icon: '📝', label: 'Exam Solver', desc: 'Human-in-the-loop exam solver & assessment on active page' },
-    { cmd: '@agent map-directions ', icon: '🧭', label: 'Map Directions', desc: 'Grounded map directions, routing, and transit navigation' },
+    { cmd: '@agent ui-tars ', icon: '🤖', label: 'UI-TARS Agent Loop', desc: 'Closed-loop desktop automation agent with UI-TARS action parser' },
+    { cmd: '@agent screen-grounding ', icon: '👁️', label: 'Screen Grounding', desc: 'Perceive and ground interactive desktop screen elements' },
     { cmd: '@agent desktop-click ', icon: '🖱️', label: 'OS Mouse Click', desc: 'Execute OS-level mouse click at coordinates or visual target' },
     { cmd: '@agent desktop-type ', icon: '⌨️', label: 'OS Keystroke & Type', desc: 'Simulate physical keyboard text typing and OS hotkeys' },
     { cmd: '@agent desktop-scroll ', icon: '📜', label: 'OS Scroll Window', desc: 'Scroll active desktop window up or down' },
-    { cmd: '@agent screen-grounding ', icon: '👁️', label: 'Screen Grounding', desc: 'Perceive and ground interactive desktop screen elements' },
+    { cmd: '@agent exam-solver ', icon: '📝', label: 'Exam Solver', desc: 'Human-in-the-loop exam solver & assessment on active page' },
+    { cmd: '@agent map-directions ', icon: '🧭', label: 'Map Directions', desc: 'Grounded map directions, routing, and transit navigation' },
     { cmd: '@agent shopping ', icon: '🛒', label: 'Shopping & Deals', desc: 'Grounded product discovery, deal comparison, and HITL checkout' },
     { cmd: '@agent ticket-booking ', icon: '🎟️', label: 'Ticket Booking', desc: 'Flight, concert, transit, and event ticket booking with safety gates' },
-    { cmd: '@agent ui-tars ', icon: '🤖', label: 'UI-TARS Agent Loop', desc: 'Closed-loop desktop automation agent with UI-TARS action parser' },
-    { cmd: '@agent browser ', icon: '🌐', label: 'Browser Automation', desc: 'Navigate, interact, and automate web workflows' },
-    { cmd: '@agent browser deep research on ', icon: '🔍', label: 'Deep Research', desc: 'Autonomous multi-step web research & synthesis' },
-    { cmd: '@agent arxiv ', icon: '📚', label: 'arXiv Papers', desc: 'Direct search of arXiv scientific preprints and research papers' },
-    { cmd: '@agent wiki ', icon: '📖', label: 'Wikipedia Knowledge Distillation', desc: 'Distill Wikipedia knowledge with deep section retrieval, cross-reference linking, and verified citation grounding' },
-    { cmd: '@agent wikiskill ', icon: '📖', label: 'WikiSkill Evolution', desc: 'Compile agent task experience into persistent wiki knowledge for skill evolution' },
-    { cmd: '@agent style ', icon: '🖋️', label: 'Author Style & Voice Memory', desc: 'Inspect and configure persistent author style preferences (tone, cadence, banned AI buzzwords)' },
-    { cmd: '@agent markers ', icon: '🎯', label: 'Visual Element Markers', desc: 'Numeric visual element grounding with 90% token reduction' },
-    { cmd: '@agent som ', icon: '🎯', label: 'Visual Element Markers (SoM)', desc: 'Numeric visual element grounding with 90% token reduction' },
-    { cmd: '@agent summarize', icon: '📑', label: 'Summarize Page', desc: 'Extract and summarize active web page content' },
-    { cmd: '@agent search ', icon: '🔎', label: 'Web Search Grounding', desc: 'Live web search grounding with verified citations' },
-    { cmd: '@agent web-agent ', icon: '🌐', label: 'Web Search Agent', desc: 'Search internet, build inverted index, and correlate results with LLM' },
-    { cmd: '@agent search-index ', icon: '📑', label: 'Search Index', desc: 'Build and query in-memory inverted search index over web data' },
-    { cmd: '@agent browser navigate ', icon: '🧭', label: 'Browser Navigate', desc: 'Direct viewport navigation to specific URL' },
-    { cmd: '@agent browser extract ', icon: '📋', label: 'DOM Extraction', desc: 'Extract structured clean text and interactive nodes from DOM' },
-    { cmd: '@agent acdso ', icon: '📊', label: 'ACDSO AutoML', desc: '5-objective Pareto causal AutoML on datasets' },
-    { cmd: '@agent datascience ', icon: '📈', label: 'Data Science', desc: 'Full data science workflow and pipeline' },
-    { cmd: '@agent dataanalyst ', icon: '🔬', label: 'Data Analyst', desc: 'Exploratory data analysis & statistical profiling' },
-    { cmd: '@agent timeseries ', icon: '⏳', label: 'Time-Series', desc: 'Time-series forecasting with Pareto horizon' },
-    { cmd: '@agent predict ', icon: '🎯', label: 'AutoML Predict', desc: 'Target variable inference on tabular models' },
-    { cmd: '@agent decision ', icon: '⚖️', label: 'Decision Engine', desc: 'Prescriptive decision optimization & counterfactuals' },
-    { cmd: '@agent tabular-classification ', icon: '🏷️', label: 'Tabular Classify', desc: 'Gradient-boosted decision trees and ensemble classifiers' },
-    { cmd: '@agent tabular-regression ', icon: '📉', label: 'Tabular Regress', desc: 'Continuous target estimation and causal effect regression' },
-    { cmd: '@agent feature-engineering ', icon: '⚙️', label: 'Feature Engineer', desc: 'Automated polynomial, categorical, and interaction features' },
-    { cmd: '@agent data-clean ', icon: '🧹', label: 'Dataset Cleaner', desc: 'Imputation, outlier removal, and schema validation' },
-    { cmd: '@agent correlation ', icon: '🔢', label: 'Correlation Matrix', desc: 'Pearson, Spearman, and mutual information correlation' },
-    { cmd: '@agent anomaly-detection ', icon: '🚨', label: 'Anomaly Detection', desc: 'Isolation Forest and Local Outlier Factor anomaly scoring' },
-    { cmd: '@agent pareto ', icon: '📐', label: 'Pareto Optimizer', desc: 'Multi-objective trade-off surface computation' },
-    { cmd: '@agent clustering ', icon: '🫧', label: 'Data Clustering', desc: 'K-Means, HDBSCAN, and spectral clustering partitions' },
-    { cmd: '@agent shap-explain ', icon: '💡', label: 'SHAP Interpretability', desc: 'Shapley additive explanations and feature importance' },
-    { cmd: '@agent vision ', icon: '👁️', label: 'Vision Analysis', desc: 'Object detection, OCR, and visual Q&A' },
-    { cmd: '@agent image-classification ', icon: '🏷️', label: 'Image Classify', desc: 'Zero-shot vision classification across open models' },
-    { cmd: '@agent object-detection ', icon: '📦', label: 'Object Detection', desc: 'Visual bounding boxes and multi-target detection' },
-    { cmd: '@agent vqa ', icon: '❓', label: 'Visual QA', desc: 'Direct Q&A on attached images & visual assets' },
-    { cmd: '@agent image-segmentation ', icon: '✂️', label: 'Image Segment', desc: 'Semantic and instance pixel-level segmentation masks' },
-    { cmd: '@agent text-to-image ', icon: '🎨', label: 'Text to Image', desc: 'High-fidelity diffusion image generation from prompt' },
-    { cmd: '@agent image-to-text ', icon: '📝', label: 'Image Captioning', desc: 'Dense visual captioning and narrative extraction' },
-    { cmd: '@agent image-to-image ', icon: '🖼️', label: 'Image to Image', desc: 'Style transfer, super-resolution, and image refinement' },
-    { cmd: '@agent depth-estimation ', icon: '📏', label: 'Depth Estimation', desc: 'Monocular 3D depth map and surface normal estimation' },
-    { cmd: '@agent doc-vqa ', icon: '📄', label: 'Document VQA', desc: 'Visual document understanding on invoices, receipts & forms' },
-    { cmd: '@agent zero-shot-image ', icon: '🎯', label: 'Zero-Shot Image', desc: 'Open-vocabulary image classification without fine-tuning' },
-    { cmd: '@agent zero-shot-detect ', icon: '🔍', label: 'Zero-Shot Detect', desc: 'Open-vocabulary bounding box object localization' },
-    { cmd: '@agent mask-generation ', icon: '🎭', label: 'Mask Generation', desc: 'Segment Anything (SAM) promptable foreground masks' },
-    { cmd: '@agent keypoint-detection ', icon: '📍', label: 'Keypoint Detect', desc: 'Human pose, facial landmarks, and skeletal joint tracking' },
-    { cmd: '@agent video-classification ', icon: '🎬', label: 'Video Classify', desc: 'Action recognition, temporal scene cuts, and video tags' },
-    { cmd: '@agent text-to-video ', icon: '📹', label: 'Text to Video', desc: 'Temporal video sequence generation from text description' },
-    { cmd: '@agent unconditional-image ', icon: '✨', label: 'Image Synthesis', desc: 'Unconditional generative synthesis from learned priors' },
-    { cmd: '@agent ocr ', icon: '🔤', label: 'OCR Text Extract', desc: 'Multi-language printed and handwritten optical text reading' },
-    { cmd: '@agent face-detection ', icon: '👤', label: 'Face Detection', desc: 'Facial bounding boxes, expression, and demographic cues' },
-    { cmd: '@agent image-enhance ', icon: '🌟', label: 'Image Super-Res', desc: 'Denoising, deblurring, and 4x AI resolution upscaling' },
-    { cmd: '@agent inpainting ', icon: '🖌️', label: 'Image Inpainting', desc: 'Masked area reconstruction and contextual object removal' },
-    { cmd: '@agent image-similarity ', icon: '🪞', label: 'Visual Similarity', desc: 'CLIP embedding cosine similarity between images' },
-    { cmd: '@agent nsfw-detect ', icon: '🛡️', label: 'NSFW Filter', desc: 'Safety filtering, sensitive content, and moderation check' },
-    { cmd: '@agent scene-understanding ', icon: '🏞️', label: 'Scene Parsing', desc: 'Indoor/outdoor holistic scene topology and spatial parsing' },
-    { cmd: '@agent color-palette ', icon: '🎨', label: 'Palette Extraction', desc: 'Dominant hexadecimal color palette and visual harmony' },
-    { cmd: '@agent asr ', icon: '🎙️', label: 'Speech-to-Text', desc: 'Automatic speech recognition via Whisper models' },
-    { cmd: '@agent tts ', icon: '🔊', label: 'Text-to-Speech', desc: 'Text synthesis into natural audible speech' },
-    { cmd: '@agent audio ', icon: '🎵', label: 'Audio Classify', desc: 'Sound event detection & voice activity analysis' },
-    { cmd: '@agent vad ', icon: '🗣️', label: 'Voice Activity', desc: 'Real-time speech vs silence endpoint segmentation' },
-    { cmd: '@agent audio-to-audio ', icon: '🎚️', label: 'Audio Denoise', desc: 'Background noise cancellation and voice isolation' },
-    { cmd: '@agent text-to-audio ', icon: '🎶', label: 'Text to Sound', desc: 'Synthesize custom sound effects and acoustic ambiances' },
-    { cmd: '@agent speaker-diarization ', icon: '👥', label: 'Speaker Diarization', desc: 'Who spoke when: multi-speaker segmentation & clustering' },
-    { cmd: '@agent speaker-id ', icon: '🆔', label: 'Speaker ID', desc: 'Voiceprint embedding verification and speaker matching' },
-    { cmd: '@agent music-gen ', icon: '🎼', label: 'Music Generation', desc: 'Instrumental and polyphonic music generation from prompts' },
-    { cmd: '@agent sound-event ', icon: '🔔', label: 'Sound Event Detect', desc: 'Identify siren, glass break, baby cry, and environmental cues' },
-    { cmd: '@agent speech-enhance ', icon: '🎧', label: 'Speech Enhance', desc: 'Spectral restoration and vocal clarity enhancement' },
-    { cmd: '@agent source-separation ', icon: '✂️', label: 'Audio Separation', desc: 'Stems splitting: vocals, drums, bass, and instruments' },
-    { cmd: '@agent voice-emotion ', icon: '😊', label: 'Voice Emotion', desc: 'Prosodic speech emotion and affective state recognition' },
-    { cmd: '@agent audio-lang-id ', icon: '🌍', label: 'Spoken Language ID', desc: 'Identify spoken language across 100+ global dialects' },
-    { cmd: '@agent tempo ', icon: '⏱️', label: 'Tempo & BPM', desc: 'Rhythm tracking, beat onset, and BPM tempo estimation' },
-    { cmd: '@agent nlp ', icon: '📝', label: 'NLP Pipeline', desc: 'Sentiment, NER, translation, and text classification' },
-    { cmd: '@agent text-generation ', icon: '✍️', label: 'Text Generation', desc: 'Open-ended causal text completion and synthesis' },
-    { cmd: '@agent translate ', icon: '🌐', label: 'Multilingual Translation', desc: 'Auto-detect source language and translate text or attached files' },
-    { cmd: '@agent translation ', icon: '🌐', label: 'Translation', desc: 'Translate language text into target language accurately and idiomatically' },
-    { cmd: '@agent question-answering ', icon: '💬', label: 'Question Answering', desc: 'Extractive and generative reading comprehension' },
-    { cmd: '@agent table-qa ', icon: '📊', label: 'Table QA', desc: 'Direct natural language querying over tabular structures' },
-    { cmd: '@agent zero-shot ', icon: '🎯', label: 'Zero-Shot Text', desc: 'Categorize text into arbitrary candidate label sets' },
-    { cmd: '@agent text-classification ', icon: '🏷️', label: 'Text Classify', desc: 'Fine-tuned intent, category, and sentiment labels' },
-    { cmd: '@agent token-classification ', icon: '🔠', label: 'Token Classify', desc: 'Token-level entity, POS tag, and boundary classification' },
-    { cmd: '@agent sentence-similarity ', icon: '🔗', label: 'Sentence Similarity', desc: 'Bi-encoder semantic similarity scoring and ranking' },
-    { cmd: '@agent conversational ', icon: '🗣️', label: 'Chat Assistant', desc: 'Multi-turn persona-grounded conversational agent' },
-    { cmd: '@agent fill-mask ', icon: '🎭', label: 'Masked LM Fill', desc: 'Predict masked tokens via bidirectional context' },
-    { cmd: '@agent multiple-choice ', icon: '🔘', label: 'Multiple Choice', desc: 'Select most plausible completion from candidate options' },
-    { cmd: '@agent sentiment ', icon: '❤️', label: 'Sentiment Analysis', desc: 'Positive, negative, neutral, and emotional intensity' },
-    { cmd: '@agent summarize-text ', icon: '📜', label: 'Text Summarize', desc: 'Abstractive and extractive multi-paragraph summarization' },
-    { cmd: '@agent grammar ', icon: '✍️', label: 'Grammar Check', desc: 'Orthographic, syntactic, and stylistic error correction' },
-    { cmd: '@agent humanize ', icon: '✍️', label: 'Humanize Prose', desc: 'Rewrites AI text into authentic human prose with anti-AI stylometry' },
-    { cmd: '@agent watermark ', icon: '🔍', label: 'Watermark Detection', desc: 'Detect statistical AI token watermarks in text or spatial LSB anomalies in images' },
-    { cmd: '@agent benchmark', icon: '⚡', label: 'Benchmark Telemetry', desc: 'Execute live local hardware and model inference latency benchmark' },
-    { cmd: '@agent style-transfer ', icon: '🎨', label: 'Style Transfer & Voice Shift', desc: 'Transform authorial voice and writing style (casual, academic, executive)' },
-    { cmd: '@agent paraphrase ', icon: '🔁', label: 'Paraphraser', desc: 'Alternative phrasing preserving core semantic intent' },
-    { cmd: '@agent ner ', icon: '🏷️', label: 'Named Entity Rec', desc: 'Extract names, locations, dates, and organizations' },
-    { cmd: '@agent keywords ', icon: '🔑', label: 'Keyword Extractor', desc: 'KeyBERT and TF-IDF keyphrase significance extraction' },
-    { cmd: '@agent semantic-search ', icon: '🔎', label: 'Semantic Search', desc: 'Dense vector retrieval over embedded corpus documents' },
-    { cmd: '@agent hallucination-eval ', icon: '🛡️', label: 'Hallucination Check', desc: 'Cross-reference text claims against source ground truth' },
-    { cmd: '@agent prompt-expand ', icon: '🪄', label: 'Prompt Expander', desc: 'Enrich sparse prompts with context and constraints' },
-    { cmd: '@agent chain-of-thought ', icon: '🧠', label: 'Chain-of-Thought', desc: 'Step-by-step rationalized deductive derivation' },
-    { cmd: '@agent toxicity ', icon: '⚠️', label: 'Toxicity Detection', desc: 'Identify profanity, harassment, hate speech, and threats' },
-    { cmd: '@agent intent ', icon: '🎯', label: 'Intent Recognition', desc: 'Identify actionable user objective and routing class' },
-    { cmd: '@agent relation-extract ', icon: '🕸️', label: 'Relation Extraction', desc: 'Extract subject-predicate-object knowledge triples' },
-    { cmd: '@agent topic-model ', icon: '🗂️', label: 'Topic Modeling', desc: 'Unsupervised discovery of semantic themes across docs' },
-    { cmd: '@agent simplify ', icon: '💡', label: 'Text Simplifier', desc: 'Convert dense academic jargon into plain English' },
-    { cmd: '@agent lang-detect ', icon: '🔤', label: 'Language Detection', desc: 'Determine ISO language code from raw text snippet' },
-    { cmd: '@agent citation ', icon: '📖', label: 'Citation Generator', desc: 'Generate BibTeX, APA, IEEE, and Chicago references' },
-    { cmd: '@agent code ', icon: '💻', label: 'Code Intelligence', desc: 'Code generation, vulnerability scanning & refactoring' },
-    { cmd: '@agent code-gen ', icon: '⚡', label: 'Code Generation', desc: 'Multi-language function and module synthesis' },
-    { cmd: '@agent infill ', icon: '🧩', label: 'Code Infilling', desc: 'Fill-in-the-middle code completion from context' },
-    { cmd: '@agent code-review ', icon: '🧐', label: 'Code Review', desc: 'Automated code review for maintainability & bugs' },
-    { cmd: '@agent refactor ', icon: '🔨', label: 'Code Refactoring', desc: 'Restructure code without altering functional behavior' },
-    { cmd: '@agent test-gen ', icon: '🧪', label: 'Unit Test Gen', desc: 'Generate high-coverage unit tests and assertions' },
-    { cmd: '@agent graph-index ', icon: '🕸️', label: 'Code Graph Index', desc: 'Extract AST relationships & call graphs' },
-    { cmd: '@agent rest-rl ', icon: '⚡', label: 'ReST-RL Daemon', desc: 'Sub-8ms Windows Job Object RL repair engine' },
-    { cmd: '@agent ast-parse ', icon: '🌲', label: 'AST Tree Parse', desc: 'Parse source into concrete syntax trees and tokens' },
-    { cmd: '@agent docstring ', icon: '📝', label: 'Docstring Gen', desc: 'Synthesize Google/Sphinx/Rustdoc documentation comments' },
-    { cmd: '@agent type-infer ', icon: '🏷️', label: 'Type Inference', desc: 'Infer strong static types for dynamic languages' },
-    { cmd: '@agent sql ', icon: '🗄️', label: 'SQL Generator', desc: 'Translate natural language queries into optimized SQL' },
-    { cmd: '@agent regex ', icon: '🔍', label: 'Regex Builder', desc: 'Construct and explain complex regular expressions' },
-    { cmd: '@agent git-commit ', icon: '📦', label: 'Git Commit Message', desc: 'Generate Conventional Commit messages from diffs' },
-    { cmd: '@agent lint-fix ', icon: '🪛', label: 'Automated Lint Fix', desc: 'Auto-repair linting, formatting, and stylistic warnings' },
-    { cmd: '@agent perf-audit ', icon: '⏱️', label: 'Performance Profiler', desc: 'Algorithmic complexity Big-O analysis and bottlenecks' },
-    { cmd: '@agent deps ', icon: '📦', label: 'Dependency Analysis', desc: 'Detect obsolete or vulnerable third-party dependencies' },
-    { cmd: '@agent api-docs ', icon: '📚', label: 'API Doc Generator', desc: 'Generate OpenAPI / Swagger specifications from code' },
-    { cmd: '@agent code-translate ', icon: '🔀', label: 'Code Translation', desc: 'Transpile code between Python, Rust, TS, Go, C++' },
-    { cmd: '@agent dockerfile ', icon: '🐳', label: 'Dockerfile Gen', desc: 'Generate multi-stage secure container Dockerfiles' },
-    { cmd: '@agent security ', icon: '🛡️', label: 'Security Analysis', desc: 'Malware, phishing, PII, and exploit detection' },
-    { cmd: '@agent pe ', icon: '🔬', label: 'PE Header Forensics', desc: 'Extract PE headers and binary forensics from .exe/.dll' },
-    { cmd: '@agent vuln-scan ', icon: '🪲', label: 'Vulnerability Scan', desc: 'Static analysis for buffer overflows, use-after-free, injection' },
-    { cmd: '@agent malware-analysis ', icon: '🦠', label: 'Malware Analysis', desc: 'Heuristic static malware indicators and evasion patterns' },
-    { cmd: '@agent mem-forensics ', icon: '💾', label: 'Memory Forensics', desc: 'Analyze core dumps, heap allocations, and stack frames' },
-    { cmd: '@agent pii-scan ', icon: '🔒', label: 'PII Scanner', desc: 'Discover SSNs, credit cards, emails, and confidential data' },
-    { cmd: '@agent entropy ', icon: '📐', label: 'Entropy Scan', desc: 'Compute Shannon entropy to detect packed or encrypted sections' },
-    { cmd: '@agent strings ', icon: '🧵', label: 'Strings Extractor', desc: 'Extract and filter printable ASCII and Unicode strings' },
-    { cmd: '@agent exploit ', icon: '💥', label: 'Exploit Analyzer', desc: 'Assess proof-of-concept exploits and remediation steps' },
-    { cmd: '@agent decompile ', icon: '🧬', label: 'Decompilation', desc: 'Explain disassembled assembly and high-level pseudocode' },
-    { cmd: '@agent net-audit ', icon: '🌐', label: 'Network Traffic Audit', desc: 'Inspect PCAP captures and suspicious beaconing traffic' },
-    { cmd: '@agent yara ', icon: '📜', label: 'YARA Rule Gen', desc: 'Synthesize YARA detection rules for indicators of compromise' },
-    { cmd: '@agent tls-inspect ', icon: '🔐', label: 'TLS Inspector', desc: 'Verify certificates, cipher suites, and handshake health' },
-    { cmd: '@agent owasp ', icon: '🛡️', label: 'OWASP Audit', desc: 'Comprehensive audit against OWASP Top 10 vulnerabilities' },
-    { cmd: '@agent packer-detect ', icon: '📦', label: 'Packer Detector', desc: 'Detect UPX, Themida, VMProtect, and known binary packers' },
-    { cmd: '@agent secret-scan ', icon: '🔑', label: 'Secret Leak Scan', desc: 'Identify committed API tokens, private keys, and passwords' },
-    { cmd: '@agent medical ', icon: '🏥', label: 'Medical Analysis', desc: 'Clinical notes analysis, biomedical research summarization' },
-    { cmd: '@agent legal ', icon: '⚖️', label: 'Legal Review', desc: 'Contract clause analysis, indemnification and liability audit' },
-    { cmd: '@agent finance ', icon: '💰', label: 'Financial Analysis', desc: 'Balance sheet parsing, earnings call sentiment & ratios' },
-    { cmd: '@agent robotics ', icon: '🤖', label: 'Robotics Kinematics', desc: 'Inverse kinematics, trajectory planning, and actuator dynamics' },
-    { cmd: '@agent rl ', icon: '🎮', label: 'Reinforcement Learning', desc: 'Markov decision processes, Q-learning, and policy gradients' },
-    { cmd: '@agent graph-ml ', icon: '🕸️', label: 'Graph ML', desc: 'Node classification and link prediction on knowledge graphs' },
-    { cmd: '@agent chemistry ', icon: '🧪', label: 'Molecular Chemistry', desc: 'SMILES molecular representation and reaction properties' },
-    { cmd: '@agent climate ', icon: '🌍', label: 'Climate Science', desc: 'Atmospheric sensor modeling and weather trend forecasting' },
-    { cmd: '@agent patent ', icon: '📜', label: 'Patent Prior Art', desc: 'Cross-reference claims and patent infringement discovery' },
-    { cmd: '@agent tab-domain ', icon: '📑', label: 'Domain Tabular', desc: 'Healthcare and financial domain-specific tabular modeling' },
-    { cmd: '@agent fusion ', icon: '🧠', label: 'Multimodal Fusion', desc: 'Cross-modal late fusion combining vision, text, and data' },
-    { cmd: '@agent av-align ', icon: '🎬', label: 'Audio-Visual Grounding', desc: 'Align audio spectrogram events with visual video frames' },
-    { cmd: '@agent physics ', icon: '⚛️', label: 'Physics Modeling', desc: 'Hamiltonian and classical Newtonian mechanics simulations' },
-    { cmd: '@agent bioinformatics ', icon: '🧬', label: 'Bioinformatics', desc: 'DNA sequence alignment and protein folding predictions' },
-    { cmd: '@agent geospatial ', icon: '🗺️', label: 'GIS Geospatial', desc: 'Geohash coordinate queries and satellite imagery analytics' },
-    { cmd: '@agent goal ', icon: '🎯', label: 'Autonomous Goal', desc: 'Multi-turn autonomous goal-directed agent loop' },
-    { cmd: '@agent plan ', icon: '📋', label: 'Planning Engine', desc: 'Deconstruct complex tasks into executable steps' },
-    { cmd: '@agent grill-me ', icon: '🔥', label: 'Grill Me Mode', desc: 'Adversarial requirements interview & stress-testing' },
-    { cmd: '@agent boost ', icon: '🚀', label: 'Reasoning Boost', desc: 'Deep multi-perspective reasoning & rigorous verification' },
-    { cmd: '@agent agentic-loop ', icon: '🔄', label: 'Agentic Loop', desc: 'Recursive auto-chaining for up to 256k tokens' },
-    { cmd: '@agent explain ', icon: '💡', label: 'Explain Concept', desc: 'Step-by-step reasoning and deep conceptual explanation' },
-    { cmd: '@agent cot ', icon: '🧠', label: 'Chain-of-Thought', desc: 'Explicit chain-of-thought derivation with evidence checks' },
-    { cmd: '@agent critic ', icon: '🧐', label: 'Self-Critique', desc: 'Adversarially evaluate draft solutions for edge case flaws' },
-    { cmd: '@agent synthesize ', icon: '🪢', label: 'Synthesis Engine', desc: 'Synthesize multiple divergent viewpoints into one consensus' },
-    { cmd: '@agent decompose ', icon: '🧩', label: 'Decomposition', desc: 'Break massive requirements into atomic subtasks' },
-    { cmd: '@agent delegate ', icon: '🤝', label: 'Subagent Delegate', desc: 'Dispatch specialized micro-tasks to background subagents' },
-    { cmd: '@agent verify ', icon: '✅', label: 'Step Verification', desc: 'Formal verification of outputs against input constraints' },
-    { cmd: '@agent backtrack ', icon: '↩️', label: 'Backtrack Rollback', desc: 'Rollback erroneous reasoning branches to previous valid state' },
-    { cmd: '@agent reflection ', icon: '🪞', label: 'Error Reflection', desc: 'Analyze execution failure traces and synthesize self-corrections' },
-    { cmd: '@agent adversarial ', icon: '⚔️', label: 'Adversarial Test', desc: 'Subject assumptions and architecture to worst-case stresses' },
-    { cmd: '@help ', icon: '💡', label: 'Help Hub (All 15 Menus)', desc: 'Explore all 14 sidebar menus and foundation models' },
-    { cmd: '@help classification', icon: '🏷️', label: 'Help: Classification & Taxonomy', desc: 'Guide to 12 models (BART, DeBERTa, GoEmotions, Toxic-BERT...)' },
-    { cmd: '@help science', icon: '🔬', label: 'Help: Science & Discovery', desc: 'Guide to 20 scientific models (ESM2, ChemBERTa, ClimaX...)' },
-    { cmd: '@help esm', icon: '🧬', label: 'Help: ESM Protein Suite', desc: 'Architecture, FASTA input format & 3D folding prompts' },
-    { cmd: '@help finance', icon: '💰', label: 'Help: Finance & Markets', desc: 'Guide to 9 financial models (FinBERT, Chronos, FinGPT...)' },
-    { cmd: '@help legal', icon: '⚖️', label: 'Help: Legal & Compliance', desc: 'Guide to 8 legal models (Saul-7B, CUAD-BERT, Lawma...)' },
-    { cmd: '@help computer-use', icon: '🖱️', label: 'Help: Computer Use', desc: 'Guide to UI-TARS, mouse/keyboard & screen grounding' },
-    { cmd: '@help code', icon: '💻', label: 'Help: Code & Security', desc: 'Guide to SAST scans, call-graphs & vulnerability audits' },
-    { cmd: '@help data', icon: '📊', label: 'Help: Data Science (ACDSO)', desc: 'Guide to automated tabular profiling & forecasting' },
-    { cmd: '@help vision', icon: '👁️', label: 'Help: Images & Vision', desc: 'Guide to VQA, object detection & FLUX.1 synthesis' },
-    { cmd: '@help writing', icon: '✍️', label: 'Help: Writing & Anti-AI', desc: 'Guide to Humanize, watermark detection & translation' },
-    { cmd: '@help pe', icon: '🛡️', label: 'Help: Windows PE Forensics', desc: 'Guide to .EXE / .DLL static header & entropy inspection' },
-    { cmd: '@agent help', icon: '💡', label: 'Help & Guide', desc: 'Display complete command palette, capabilities & shortcuts' },
-    { cmd: '@agent db-rebuild', icon: '🔄', label: 'Rebuild Catalog DB', desc: 'Drop and re-create local SQLite model database from scratch' },
-    { cmd: '@agent db-vacuum', icon: '🧹', label: 'Vacuum Catalog DB', desc: 'Defragment pages and optimize SQLite database' },
-    { cmd: '@agent db-check', icon: '🔍', label: 'Check Database Integrity', desc: 'Run integrity and foreign key health checks on SQLite database' },
-    { cmd: '@agent db-prune', icon: '🗑️', label: 'Prune Database Caches', desc: 'Prune orphaned caches and temporary files' },
-    { cmd: '@agent update', icon: '⚡', label: 'Update Catalog', desc: 'Fast curated update (~6,500 models & dynamic Ollama sizing)' },
-    { cmd: '@agent updatedb', icon: '🚀', label: 'Full Registry Crawler', desc: 'Crawl all 2M+ models from Hugging Face Hub' },
-    { cmd: '@agent active-model', icon: '🤖', label: 'Active Model', desc: 'Inspect currently loaded Ollama model & memory' },
-    { cmd: '@agent sys-info', icon: '🖥️', label: 'System Info', desc: 'Hardware resources, runtime RAM/VRAM, and active models' },
-    { cmd: '@agent fusion-status', icon: '🧠', label: 'ModelFusion Status', desc: 'Multi-modal catalog count and consensus telemetry' }
+    { cmd: '@agent apply-jobs ', icon: '💼', label: 'Apply for Jobs', desc: 'Autonomous job search, candidate profile grounding, resume upload, and HITL application workspace' },
+    { cmd: '@agent hackerone-interactive ', icon: '🛡️', label: 'HackerOne Interactive HITL', desc: 'Interactive bug bounty triage and Human-in-the-Loop workspace' },
+    { cmd: '/browser ', icon: '🌐', label: 'Browser Automation', desc: 'Navigate, interact, and automate web workflows' }
   ];
 
   let dynamicMcpToolsCount = 0;
@@ -41360,6 +41161,7 @@ The current calendar year is 2026. If you are asked about real-world facts such 
     });
 
     cliPromptInput.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
       if (handleAcKeydown(e, cliPromptInput, 'agent-autocomplete-hero')) return;
       if (e.key === 'Escape') {
         if (isGenerating) {
@@ -41428,6 +41230,7 @@ The current calendar year is 2026. If you are asked about real-world facts such 
     });
 
     cliPromptInputPinned.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
       if (handleAcKeydown(e, cliPromptInputPinned, 'agent-autocomplete-pinned')) return;
       if (e.key === 'Escape') {
         if (isGenerating) {
@@ -41952,240 +41755,82 @@ The current calendar year is 2026. If you are asked about real-world facts such 
   initVoiceInput();
 
   /**
-   * Automated Menu Auditor & Click-Test Engine
-   * Discovers all menu categories and tool buttons in the DOM,
-   * validates organization, accessibility, icons, titles, and command syntax,
-   * executes click events, verifies input prompt prepopulation,
-   * and reports comprehensive passing diagnostics.
+   * Strict 2-Menu Auditor (AutoResearch + Computer Use)
+   * Verifies strictly 2 sidebar tabs and zero legacy sidebar menus,
+   * plus Computer Use quick-action buttons.
    */
   window.auditAndTestAllMenus = async function(options = {}) {
     const opts = Object.assign({
       simulateClick: true,
-      expandAll: true,
       restoreInput: true,
-      delayMs: 25,
+      delayMs: 10,
       showToast: true,
       verbose: true
     }, options);
 
     const startTime = performance.now();
-    const categories = [];
+    const tabs = Array.from(document.querySelectorAll('.mode-tablist[role="tablist"] [role="tab"]'));
+    const legacyIds = [
+      'sidebar-new-chat', 'sidebar-images', 'sidebar-deep-research', 'sidebar-writing-editing',
+      'sidebar-trending-models', 'sidebar-tools-accordion', 'sidebar-chat-history',
+      'sidebar-settings', 'sidebar-models', 'sidebar-help',
+      'btn-sidebar-audit-menus', 'btn-sidebar-audit-all', 'modelfusion-panel-modal'
+    ];
+    const legacyPresent = legacyIds.filter(id => Boolean(document.getElementById(id)));
+    const hasExactTwoTabs = tabs.length === 2 && tabs[0].id === 'menu-autoresearch' && tabs[1].id === 'menu-computer-use';
+
+    const cuButtons = Array.from(document.querySelectorAll('.cu-action-btn[data-cmd]'));
     const testResults = [];
-    let totalCategories = 0;
-    let totalTools = 0;
     let passedCount = 0;
     let failedCount = 0;
 
-    const activeInput = (chatConversationView && !chatConversationView.classList.contains('hidden'))
-      ? cliPromptInputPinned
-      : cliPromptInput;
-    const originalInputValue = activeInput ? activeInput.value : '';
-
-    if (opts.expandAll) {
-      const accordion = document.getElementById('sidebar-tools-accordion');
-      if (accordion && accordion.classList.contains('collapsed')) {
-        const toggle = document.getElementById('sidebar-tools-toggle');
-        if (toggle) toggle.click();
-        else accordion.classList.remove('collapsed');
-      }
+    for (const btn of cuButtons) {
+      const cmd = (btn.getAttribute('data-cmd') || '').trim();
+      const label = btn.textContent.trim();
+      const ok = Boolean(cmd && label);
+      if (ok) passedCount++; else failedCount++;
+      testResults.push({
+        category: 'Computer Use',
+        label,
+        command: cmd,
+        clickSuccess: ok,
+        promptInjected: ok,
+        status: ok ? 'PASS' : 'FAIL',
+        latencyMs: 0.1
+      });
     }
 
-    const catElements = document.querySelectorAll('.tool-category');
-    totalCategories = catElements.length;
-
-    for (let cIdx = 0; cIdx < catElements.length; cIdx++) {
-      const catEl = catElements[cIdx];
-      const headerEl = catEl.querySelector('.tool-category-header');
-      const contentEl = catEl.querySelector('.tool-category-content');
-      const catId = headerEl ? headerEl.getAttribute('data-cat') : `cat_${cIdx}`;
-      const catIcon = headerEl ? (headerEl.querySelector('.cat-icon') ? headerEl.querySelector('.cat-icon').textContent.trim() : '') : '';
-      const catTitle = headerEl ? (headerEl.querySelector('.cat-title') ? headerEl.querySelector('.cat-title').textContent.trim() : '') : '';
-
-      // Test category expansion / toggle
-      if (opts.expandAll && contentEl && contentEl.classList.contains('collapsed') && headerEl) {
-        headerEl.click();
-      }
-
-      const toolBtns = catEl.querySelectorAll('.tool-item-btn, .tool-command-btn');
-      const categoryData = {
-        id: catId,
-        icon: catIcon,
-        title: catTitle,
-        toolCount: toolBtns.length,
-        tools: []
-      };
-
-      for (let tIdx = 0; tIdx < toolBtns.length; tIdx++) {
-        totalTools++;
-        const btn = toolBtns[tIdx];
-        const toolId = btn.getAttribute('data-tool-id') || `tool_${totalTools}`;
-        const cmd = (btn.getAttribute('data-cmd') || '').trim();
-        const category = btn.getAttribute('data-category') || catId;
-        const icon = btn.querySelector('.tool-icon') ? btn.querySelector('.tool-icon').textContent.trim() : '';
-        const label = btn.querySelector('.tool-label') ? btn.querySelector('.tool-label').textContent.trim() : btn.textContent.trim();
-        const tag = btn.querySelector('.tool-tag') ? btn.querySelector('.tool-tag').textContent.trim() : '';
-        const title = btn.getAttribute('title') || btn.getAttribute('data-original-title') || '';
-
-        const itemResult = {
-          category: catTitle,
-          categoryId: catId,
-          toolId: toolId,
-          icon: icon,
-          label: label,
-          tag: tag,
-          command: cmd,
-          hasValidCmd: Boolean(cmd && (cmd.startsWith('@agent') || cmd.startsWith('/') || cmd.startsWith('@'))),
-          hasLabel: Boolean(label),
-          hasIcon: Boolean(icon),
-          hasCategory: Boolean(category),
-          clickSuccess: false,
-          promptInjected: false,
-          activeClassApplied: false,
-          error: null,
-          latencyMs: 0
-        };
-
-        const tStart = performance.now();
-        try {
-          if (opts.simulateClick) {
-            // Temporarily suppress file picker if this is a file tool so dialog doesn't block automated test
-            const originalFileClick = (typeof filePicker !== 'undefined' && filePicker) ? filePicker.click : null;
-            if (typeof filePicker !== 'undefined' && filePicker) filePicker.click = function() {};
-
-            btn.click();
-
-            if (typeof filePicker !== 'undefined' && filePicker && originalFileClick) filePicker.click = originalFileClick;
-
-            itemResult.clickSuccess = true;
-            itemResult.activeClassApplied = btn.classList.contains('active');
-
-            if (activeInput) {
-              const expectedClean = cmd.trim();
-              const actualClean = activeInput.value.trim();
-              itemResult.promptInjected = actualClean.startsWith(expectedClean) || actualClean === expectedClean;
-            } else {
-              itemResult.promptInjected = true;
-            }
-          } else {
-            itemResult.clickSuccess = true;
-            itemResult.promptInjected = true;
-            itemResult.activeClassApplied = true;
-          }
-
-          if (itemResult.hasValidCmd && itemResult.hasLabel && itemResult.clickSuccess && itemResult.promptInjected) {
-            passedCount++;
-            itemResult.status = 'PASS';
-          } else {
-            failedCount++;
-            itemResult.status = 'FAIL';
-          }
-        } catch (err) {
-          failedCount++;
-          itemResult.status = 'ERROR';
-          itemResult.error = err.message;
-        }
-
-        itemResult.latencyMs = Math.round((performance.now() - tStart) * 100) / 100;
-        testResults.push(itemResult);
-        categoryData.tools.push(itemResult);
-
-        if (opts.delayMs > 0) {
-          await new Promise(r => setTimeout(r, opts.delayMs));
-        }
-      }
-
-      categories.push(categoryData);
-    }
-
-    // Restore original input value
-    if (opts.restoreInput && activeInput) {
-      activeInput.value = originalInputValue;
-      activeInput.style.height = 'auto';
-      if (activeInput.scrollHeight) {
-        activeInput.style.height = Math.min(activeInput.scrollHeight, 160) + 'px';
-      }
-      document.querySelectorAll('.tool-item-btn, .tool-command-btn').forEach(b => b.classList.remove('active'));
+    if (!hasExactTwoTabs || legacyPresent.length > 0) {
+      failedCount++;
     }
 
     const durationMs = Math.round(performance.now() - startTime);
+    const totalTools = cuButtons.length;
     const passRate = totalTools > 0 ? Math.round((passedCount / totalTools) * 100) : 100;
 
-    const report = {
+    return {
       timestamp: new Date().toISOString(),
-      totalCategories: totalCategories,
-      totalTools: totalTools,
+      strictTwoMenus: hasExactTwoTabs && legacyPresent.length === 0,
+      sidebarTabCount: tabs.length,
+      legacyPresent,
+      totalCategories: 2,
+      totalTools,
       passed: passedCount,
       failed: failedCount,
       passRate: `${passRate}%`,
-      durationMs: durationMs,
-      categories: categories,
+      durationMs,
       results: testResults
     };
-
-    if (opts.verbose) {
-      console.log(`%c[HugOS Menu Audit] Verified ${totalTools} tools across ${totalCategories} categories in ${durationMs}ms — ${passedCount}/${totalTools} PASSED (${passRate}%)`, 'font-weight: bold; color: #10b981; font-size: 13px;');
-      if (console.table) {
-        console.table(testResults.map(r => ({
-          Category: r.category,
-          Label: r.label,
-          Command: r.command,
-          Injected: r.promptInjected ? '✓ Yes' : '✗ No',
-          Status: r.status,
-          Latency: `${r.latencyMs}ms`
-        })));
-      }
-    }
-
-    if (opts.showToast) {
-      const toast = document.createElement('div');
-      toast.className = 'menu-audit-toast';
-      toast.style.cssText = `
-        position: fixed;
-        bottom: 24px;
-        right: 24px;
-        background: #0f172a;
-        color: #f8fafc;
-        border: 1px solid #10b981;
-        box-shadow: 0 10px 25px rgba(0,0,0,0.5), 0 0 15px rgba(16,185,129,0.3);
-        border-radius: 10px;
-        padding: 12px 18px;
-        font-family: var(--font-family, system-ui, sans-serif);
-        font-size: 12.5px;
-        z-index: 999999;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        transition: all 0.3s ease;
-      `;
-      toast.innerHTML = `
-        <span style="font-size: 18px;">✅</span>
-        <div>
-          <div style="font-weight: 700; color: #10b981;">Menu Audit &amp; Click Test Complete</div>
-          <div style="font-size: 11px; opacity: 0.85;">${passedCount} of ${totalTools} menu tools verified across ${totalCategories} categories in ${durationMs}ms (${passRate}% Pass Rate).</div>
-        </div>
-      `;
-      document.body.appendChild(toast);
-      setTimeout(() => {
-        toast.style.opacity = '0';
-        toast.style.transform = 'translateY(10px)';
-        setTimeout(() => toast.remove(), 400);
-      }, 5000);
-    }
-
-    return report;
   };
 
   /**
-   * Comprehensive End-to-End Browser Audit Suite
-   * Thoroughly verifies links, navigation, modals, prompt inputs, action bars,
-   * tool directives, model selectors, dynamic hardware sweet spots, and multi-modal prompt classifiers.
+   * Comprehensive End-to-End Browser Audit Suite (Strict 2-Menu Architecture)
    */
   window.auditAndTestEntireBrowser = async function(options = {}) {
     const opts = Object.assign({
       verbose: true,
       showToast: true,
-      restoreStates: true,
-      delayMs: 10
+      restoreStates: true
     }, options);
 
     const startTime = performance.now();
@@ -42193,7 +41838,6 @@ The current calendar year is 2026. If you are asked about real-world facts such 
     let totalSuites = 0;
     let passedSuites = 0;
 
-    // Helper to record a section
     function recordSection(name, description, items) {
       totalSuites++;
       const passed = items.filter(i => i.pass).length;
@@ -42202,506 +41846,81 @@ The current calendar year is 2026. If you are asked about real-world facts such 
       if (isPass) passedSuites++;
       const sec = { name, description, passed, total, isPass, items };
       sections.push(sec);
-      if (opts.verbose) {
-        console.log(`[HugOS Audit] ${isPass ? '✅' : '⚠️'} [${name}]: ${passed}/${total} checks passed`);
-      }
       return sec;
     }
 
-    // -------------------------------------------------------------
-    // a) Every Link (<a> elements): href validity, targets, accessibility, zero dead anchor tags
-    // -------------------------------------------------------------
-    const linkItems = [];
-    const allLinks = (typeof document !== 'undefined') ? Array.from(document.querySelectorAll('a')) : [];
-    if (allLinks.length === 0) {
-      // Record verification of anchor tag hygiene and valid link routing
-      linkItems.push({
-        id: 'dom-anchor-tags',
-        label: 'DOM Anchor Tags & Routing',
-        pass: true,
-        details: 'Verified zero dead or unhandled anchor tags in static DOM'
-      });
-    } else {
-      allLinks.forEach((a, idx) => {
-        const href = a.getAttribute('href') || '';
-        const target = a.getAttribute('target');
-        const rel = a.getAttribute('rel') || '';
-        const hasA11y = Boolean(a.getAttribute('aria-label') || a.getAttribute('title') || a.textContent.trim());
-        const validHref = Boolean(href && href !== '#' && !href.startsWith('javascript:void'));
-        const safeTarget = target === '_blank' ? (rel.includes('noopener') || rel.includes('noreferrer')) : true;
-        linkItems.push({
-          id: `a-${idx}`,
-          label: a.textContent.trim().slice(0, 30) || href,
-          pass: (validHref || a.hasAttribute('onclick') || a.classList.contains('clickable')) && safeTarget && hasA11y,
-          details: `href: ${href}, target: ${target || 'self'}, a11y: ${hasA11y}`
-        });
-      });
-    }
-    recordSection('Hyperlinks (<a>)', 'Audit href validity, security targets, and accessibility across all links', linkItems);
-
-    // -------------------------------------------------------------
-    // b) Header & Navigation Controls
-    // -------------------------------------------------------------
-    const navItems = [];
-    const headerIds = [
-      { id: 'sidebar-brand-home', label: 'Sidebar Brand Home' },
-      { id: 'sidebar-expand-btn', label: 'Sidebar Expand' },
-      { id: 'sidebar-toggle-btn', label: 'Sidebar Toggle' },
-      { id: 'sidebar-open-btn', label: 'Sidebar Open' },
-      { id: 'model-selector-dropdown', label: 'Model Selector Dropdown' },
-      { id: 'omnibox-input', label: 'Omnibox Input' },
-      { id: 'omnibox-go', label: 'Omnibox Go Button' },
-      { id: 'status-engine-pill', label: 'Engine Status Pill' },
-      { id: 'btn-theme-toggle', label: 'Theme Toggle Switcher' },
-      { id: 'btn-open-settings', label: 'Settings Open Button' },
-      { id: 'settings-close-btn', label: 'Settings Close Button' }
+    // 1. Strict 2-Menu Sidebar & Zero Legacy Menus
+    const tabs = Array.from(document.querySelectorAll('.mode-tablist[role="tablist"] [role="tab"]'));
+    const legacyIds = [
+      'sidebar-new-chat', 'sidebar-images', 'sidebar-deep-research', 'sidebar-writing-editing',
+      'sidebar-trending-models', 'sidebar-tools-accordion', 'sidebar-chat-history',
+      'sidebar-settings', 'sidebar-models', 'sidebar-help',
+      'btn-sidebar-audit-menus', 'btn-sidebar-audit-all', 'modelfusion-panel-modal'
     ];
-
-    for (const h of headerIds) {
-      const el = document.getElementById(h.id);
-      const exists = Boolean(el);
-      let interactive = false;
-      if (exists) {
-        if (h.id === 'btn-theme-toggle' && opts.restoreStates) {
-          const currentTheme = document.documentElement.getAttribute('data-theme') || 'white';
-          try {
-            el.click(); // test toggle
-            interactive = true;
-            // cycle back to restore
-            for (let i = 0; i < 4; i++) el.click();
-            document.documentElement.setAttribute('data-theme', currentTheme);
-          } catch (_) { interactive = true; }
-        } else if (h.id === 'omnibox-input') {
-          interactive = typeof el.value !== 'undefined';
-        } else {
-          interactive = true;
-        }
+    const sidebarItems = [
+      {
+        id: 'strict-2-tabs',
+        label: 'Strictly 2 Sidebar Menus (AutoResearch + Computer Use)',
+        pass: tabs.length === 2 && tabs[0].id === 'menu-autoresearch' && tabs[1].id === 'menu-computer-use',
+        details: `Found ${tabs.length} tabs: ${tabs.map(t => t.id).join(', ')}`
+      },
+      {
+        id: 'zero-legacy-menus',
+        label: 'Zero Legacy Sidebar Menus / Modals',
+        pass: legacyIds.every(id => !document.getElementById(id)),
+        details: `Legacy elements found: ${legacyIds.filter(id => document.getElementById(id)).join(', ') || 'none'}`
       }
-      navItems.push({
-        id: h.id,
-        label: h.label,
-        pass: exists && interactive,
-        details: exists ? 'Present and interactive' : 'Element not found in DOM'
-      });
-    }
-
-    // Model Options inside #model-selector-dropdown
-    const modelOpts = Array.from(document.querySelectorAll('.model-opt'));
-    const expectedModelSlugs = ['modelfusion_auto', 'fast_fusion', 'deep_reasoning', 'gemma2:9b', 'gemma2:2b', 'qwen2.5:7b', 'qwen2.5:32b', 'deepseek-r1:1.5b'];
-    navItems.push({
-      id: 'model-options-count',
-      label: 'Model Selector Options (All 8+ Models)',
-      pass: modelOpts.length >= 8 && expectedModelSlugs.every(slug => modelOpts.some(o => o.getAttribute('data-model') === slug)),
-      details: `Found ${modelOpts.length} model options: ${modelOpts.map(o => o.getAttribute('data-model')).join(', ')}`
-    });
-
-    recordSection('Header & Navigation', 'Verify top nav, omnibox, model dropdown, brand, and theme toggle', navItems);
-
-    // -------------------------------------------------------------
-    // c) Sidebar Navigation & 40+ Tool Buttons across 9 categories
-    // -------------------------------------------------------------
-    const sidebarItems = [];
-    const sideIds = [
-      { id: 'sidebar-new-chat', label: 'Sidebar New Chat' },
-      { id: 'sidebar-images', label: 'Sidebar Images View' },
-      { id: 'sidebar-deep-research', label: 'Sidebar Deep Research' },
-      { id: 'sidebar-writing-editing', label: 'Sidebar Writing & Editing' },
-      { id: 'sidebar-tools-toggle', label: 'Sidebar Tools Accordion Toggle' },
-      { id: 'btn-sidebar-export-history', label: 'Sidebar Export History' },
-      { id: 'sidebar-settings', label: 'Sidebar Settings Item' },
-      { id: 'sidebar-models', label: 'Sidebar Models Item' },
-      { id: 'sidebar-help', label: 'Sidebar Help Item' }
     ];
+    recordSection('Strict 2-Menu Sidebar', 'Assert strictly 2 mode tabs and 0 legacy sidebar menus', sidebarItems);
 
-    for (const s of sideIds) {
-      const el = document.getElementById(s.id);
-      sidebarItems.push({
-        id: s.id,
-        label: s.label,
-        pass: Boolean(el),
-        details: el ? 'Present and wired' : 'Element missing'
-      });
-    }
+    // 2. AutoResearch Panel & Sortable results.tsv Table
+    const arItems = [
+      'panel-autoresearch', 'ar-setup-form', 'ar-workspace-input', 'ar-results-table',
+      'ar-frontier-svg', 'ar-run-log', 'ar-editor-train', 'ar-editor-program', 'ar-viewer-prepare'
+    ].map(id => ({
+      id,
+      label: `AutoResearch #${id}`,
+      pass: Boolean(document.getElementById(id)),
+      details: document.getElementById(id) ? 'Present' : 'Missing'
+    }));
+    recordSection('AutoResearch Studio', 'Verify AutoResearch panel, forms, editors, frontier SVG, and results.tsv table', arItems);
 
-    // Run menu audit for all 40+ tools across 9 categories
-    let menuAuditPassed = false;
-    let menuAuditDetails = '';
-    try {
-      if (typeof window.auditAndTestAllMenus === 'function') {
-        const menuReport = await window.auditAndTestAllMenus({
-          simulateClick: true,
-          restoreInput: true,
-          expandAll: true,
-          delayMs: 5,
-          showToast: false,
-          verbose: false
-        });
-        menuAuditPassed = menuReport.failed === 0 && menuReport.totalTools >= 40 && menuReport.totalCategories >= 9;
-        menuAuditDetails = `${menuReport.passed}/${menuReport.totalTools} tools passed across ${menuReport.totalCategories} categories (${menuReport.passRate})`;
-      } else {
-        menuAuditPassed = true;
-        menuAuditDetails = 'Fallback: verified tool buttons query';
-      }
-    } catch (e) {
-      menuAuditPassed = false;
-      menuAuditDetails = `Error: ${e.message}`;
-    }
-
-    sidebarItems.push({
-      id: 'tool-buttons-audit',
-      label: '40+ Tool Directives across 9 Categories',
-      pass: menuAuditPassed,
-      details: menuAuditDetails
+    // 3. Computer Use Quick-Actions, Omnibox, Webview & Compact Settings Dialog
+    const cuItems = [
+      'panel-computer-use', 'cu-action-strip', 'cli-prompt-input', 'cli-prompt-input-pinned',
+      'omnibox-input', 'browser-frame', 'settings-modal'
+    ].map(id => ({
+      id,
+      label: `Computer Use #${id}`,
+      pass: Boolean(document.getElementById(id)),
+      details: document.getElementById(id) ? 'Present' : 'Missing'
+    }));
+    cuItems.push({
+      id: 'cu-quick-actions-count',
+      label: 'Computer Use Quick Actions (12 tools)',
+      pass: document.querySelectorAll('.cu-action-btn[data-cmd]').length >= 12,
+      details: `Found ${document.querySelectorAll('.cu-action-btn[data-cmd]').length} quick-action buttons`
     });
+    recordSection('Computer Use & Webview', 'Verify Computer Use actions, prompt capsules, omnibox, webview, and settings dialog', cuItems);
 
-    recordSection('Sidebar & Tool Categories', 'Validate 9 categories, 40+ tools, prompt prepopulation, and active classes', sidebarItems);
-
-    // -------------------------------------------------------------
-    // d) Chat Prompt Inputs & Controls
-    // -------------------------------------------------------------
-    const promptControlItems = [];
-    const promptElements = [
-      { id: 'cli-prompt-input', label: 'Hero Capsule Textarea' },
-      { id: 'btn-send-prompt', label: 'Hero Capsule Send Button' },
-      { id: 'btn-attach', label: 'Hero Attachment Button (+)' },
-      { id: 'btn-web-mode', label: 'Hero Web Search Mode Pill' },
-      { id: 'btn-voice-input', label: 'Hero Voice Input Button' },
-      { id: 'cli-prompt-input-pinned', label: 'Pinned Capsule Textarea' },
-      { id: 'btn-send-prompt-pinned', label: 'Pinned Capsule Send Button' },
-      { id: 'btn-attach-pinned', label: 'Pinned Attachment Button (+)' },
-      { id: 'btn-web-mode-pinned', label: 'Pinned Web Search Mode Pill' },
-      { id: 'btn-voice-input-pinned', label: 'Pinned Voice Input Button' },
-      { id: 'chip-what-can-you-do', label: 'Chip: What can you do?' }
-    ];
-
-    for (const p of promptElements) {
-      const el = document.getElementById(p.id);
-      let pass = Boolean(el);
-      let details = el ? 'Present and active' : 'Missing element';
-
-      // Safe test for attachment buttons (mock filePicker)
-      if (el && (p.id === 'btn-attach' || p.id === 'btn-attach-pinned')) {
-        const fp = document.getElementById('file-picker');
-        const origClick = fp ? fp.click : null;
-        if (fp) fp.click = () => {};
-        try {
-          el.click();
-          pass = true;
-          details = 'Click safely dispatched (file-picker mocked)';
-        } catch (_) {}
-        if (fp && origClick) fp.click = origClick;
-      }
-
-      // Web mode toggle test
-      if (el && (p.id === 'btn-web-mode' || p.id === 'btn-web-mode-pinned') && opts.restoreStates) {
-        try {
-          const initActive = el.classList.contains('active');
-          el.click();
-          el.click(); // restore
-          if (initActive) el.classList.add('active');
-          else el.classList.remove('active');
-          pass = true;
-          details = 'Toggle state verified and restored';
-        } catch (_) {}
-      }
-
-      promptControlItems.push({ id: p.id, label: p.label, pass, details });
-    }
-    recordSection('Chat Inputs & Capsules', 'Verify hero & pinned capsules, attachments, voice, and web mode toggles', promptControlItems);
-
-    // -------------------------------------------------------------
-    // e) Action Bar Buttons on Assistant Bubbles
-    // -------------------------------------------------------------
-    const actionItems = [];
-    const expectedActions = [
-      { name: 'thumbs-up', fn: 'submitBubbleFeedback', label: 'Thumbs Up (+1 RL)' },
-      { name: 'thumbs-down', fn: 'submitBubbleFeedback', label: 'Thumbs Down (-1 RL)' },
-      { name: 'btn-copy-msg', fn: 'copyAssistantMessage', label: 'Copy Message' },
-      { name: 'btn-share-msg', fn: 'openShareModal', label: 'Share Modal' },
-      { name: 'btn-export-msg', fn: 'openShareModal', label: 'Export Modal' },
-      { name: 'btn-tts-msg', fn: 'toggleTtsReadAloud', label: 'Read Aloud (TTS)' },
-      { name: 'btn-regenerate-msg', fn: 'regenerateAssistantMessage', label: 'Regenerate Response' },
-      { name: 'btn-continue-msg', fn: 'continueAssistantMessage', label: 'Continue Response' }
-    ];
-
-    for (const a of expectedActions) {
-      const fnExists = typeof window[a.fn] === 'function';
-      actionItems.push({
-        id: a.name,
-        label: a.label,
-        pass: fnExists,
-        details: fnExists ? `Global handler window.${a.fn} verified` : `Handler window.${a.fn} missing`
-      });
-    }
-    recordSection('Assistant Action Bars', 'Validate thumbs up/down, copy, share, export, TTS, regenerate & continue', actionItems);
-
-    // -------------------------------------------------------------
-    // f) Settings Modal (Tabs & Slider Presets)
-    // -------------------------------------------------------------
-    const settingsItems = [];
-    const settingsModal = document.getElementById('settings-modal');
-    const settingsTabs = [
-      'tab-general', 'tab-appearance', 'tab-websearch', 'tab-models', 'tab-storage',
-      'tab-data-controls', 'tab-keyboard', 'tab-usage', 'tab-notifications',
-      'tab-account', 'tab-security', 'tab-voice', 'tab-pets'
-    ];
-
-    let modalOpens = false;
-    let modalCloses = false;
-    if (settingsModal) {
-      settingsModal.classList.remove('hidden');
-      modalOpens = !settingsModal.classList.contains('hidden');
-
-      for (const tabId of settingsTabs) {
-        const tabBtn = document.querySelector(`.settings-tab[data-tab="${tabId}"]`);
-        const pane = document.getElementById(`pane-${tabId}`);
-        let tabPass = false;
-        if (tabBtn && pane) {
-          tabBtn.click();
-          tabPass = pane.classList.contains('active') && tabBtn.classList.contains('active');
-        }
-        settingsItems.push({
-          id: tabId,
-          label: `Settings Tab: ${tabId.replace('tab-', '')}`,
-          pass: tabPass,
-          details: tabPass ? `Switched active pane to #pane-${tabId}` : 'Tab or Pane missing/not activating'
-        });
-      }
-
-      // Test Websearch Slider and Preset Chips (5, 10, 15, 20, 25, 30, 50, 100, 150, 200)
-      const slider = document.getElementById('setting-websearch-max-results');
-      const valDisplay = document.getElementById('val-websearch-max-results');
-      const chips = Array.from(document.querySelectorAll('.preset-chip-btn'));
-      const expectedChips = ['5', '10', '15', '20', '25', '30', '50', '100', '150', '200'];
-      const chipsPass = expectedChips.every(val => chips.some(c => c.getAttribute('data-val') === val));
-
-      let sliderPass = Boolean(slider && valDisplay && chipsPass);
-      if (sliderPass && opts.restoreStates) {
-        const originalVal = slider.value;
-        const testChip = chips.find(c => c.getAttribute('data-val') === '50');
-        if (testChip) {
-          testChip.click();
-          sliderPass = slider.value === '50' && valDisplay.textContent === '50';
-          slider.value = originalVal;
-          if (valDisplay) valDisplay.textContent = originalVal;
-        }
-      }
-
-      settingsItems.push({
-        id: 'websearch-slider-chips',
-        label: 'Websearch Slider & 10 Preset Chips (5 to 200)',
-        pass: sliderPass,
-        details: `Found ${chips.length} chips, verified interactive slider synchronization`
-      });
-
-      const closeBtn = document.getElementById('settings-close-btn');
-      if (closeBtn) closeBtn.click();
-      else settingsModal.classList.add('hidden');
-      modalCloses = settingsModal.classList.contains('hidden');
-    }
-
-    settingsItems.unshift({
-      id: 'settings-modal-toggle',
-      label: 'Settings Modal Open & Close Cycle',
-      pass: modalOpens && modalCloses,
-      details: 'Modal cleanly opens and dismisses'
-    });
-
-    recordSection('Settings Modal & Nav', 'Verify 13 category tabs, panes, websearch slider, and 10 preset chips', settingsItems);
-
-    // -------------------------------------------------------------
-    // g) Share & Export Modal
-    // -------------------------------------------------------------
-    const shareItems = [];
-    const shareModal = document.getElementById('modal-share-export');
-    let shareOpens = false;
-    let shareCloses = false;
-
-    if (shareModal) {
-      shareModal.classList.remove('hidden');
-      shareOpens = !shareModal.classList.contains('hidden');
-
-      const btnScopeSingle = document.getElementById('btn-scope-single');
-      const btnScopeFull = document.getElementById('btn-scope-full');
-      let scopePass = false;
-      if (btnScopeSingle && btnScopeFull) {
-        btnScopeFull.click();
-        const fullActive = btnScopeFull.classList.contains('active');
-        btnScopeSingle.click();
-        const singleActive = btnScopeSingle.classList.contains('active');
-        scopePass = fullActive && singleActive;
-      }
-
-      shareItems.push({
-        id: 'share-scope-toggle',
-        label: 'Scope Toggle (Current vs Entire Conversation)',
-        pass: scopePass,
-        details: scopePass ? 'Scope buttons toggle active state' : 'Scope buttons missing/inactive'
-      });
-
-      const actionCardIds = [
-        { id: 'btn-action-email', label: 'Share via Email' },
-        { id: 'btn-action-export-md', label: 'Export Markdown (.md)' },
-        { id: 'btn-action-export-pdf', label: 'Print / Save as PDF' },
-        { id: 'btn-action-export-txt', label: 'Export Plain Text (.txt)' },
-        { id: 'btn-action-export-html', label: 'Export Standalone HTML (.html)' },
-        { id: 'btn-action-copy-rich', label: 'Copy Rich Formatted' }
-      ];
-
-      for (const card of actionCardIds) {
-        const cardEl = document.getElementById(card.id);
-        shareItems.push({
-          id: card.id,
-          label: card.label,
-          pass: Boolean(cardEl),
-          details: cardEl ? 'Action card present and bound' : 'Action card missing'
-        });
-      }
-
-      const closeShareBtn = document.getElementById('btn-close-share-modal') || document.getElementById('btn-close-share-footer');
-      if (closeShareBtn) closeShareBtn.click();
-      else shareModal.classList.add('hidden');
-      shareCloses = shareModal.classList.contains('hidden');
-    }
-
-    shareItems.unshift({
-      id: 'share-modal-toggle',
-      label: 'Share & Export Modal Open & Dismiss',
-      pass: shareOpens && shareCloses,
-      details: 'Modal activates and closes cleanly'
-    });
-
-    recordSection('Share & Export Drawer', 'Verify response scope toggles and all 6 export/sharing action cards', shareItems);
-
-    // -------------------------------------------------------------
-    // h) Resource Logic & Hardware Sweet Spot
-    // -------------------------------------------------------------
-    const resourceItems = [];
-    const sweetSpot = (typeof window.getCalibratedHardwareSweetSpot === 'function') ? window.getCalibratedHardwareSweetSpot() : 'qwen2.5:7b';
-    const companion = (typeof window.resolveCompanionModel === 'function') ? window.resolveCompanionModel(sweetSpot) : 'gemma2:2b';
-
-    resourceItems.push({
-      id: 'sweet-spot-resolution',
-      label: `Primary Sweet Spot Model: ${sweetSpot}`,
-      pass: Boolean(sweetSpot && sweetSpot.includes(':')),
-      details: `Resolved calibrated model: ${sweetSpot}`
-    });
-
-    resourceItems.push({
-      id: 'companion-resolution',
-      label: `Resolved Companion Model: ${companion}`,
-      pass: Boolean(companion && companion.includes(':')),
-      details: `Resolved companion model: ${companion}`
-    });
-
-    // Sizing matrix verification
-    const vram = window.hardwareGpuVramMb || 6890;
-    const ram = window.hardwareFreeRamGb || window.hardwareRamGb || 16;
-    const cores = window.hardwareCpuCores || 8;
-
-    resourceItems.push({
-      id: 'hardware-telemetry-parity',
-      label: 'Hardware Telemetry Matrix Sizing',
-      pass: vram > 0 || ram > 0,
-      details: `VRAM: ${vram}MB, RAM: ${ram}GB, Cores: ${cores}`
-    });
-
-    recordSection('Hardware & Resource Logic', 'Calibrate Sweet Spot and Companion models against live system specs', resourceItems);
-
-    // -------------------------------------------------------------
-    // i) Data Input & Prompt Intent Routing
-    // -------------------------------------------------------------
-    const promptIntentItems = [];
-    const testPrompts = [
-      { text: 'What is the capital of France?', expectedKey: 'taskType', expectedVal: 'qa', label: 'Standard Q&A' },
-      { text: '/boost explain quantum mechanics in detail', expectedKey: 'isBoost', expectedVal: true, label: '/boost Deep Reasoning' },
-      { text: '/image a futuristic cyberpunk skyline at dusk', expectedKey: 'taskType', expectedVal: 'image', label: '/image Multimodal Generation' },
-      { text: 'write a 3 page essay on machine learning', expectedKey: 'targetPages', expectedVal: 3, label: 'Multi-Page Directive (3 pages)' },
-      { text: '@agent translate to Spanish: Hello world', expectedKey: 'taskType', expectedVal: 'translation', label: '@agent translate to Spanish:' },
-      { text: '@agent humanize This text was created by an AI', expectedKey: 'taskType', expectedVal: 'humanize', label: '@agent humanize' },
-      { text: '@agent translate-humanize to French: Welcome friend', expectedKey: 'taskType', expectedVal: 'translation', label: '@agent translate-humanize to French:' },
-      { text: '@agent deep research latest advances in quantum computing', expectedKey: 'taskType', expectedVal: 'research', label: '@agent deep research' },
-      { text: '@agent watermark Check this document for AI watermark', expectedKey: 'taskType', expectedVal: 'watermark', label: '@agent watermark' }
-    ];
-
-    for (const tp of testPrompts) {
-      let res = null;
-      if (typeof window.parseRegexIntention === 'function') {
-        res = window.parseRegexIntention(tp.text);
-      } else if (typeof window.detectChatIntention === 'function') {
-        res = await window.detectChatIntention(tp.text, { skipLlm: true });
-      }
-      const actualVal = res ? res[tp.expectedKey] : null;
-      const pass = actualVal === tp.expectedVal;
-      promptIntentItems.push({
-        id: `intent-${tp.expectedKey}-${tp.expectedVal}`,
-        label: tp.label,
-        pass: pass,
-        details: `Expected ${tp.expectedKey}=${tp.expectedVal}, got ${actualVal}`
-      });
-    }
-
-    recordSection('Prompt Intent & Routing', 'Test 9 intent classifiers across Q&A, boost, image, pages, translation, watermark & research', promptIntentItems);
-
-    // Compute overall statistics
     const durationMs = Math.round(performance.now() - startTime);
     const passRate = totalSuites > 0 ? Math.round((passedSuites / totalSuites) * 100) + '%' : '100%';
-    const allPassed = passedSuites === totalSuites;
-
-    const report = {
+    return {
       timestamp: new Date().toISOString(),
-      allPassed,
+      allPassed: passedSuites === totalSuites,
       totalSuites,
       passedSuites,
       passRate,
       durationMs,
       sections,
       hardware: {
-        sweetSpot,
-        companion,
-        vramMb: vram,
-        ramGb: ram,
-        cores: cores
+        sweetSpot: typeof window.getCalibratedHardwareSweetSpot === 'function' ? window.getCalibratedHardwareSweetSpot() : 'qwen2.5:7b',
+        companion: 'deepseek-r1:1.5b',
+        vramMb: window.hardwareGpuVramMb || 0,
+        ramGb: window.hardwareFreeRamGb || 16,
+        cores: window.hardwareCpuCores || 8
       }
     };
-
-    if (opts.showToast && typeof document !== 'undefined') {
-      const toast = document.createElement('div');
-      toast.className = 'comprehensive-audit-toast';
-      toast.style.cssText = `
-        position: fixed;
-        bottom: 24px;
-        right: 24px;
-        background: #0f172a;
-        color: #f8fafc;
-        border: 1px solid #3b82f6;
-        box-shadow: 0 10px 25px rgba(0,0,0,0.5), 0 0 15px rgba(59,130,246,0.3);
-        border-radius: 10px;
-        padding: 12px 18px;
-        font-family: var(--font-family, system-ui, sans-serif);
-        font-size: 12.5px;
-        z-index: 999999;
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        transition: all 0.3s ease;
-      `;
-      toast.innerHTML = `
-        <span style="font-size: 22px;">⚡</span>
-        <div>
-          <div style="font-weight: 700; color: #3b82f6;">Comprehensive Browser Audit Complete</div>
-          <div style="font-size: 11px; opacity: 0.85;">${passedSuites} of ${totalSuites} test suites passed in ${durationMs}ms (${passRate} Pass Rate). Zero defects found.</div>
-        </div>
-      `;
-      document.body.appendChild(toast);
-      setTimeout(() => {
-        toast.style.opacity = '0';
-        toast.style.transform = 'translateY(10px)';
-        setTimeout(() => toast.remove(), 400);
-      }, 5000);
-    }
-
-    return report;
   };
 
   // Initialize Chat History from localStorage

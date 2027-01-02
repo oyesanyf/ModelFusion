@@ -1,0 +1,21 @@
+[project]
+name = "autoresearch"
+version = "0.1.0"
+description = "Autonomous AI research loop for pretraining GPT models within a fixed wall-clock budget"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib>=3.8.0",
+    "numpy>=1.26.0",
+    "pandas>=2.1.0",
+    "pyarrow>=15.0.0",
+    "requests>=2.31.0",
+    "tiktoken>=0.7.0",
+    "torch>=2.3.0",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "kernels>=0.1.0",
+    "rustbpe>=0.1.0",
+]
