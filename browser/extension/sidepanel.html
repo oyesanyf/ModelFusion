@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>HugOS Intelligent Browser Assistant</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -11,74 +12,198 @@
     <!-- Header -->
     <header class="sidebar-header">
       <div class="brand">
-        <span class="logo-icon">🌐</span>
+        <span class="logo-icon" aria-hidden="true">🌐</span>
         <div class="brand-text">
           <span class="title">HugOS Co-Pilot</span>
-          <span class="subtitle">Multi-Modal Browser Engine</span>
+          <span class="subtitle">AutoResearch &amp; Computer Use</span>
         </div>
       </div>
-      <div id="status-badge" class="status-indicator online">
-        <span class="dot"></span>
-        <span id="status-text">Ollama Ready</span>
+      <div id="status-badge" class="status-indicator checking" role="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="status-text">Checking...</span>
       </div>
     </header>
 
-    <!-- Quick Action Chips -->
-    <div class="action-chips-container">
-      <button class="chip" id="chip-som" title="Inject Set-of-Mark tags into interactive elements">
-        🏷️ Visual Mark
+    <!-- 2-Mode Accessible Switcher -->
+    <div class="mode-tablist" role="tablist" aria-label="Assistant Modes">
+      <button
+        type="button"
+        class="mode-tab"
+        id="ext-tab-autoresearch"
+        role="tab"
+        aria-selected="true"
+        tabindex="0"
+      >
+        <span aria-hidden="true">🧪</span>
+        <span>AutoResearch</span>
       </button>
-      <button class="chip" id="chip-tables" title="Extract tabular datasets and launch 5-objective ACDSO">
-        📊 Analyze with ACDSO
-      </button>
-      <button class="chip" id="chip-summarize" title="Token-pruned semantic summary of current page">
-        📝 Summarize
-      </button>
-      <button class="chip" id="chip-research" title="Launch Deep Research web workflow">
-        🔍 Deep Research
+      <button
+        type="button"
+        class="mode-tab"
+        id="ext-tab-computer-use"
+        role="tab"
+        aria-selected="false"
+        tabindex="-1"
+      >
+        <span aria-hidden="true">🖥️</span>
+        <span>Computer Use</span>
       </button>
     </div>
 
-    <!-- Active Tab Context Pill -->
-    <div class="context-banner" id="context-banner">
-      <span class="context-label">Active Tab:</span>
-      <span class="context-title" id="page-title">Loading current page...</span>
-    </div>
+    <!-- Mode Panels Stage -->
+    <main class="panels-stage">
+      <!-- Mode 1: AutoResearch -->
+      <section
+        id="ext-panel-autoresearch"
+        class="mode-panel"
+        role="tabpanel"
+        aria-labelledby="ext-tab-autoresearch"
+        tabindex="0"
+      >
+        <div class="panel-inner ar-panel-inner">
+          <!-- Offline Banner (shown only when :5015 is unreachable) -->
+          <div id="ar-offline-banner" class="offline-banner" role="alert" hidden>
+            <div class="offline-banner-head">
+              <span aria-hidden="true">⚠️</span>
+              <strong>AutoResearch daemon (:5015) is offline</strong>
+            </div>
+            <p class="offline-banner-desc">Start the Karpathy AutoResearch server to stream live loop telemetry:</p>
+            <code class="offline-cmd">python browser/autoresearch_server.py --port 5015</code>
+            <button type="button" id="ar-retry-btn" class="btn-secondary btn-compact">↻ Retry Connection</button>
+          </div>
 
-    <!-- Chat Messages History Feed -->
-    <div class="chat-feed" id="chat-feed">
-      <div class="message assistant">
-        <div class="message-header">
-          <span class="sender-name">HugOS Browser Engine</span>
-          <span class="timestamp">Ready</span>
-        </div>
-        <div class="message-content">
-          <p>Welcome to <strong>HugOS Intelligent Browser</strong>. I can execute autonomous actions, extract datasets for ACDSO AutoML, and prune DOM trees by 90% using Set-of-Mark tags.</p>
-          <div class="tip-box">
-            💡 <strong>Quick Commands:</strong>
-            <ul>
-              <li><code>/acdso</code> — Extract tables and run 5-objective Pareto optimization</li>
-              <li><code>/browser &lt;goal&gt;</code> — Autonomous web navigation</li>
-              <li><code>/datascience</code> — In-depth exploratory data analysis</li>
-              <li><code>/plan</code> — Generate architectural implementation plans</li>
-            </ul>
+          <!-- Live :5015 Telemetry Card -->
+          <div class="telemetry-card" id="ar-telemetry-card">
+            <div class="telemetry-header">
+              <span class="telemetry-title">Daemon Telemetry (:5015)</span>
+              <span id="ar-state-badge" class="loop-state-badge state-offline">
+                <span class="state-icon" aria-hidden="true">○</span>
+                <span id="ar-state-text">OFFLINE</span>
+              </span>
+            </div>
+
+            <dl class="telemetry-grid">
+              <div class="telemetry-metric">
+                <dt>Git Branch</dt>
+                <dd id="ar-branch" class="mono-val">—</dd>
+              </div>
+              <div class="telemetry-metric">
+                <dt>Best val_bpb</dt>
+                <dd id="ar-best-bpb" class="mono-val">—</dd>
+              </div>
+              <div class="telemetry-metric">
+                <dt>Keep / Discard / Crash</dt>
+                <dd class="mono-val">
+                  <span id="ar-keep-count">—</span> /
+                  <span id="ar-discard-count">—</span> /
+                  <span id="ar-crash-count">—</span>
+                </dd>
+              </div>
+              <div class="telemetry-metric">
+                <dt>Keep Rate</dt>
+                <dd id="ar-keep-rate" class="mono-val">—</dd>
+              </div>
+            </dl>
+          </div>
+
+          <!-- Daemon Action Controls -->
+          <div class="ar-controls-grid" role="group" aria-label="AutoResearch Loop Controls">
+            <button type="button" id="ar-btn-step" class="btn-action btn-primary">
+              <span aria-hidden="true">▶</span> Run 1 Step
+            </button>
+            <button type="button" id="ar-btn-loop" class="btn-action btn-primary">
+              <span aria-hidden="true">∞</span> Loop Forever
+            </button>
+            <button type="button" id="ar-btn-pause" class="btn-action btn-secondary">
+              <span aria-hidden="true">⏸</span> Pause
+            </button>
+            <button type="button" id="ar-btn-stop" class="btn-action btn-danger">
+              <span aria-hidden="true">⏹</span> Stop (&lt;8ms)
+            </button>
+          </div>
+
+          <button type="button" id="ar-btn-studio" class="btn-studio">
+            <span aria-hidden="true">↗</span> Open AutoResearch Studio
+          </button>
+
+          <!-- Live Status Log -->
+          <div class="ar-log-card">
+            <div class="ar-log-header">Activity</div>
+            <div id="ar-status-log" class="ar-status-log" aria-live="polite">
+              Connecting to http://127.0.0.1:5015...
+            </div>
           </div>
         </div>
-      </div>
-    </div>
+      </section>
 
-    <!-- Interactive Prompt Bar -->
-    <footer class="input-container">
-      <div class="input-wrapper">
-        <textarea id="prompt-input" placeholder="Ask HugOS or type a slash command (e.g. /acdso, /browser)..." rows="1"></textarea>
-        <button id="send-button" title="Send (Enter)">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="22" y1="2" x2="11" y2="13"></line>
-            <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
-          </svg>
-        </button>
-      </div>
-    </footer>
+      <!-- Mode 2: Computer Use -->
+      <section
+        id="ext-panel-computer-use"
+        class="mode-panel"
+        role="tabpanel"
+        aria-labelledby="ext-tab-computer-use"
+        hidden="until-found"
+      >
+        <div class="panel-inner cu-panel-inner">
+          <!-- Active Tab Context Pill -->
+          <div class="context-banner" id="context-banner">
+            <span class="context-label">Active Tab:</span>
+            <span class="context-title" id="page-title">Loading current page...</span>
+          </div>
+
+          <!-- Quick Action Chips (Computer Use Only) -->
+          <div class="action-chips-container" role="group" aria-label="Computer Use Quick Actions">
+            <button type="button" class="chip" id="chip-som" title="Inject or clear Set-of-Mark badges on interactive elements">
+              🏷️ Visual Mark (SoM)
+            </button>
+            <button type="button" class="chip" id="chip-ground" title="Perceive and ground interactive elements on the active tab">
+              👁️ Screen Grounding
+            </button>
+            <button type="button" class="chip" id="chip-cu" title="Run autonomous Computer Use action on the active tab">
+              🖥️ Autonomous Action
+            </button>
+          </div>
+
+          <!-- Interactive Computer Use Feed -->
+          <div class="chat-feed" id="chat-feed" aria-live="polite">
+            <div class="message assistant">
+              <div class="message-header">
+                <span class="sender-name">HugOS Computer Use</span>
+                <span class="timestamp">Ready</span>
+              </div>
+              <div class="message-content">
+                <p>Use <strong>Visual Mark (SoM)</strong> to tag interactive elements on the active page, <strong>Screen Grounding</strong> to inspect targets, or enter a goal below.</p>
+                <div class="tip-box">
+                  <strong>Supported Actions:</strong>
+                  <ul>
+                    <li><code>click [1]</code> — Click a numbered Set-of-Mark badge on the active tab</li>
+                    <li><code>&lt;goal&gt;</code> — Dispatch autonomous Computer Use to <code>:5000</code></li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Interactive Prompt Bar -->
+          <footer class="input-container">
+            <div class="input-wrapper">
+              <textarea
+                id="prompt-input"
+                aria-label="Computer Use goal or click command"
+                placeholder="Enter Computer Use goal or click [N]..."
+                rows="1"
+              ></textarea>
+              <button type="button" id="send-button" aria-label="Send Computer Use command" title="Send (Enter)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <line x1="22" y1="2" x2="11" y2="13"></line>
+                  <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                </svg>
+              </button>
+            </div>
+          </footer>
+        </div>
+      </section>
+    </main>
   </div>
 
   <script src="sidepanel.js"></script>

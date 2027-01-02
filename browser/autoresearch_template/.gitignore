@@ -1,0 +1,23 @@
+# Python artifacts
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+.venv/
+venv/
+
+# AutoResearch runtime & agent workspace artifacts
+worktrees/
+results/
+queue/
+CLAUDE.md
+AGENTS.md
+dev/
+results.tsv
+run.log
+.autoresearch_state.json

@@ -162,7 +162,7 @@ ui_destinations = [
     os.path.abspath(r"IDE\VSCode-win32-x64\ui"),
     os.path.abspath(r"IDE\VSCode-win32-x64\browser\ui"),
 ]
-ui_files = ["app.js", "index.html", "styles.css", "favicon.svg", "favicon.ico", "favicon-32x32.png", "favicon-16x16.png", "icon-48.png", "icon-64.png", "icon-128.png", "icon-192.png", "icon-256.png", "icon-512.png", "hugos_browser.ico", "manifest.webmanifest", "sw.js"]
+ui_files = ["app.js", "autoresearch.js", "index.html", "styles.css", "favicon.svg", "favicon.ico", "favicon-32x32.png", "favicon-16x16.png", "icon-48.png", "icon-64.png", "icon-128.png", "icon-192.png", "icon-256.png", "icon-512.png", "hugos_browser.ico", "manifest.webmanifest", "sw.js"]
 
 for target_ui_dir in ui_destinations:
     os.makedirs(target_ui_dir, exist_ok=True)
@@ -227,6 +227,58 @@ if os.path.exists(ext_dst):
                 print(f"[COPIED EXTENSION] {src_e} -> {dst_e}")
             except Exception as e:
                 print(f"[ERROR COPYING EXTENSION] {src_e} -> {dst_e}: {e}")
+
+# Mirror AutoResearch server & template files
+ar_server_src = os.path.abspath(os.path.join("browser", "autoresearch_server.py"))
+ar_server_dests = [
+    os.path.join(localappdata, r"HugOS Browser\autoresearch_server.py"),
+    os.path.abspath(r"IDE\VSCode-win32-x64\browser\autoresearch_server.py"),
+]
+if os.path.isfile(ar_server_src):
+    for dst_ar in ar_server_dests:
+        parent_dir = os.path.dirname(dst_ar)
+        if dst_ar.startswith(localappdata):
+            os.makedirs(parent_dir, exist_ok=True)
+        elif not os.path.isdir(parent_dir):
+            continue
+        try:
+            if os.path.exists(dst_ar) and get_sha256(dst_ar) == get_sha256(ar_server_src):
+                print(f"[MATCH AUTORESEARCH SERVER] {dst_ar}")
+                continue
+            shutil.copy2(ar_server_src, dst_ar)
+            print(f"[COPIED AUTORESEARCH SERVER] {ar_server_src} -> {dst_ar}")
+        except Exception as e:
+            print(f"[ERROR COPYING AUTORESEARCH SERVER] {ar_server_src} -> {dst_ar}: {e}")
+
+ar_tpl_src = os.path.abspath(os.path.join("browser", "autoresearch_template"))
+ar_tpl_dests = [
+    os.path.join(localappdata, r"HugOS Browser\autoresearch_template"),
+    os.path.abspath(r"IDE\VSCode-win32-x64\browser\autoresearch_template"),
+]
+if os.path.isdir(ar_tpl_src):
+    for dst_tpl_dir in ar_tpl_dests:
+        parent_dir = os.path.dirname(dst_tpl_dir)
+        if dst_tpl_dir.startswith(localappdata):
+            os.makedirs(dst_tpl_dir, exist_ok=True)
+        elif os.path.isdir(parent_dir):
+            os.makedirs(dst_tpl_dir, exist_ok=True)
+        else:
+            continue
+        for entry in sorted(os.listdir(ar_tpl_src)):
+            if entry == "__pycache__" or entry.endswith(".pyc"):
+                continue
+            src_tpl = os.path.join(ar_tpl_src, entry)
+            if not os.path.isfile(src_tpl):
+                continue
+            dst_tpl = os.path.join(dst_tpl_dir, entry)
+            try:
+                if os.path.exists(dst_tpl) and get_sha256(dst_tpl) == get_sha256(src_tpl):
+                    print(f"[MATCH AUTORESEARCH TEMPLATE] {dst_tpl}")
+                    continue
+                shutil.copy2(src_tpl, dst_tpl)
+                print(f"[COPIED AUTORESEARCH TEMPLATE] {src_tpl} -> {dst_tpl}")
+            except Exception as e:
+                print(f"[ERROR COPYING AUTORESEARCH TEMPLATE] {src_tpl} -> {dst_tpl}: {e}")
 
 # Mirror copilot extension files
 copilot_src_dir = os.path.abspath("IDE/vscode/extensions/copilot")

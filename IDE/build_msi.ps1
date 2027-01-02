@@ -320,6 +320,30 @@ if (Test-Path $browserUiSrc) {
     }
 }
 
+$browserRootSrc = Join-Path (Split-Path $PSScriptRoot -Parent) "browser"
+$vsCodeBrowserDir = Join-Path $vsCodePackDir "browser"
+if (-not (Test-Path $vsCodeBrowserDir)) {
+    New-Item -ItemType Directory -Force -Path $vsCodeBrowserDir | Out-Null
+}
+$arServerSrc = Join-Path $browserRootSrc "autoresearch_server.py"
+if (Test-Path $arServerSrc) {
+    Copy-Item -Path $arServerSrc -Destination (Join-Path $vsCodeBrowserDir "autoresearch_server.py") -Force
+    Write-Host "[OK] Copied autoresearch_server.py to: $vsCodeBrowserDir" -ForegroundColor Green
+}
+$arTplSrc = Join-Path $browserRootSrc "autoresearch_template"
+if (Test-Path $arTplSrc) {
+    $arTplDst = Join-Path $vsCodeBrowserDir "autoresearch_template"
+    if (-not (Test-Path $arTplDst)) {
+        New-Item -ItemType Directory -Force -Path $arTplDst | Out-Null
+    }
+    Get-ChildItem -Path $arTplSrc -File | Where-Object { $_.Extension -notin @('.pyc', '.pyo') } | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination (Join-Path $arTplDst $_.Name) -Force
+    }
+    Get-ChildItem -Path $arTplDst -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "[OK] Copied autoresearch_template to: $arTplDst" -ForegroundColor Green
+}
+
 # 4.6 Copy Python helper scripts into the packaged folder
 $scriptsSrcPath = Join-Path (Split-Path $PSScriptRoot -Parent) "src\scripts"
 if (Test-Path $scriptsSrcPath) {

@@ -147,6 +147,26 @@ Function IsModelFusionServerHealthy(port)
     On Error GoTo 0
 End Function
 
+Function IsAutoResearchServerHealthy(port)
+    IsAutoResearchServerHealthy = False
+    On Error Resume Next
+    Dim http
+    Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    If Err.Number <> 0 Or http Is Nothing Then
+        Err.Clear
+        Exit Function
+    End If
+    http.setTimeouts 300, 300, 300, 300
+    http.Open "GET", "http://127.0.0.1:" & CStr(port) & "/health", False
+    http.Send
+    If Err.Number = 0 And http.Status = 200 Then
+        If InStr(1, LCase(http.ResponseText), "hugos-autoresearch", 1) > 0 Then
+            IsAutoResearchServerHealthy = True
+        End If
+    End If
+    On Error GoTo 0
+End Function
+
 If cliBin <> "" Then
     cliDir = fso.GetParentFolderName(cliBin)
     If fso.FolderExists(cliDir) Then
@@ -161,4 +181,56 @@ If cliBin <> "" Then
         objShell.Run Chr(34) & cliBin & Chr(34) & " --server --port 5000", 0, False
     End If
     On Error GoTo 0
+End If
+
+' 7. Non-blocking Background AutoResearch Server (:5015) Startup
+If Not IsAutoResearchServerHealthy(5015) Then
+    Dim arScriptCandidates, arScript, pyCandidates, pyBin
+    arScriptCandidates = Array( _
+        strRootDir & "\autoresearch_server.py", _
+        localApp & "\HugOS Browser\autoresearch_server.py", _
+        "D:\harfile\ModelFusion\browser\autoresearch_server.py" _
+    )
+    arScript = ""
+    For Each candidate In arScriptCandidates
+        If fso.FileExists(candidate) Then
+            arScript = candidate
+            Exit For
+        End If
+    Next
+
+    If arScript <> "" Then
+        pyCandidates = Array( _
+            localApp & "\Programs\Python\Python312\pythonw.exe", _
+            localApp & "\Programs\Python\Python312\python.exe", _
+            "C:\Python314\pythonw.exe", _
+            "C:\Python314\python.exe" _
+        )
+        pyBin = ""
+        For Each candidate In pyCandidates
+            If fso.FileExists(candidate) Then
+                pyBin = candidate
+                Exit For
+            End If
+        Next
+        If pyBin = "" Then
+            On Error Resume Next
+            If objShell.Run("cmd.exe /c where pythonw >nul 2>&1", 0, True) = 0 Then
+                pyBin = "pythonw"
+            ElseIf objShell.Run("cmd.exe /c where python >nul 2>&1", 0, True) = 0 Then
+                pyBin = "python"
+            End If
+            On Error GoTo 0
+        End If
+
+        If pyBin <> "" Then
+            On Error Resume Next
+            If InStr(pyBin, "\") > 0 Then
+                objShell.Run Chr(34) & pyBin & Chr(34) & " " & Chr(34) & arScript & Chr(34) & " --port 5015", 0, False
+            Else
+                objShell.Run pyBin & " " & Chr(34) & arScript & Chr(34) & " --port 5015", 0, False
+            End If
+            On Error GoTo 0
+        End If
+    End If
 End If

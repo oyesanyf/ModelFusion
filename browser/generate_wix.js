@@ -23,10 +23,14 @@ function generateWix(srcDir, outputFile) {
 
     function walk(currentPath, parentDirId) {
         const items = fs.readdirSync(currentPath);
+        const inAutoResearchTemplate = currentPath.includes('autoresearch_template');
         for (const item of items) {
-            // Skip build metadata, developer scripts, duplicate/backup binaries, .msi, .wxs, .wixpdb, .log, and .git from installer payload
-            if (item.endsWith('.msi') || item.endsWith('.wxs') || item.endsWith('.wixpdb') || item.endsWith('.log') || item === '.git' ||
-                item === 'build_number.txt' || item === 'generate_wix.js' || item.endsWith('.ps1') || item.endsWith('.md') ||
+            // Skip build metadata, developer scripts, duplicate/backup binaries, .msi, .wxs, .wixpdb, .log, .git, and Python bytecode caches from installer payload.
+            // Preserve .md files (program.md, README.md) inside autoresearch_template.
+            if (item === '__pycache__' || item.endsWith('.pyc') || item.endsWith('.pyo') ||
+                item.endsWith('.msi') || item.endsWith('.wxs') || item.endsWith('.wixpdb') || item.endsWith('.log') || item === '.git' ||
+                item === 'build_number.txt' || item === 'generate_wix.js' || item.endsWith('.ps1') ||
+                (!inAutoResearchTemplate && item.endsWith('.md')) ||
                 item.endsWith('.old') || item.endsWith('.bak') || /\(\d+\)\.exe$/i.test(item)) {
                 continue;
             }

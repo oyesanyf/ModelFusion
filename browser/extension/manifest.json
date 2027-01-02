@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "HugOS Intelligent Browser Assistant",
   "version": "1.0.0",
-  "description": "Autonomous multi-modal web assistant, Set-of-Mark DOM pruner, and ACDSO table extractor for HugOS.",
+  "description": "HugOS Browser Assistant — Karpathy AutoResearch & Autonomous Computer Use.",
   "permissions": [
     "sidePanel",
     "activeTab",

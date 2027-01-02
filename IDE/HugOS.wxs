@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="HugOS IDE" Manufacturer="HugOS Team" Version="1.160.461" UpgradeCode="d77b7e06-80ba-4137-bcf4-654b95ccebc5" Scope="perUser">
+  <Package Name="HugOS IDE" Manufacturer="HugOS Team" Version="1.162.463" UpgradeCode="d77b7e06-80ba-4137-bcf4-654b95ccebc5" Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" />
 
     <MediaTemplate EmbedCab="yes" MaximumUncompressedMediaSize="1200" />
@@ -8717,34 +8717,36 @@
         <Directory Id="dir_4352" Name="bin">
         </Directory>
         <Directory Id="dir_4353" Name="browser">
-          <Directory Id="dir_4354" Name="ui">
+          <Directory Id="dir_4354" Name="autoresearch_template">
+          </Directory>
+          <Directory Id="dir_4355" Name="ui">
           </Directory>
         </Directory>
-        <Directory Id="dir_4355" Name="data">
-          <Directory Id="dir_4356" Name="user-data">
-            <Directory Id="dir_4357" Name="User">
+        <Directory Id="dir_4356" Name="data">
+          <Directory Id="dir_4357" Name="user-data">
+            <Directory Id="dir_4358" Name="User">
             </Directory>
           </Directory>
         </Directory>
-        <Directory Id="dir_4358" Name="db">
+        <Directory Id="dir_4359" Name="db">
         </Directory>
-        <Directory Id="dir_4359" Name="resources">
-          <Directory Id="dir_4360" Name="app">
-            <Directory Id="dir_4361" Name="resources">
-              <Directory Id="dir_4362" Name="win32">
+        <Directory Id="dir_4360" Name="resources">
+          <Directory Id="dir_4361" Name="app">
+            <Directory Id="dir_4362" Name="resources">
+              <Directory Id="dir_4363" Name="win32">
               </Directory>
             </Directory>
-            <Directory Id="dir_4363" Name="scripts">
+            <Directory Id="dir_4364" Name="scripts">
             </Directory>
           </Directory>
         </Directory>
-        <Directory Id="dir_4364" Name="scripts">
+        <Directory Id="dir_4365" Name="scripts">
         </Directory>
-        <Directory Id="dir_4365" Name="src">
-          <Directory Id="dir_4366" Name="scripts">
+        <Directory Id="dir_4366" Name="src">
+          <Directory Id="dir_4367" Name="scripts">
           </Directory>
         </Directory>
-        <Directory Id="dir_4367" Name="ui">
+        <Directory Id="dir_4368" Name="ui">
         </Directory>
 
       </Directory>
@@ -69487,293 +69489,326 @@
       <Component Id="cmp_20236" Guid="*" Directory="dir_4352">
         <File Id="fil_20236" Source="VSCode-win32-x64\bin\mcp-ide-engine-0.1.0.msi" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20237" Guid="*" Directory="dir_4354">
-        <File Id="fil_20237" Source="VSCode-win32-x64\browser\ui\app.js" KeyPath="yes" />
+      <Component Id="cmp_20237" Guid="*" Directory="dir_4353">
+        <File Id="fil_20237" Source="VSCode-win32-x64\browser\autoresearch_server.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20238" Guid="*" Directory="dir_4354">
-        <File Id="fil_20238" Source="VSCode-win32-x64\browser\ui\favicon-16x16.png" KeyPath="yes" />
+        <File Id="fil_20238" Source="VSCode-win32-x64\browser\autoresearch_template\.gitignore" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20239" Guid="*" Directory="dir_4354">
-        <File Id="fil_20239" Source="VSCode-win32-x64\browser\ui\favicon-24x24.png" KeyPath="yes" />
+        <File Id="fil_20239" Source="VSCode-win32-x64\browser\autoresearch_template\.python-version" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20240" Guid="*" Directory="dir_4354">
-        <File Id="fil_20240" Source="VSCode-win32-x64\browser\ui\favicon-32x32.png" KeyPath="yes" />
+        <File Id="fil_20240" Source="VSCode-win32-x64\browser\autoresearch_template\analysis.ipynb" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20241" Guid="*" Directory="dir_4354">
-        <File Id="fil_20241" Source="VSCode-win32-x64\browser\ui\favicon.ico" KeyPath="yes" />
+        <File Id="fil_20241" Source="VSCode-win32-x64\browser\autoresearch_template\prepare.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20242" Guid="*" Directory="dir_4354">
-        <File Id="fil_20242" Source="VSCode-win32-x64\browser\ui\favicon.svg" KeyPath="yes" />
+        <File Id="fil_20242" Source="VSCode-win32-x64\browser\autoresearch_template\program.md" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20243" Guid="*" Directory="dir_4354">
-        <File Id="fil_20243" Source="VSCode-win32-x64\browser\ui\hugos_browser.ico" KeyPath="yes" />
+        <File Id="fil_20243" Source="VSCode-win32-x64\browser\autoresearch_template\pyproject.toml" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20244" Guid="*" Directory="dir_4354">
-        <File Id="fil_20244" Source="VSCode-win32-x64\browser\ui\icon-128.png" KeyPath="yes" />
+        <File Id="fil_20244" Source="VSCode-win32-x64\browser\autoresearch_template\README.md" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20245" Guid="*" Directory="dir_4354">
-        <File Id="fil_20245" Source="VSCode-win32-x64\browser\ui\icon-192.png" KeyPath="yes" />
+        <File Id="fil_20245" Source="VSCode-win32-x64\browser\autoresearch_template\train.py" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20246" Guid="*" Directory="dir_4354">
-        <File Id="fil_20246" Source="VSCode-win32-x64\browser\ui\icon-256.png" KeyPath="yes" />
+      <Component Id="cmp_20246" Guid="*" Directory="dir_4355">
+        <File Id="fil_20246" Source="VSCode-win32-x64\browser\ui\app.js" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20247" Guid="*" Directory="dir_4354">
-        <File Id="fil_20247" Source="VSCode-win32-x64\browser\ui\icon-48.png" KeyPath="yes" />
+      <Component Id="cmp_20247" Guid="*" Directory="dir_4355">
+        <File Id="fil_20247" Source="VSCode-win32-x64\browser\ui\autoresearch.js" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20248" Guid="*" Directory="dir_4354">
-        <File Id="fil_20248" Source="VSCode-win32-x64\browser\ui\icon-512.png" KeyPath="yes" />
+      <Component Id="cmp_20248" Guid="*" Directory="dir_4355">
+        <File Id="fil_20248" Source="VSCode-win32-x64\browser\ui\favicon-16x16.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20249" Guid="*" Directory="dir_4354">
-        <File Id="fil_20249" Source="VSCode-win32-x64\browser\ui\icon-64.png" KeyPath="yes" />
+      <Component Id="cmp_20249" Guid="*" Directory="dir_4355">
+        <File Id="fil_20249" Source="VSCode-win32-x64\browser\ui\favicon-24x24.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20250" Guid="*" Directory="dir_4354">
-        <File Id="fil_20250" Source="VSCode-win32-x64\browser\ui\index.html" KeyPath="yes" />
+      <Component Id="cmp_20250" Guid="*" Directory="dir_4355">
+        <File Id="fil_20250" Source="VSCode-win32-x64\browser\ui\favicon-32x32.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20251" Guid="*" Directory="dir_4354">
-        <File Id="fil_20251" Source="VSCode-win32-x64\browser\ui\manifest.json" KeyPath="yes" />
+      <Component Id="cmp_20251" Guid="*" Directory="dir_4355">
+        <File Id="fil_20251" Source="VSCode-win32-x64\browser\ui\favicon.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20252" Guid="*" Directory="dir_4354">
-        <File Id="fil_20252" Source="VSCode-win32-x64\browser\ui\manifest.webmanifest" KeyPath="yes" />
+      <Component Id="cmp_20252" Guid="*" Directory="dir_4355">
+        <File Id="fil_20252" Source="VSCode-win32-x64\browser\ui\favicon.svg" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20253" Guid="*" Directory="dir_4354">
-        <File Id="fil_20253" Source="VSCode-win32-x64\browser\ui\stress_test_virtualizer.html" KeyPath="yes" />
+      <Component Id="cmp_20253" Guid="*" Directory="dir_4355">
+        <File Id="fil_20253" Source="VSCode-win32-x64\browser\ui\hugos_browser.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20254" Guid="*" Directory="dir_4354">
-        <File Id="fil_20254" Source="VSCode-win32-x64\browser\ui\styles.css" KeyPath="yes" />
+      <Component Id="cmp_20254" Guid="*" Directory="dir_4355">
+        <File Id="fil_20254" Source="VSCode-win32-x64\browser\ui\icon-128.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20255" Guid="*" Directory="dir_4354">
-        <File Id="fil_20255" Source="VSCode-win32-x64\browser\ui\sw.js" KeyPath="yes" />
+      <Component Id="cmp_20255" Guid="*" Directory="dir_4355">
+        <File Id="fil_20255" Source="VSCode-win32-x64\browser\ui\icon-192.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20256" Guid="*" Directory="INSTALLFOLDER">
-        <File Id="fil_20256" Source="VSCode-win32-x64\code.ico" KeyPath="yes" />
+      <Component Id="cmp_20256" Guid="*" Directory="dir_4355">
+        <File Id="fil_20256" Source="VSCode-win32-x64\browser\ui\icon-256.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20257" Guid="*" Directory="dir_4357">
-        <File Id="fil_20257" Source="VSCode-win32-x64\data\user-data\User\settings.json" KeyPath="yes" />
+      <Component Id="cmp_20257" Guid="*" Directory="dir_4355">
+        <File Id="fil_20257" Source="VSCode-win32-x64\browser\ui\icon-48.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20258" Guid="*" Directory="dir_4358">
-        <File Id="fil_20258" Source="VSCode-win32-x64\db\bandit_state.json" KeyPath="yes" />
+      <Component Id="cmp_20258" Guid="*" Directory="dir_4355">
+        <File Id="fil_20258" Source="VSCode-win32-x64\browser\ui\icon-512.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20259" Guid="*" Directory="dir_4358">
-        <File Id="fil_20259" Source="VSCode-win32-x64\db\hf_models.db" KeyPath="yes" />
+      <Component Id="cmp_20259" Guid="*" Directory="dir_4355">
+        <File Id="fil_20259" Source="VSCode-win32-x64\browser\ui\icon-64.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20260" Guid="*" Directory="INSTALLFOLDER">
-        <File Id="fil_20260" Source="VSCode-win32-x64\debug.log" KeyPath="yes" />
+      <Component Id="cmp_20260" Guid="*" Directory="dir_4355">
+        <File Id="fil_20260" Source="VSCode-win32-x64\browser\ui\index.html" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20261" Guid="*" Directory="INSTALLFOLDER">
-        <File Id="fil_20261" Source="VSCode-win32-x64\HugOS.exe" KeyPath="yes" />
+      <Component Id="cmp_20261" Guid="*" Directory="dir_4355">
+        <File Id="fil_20261" Source="VSCode-win32-x64\browser\ui\manifest.json" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20262" Guid="*" Directory="INSTALLFOLDER">
-        <File Id="fil_20262" Source="VSCode-win32-x64\hugos.ico" KeyPath="yes" />
+      <Component Id="cmp_20262" Guid="*" Directory="dir_4355">
+        <File Id="fil_20262" Source="VSCode-win32-x64\browser\ui\manifest.webmanifest" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20263" Guid="*" Directory="INSTALLFOLDER">
-        <File Id="fil_20263" Source="VSCode-win32-x64\HugOS.VisualElementsManifest.xml" KeyPath="yes" />
+      <Component Id="cmp_20263" Guid="*" Directory="dir_4355">
+        <File Id="fil_20263" Source="VSCode-win32-x64\browser\ui\stress_test_virtualizer.html" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20264" Guid="*" Directory="INSTALLFOLDER">
-        <File Id="fil_20264" Source="VSCode-win32-x64\LICENSES.chromium.html" KeyPath="yes" />
+      <Component Id="cmp_20264" Guid="*" Directory="dir_4355">
+        <File Id="fil_20264" Source="VSCode-win32-x64\browser\ui\styles.css" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20265" Guid="*" Directory="dir_4360">
-        <File Id="fil_20265" Source="VSCode-win32-x64\resources\app\LICENSE.txt" KeyPath="yes" />
+      <Component Id="cmp_20265" Guid="*" Directory="dir_4355">
+        <File Id="fil_20265" Source="VSCode-win32-x64\browser\ui\sw.js" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20266" Guid="*" Directory="dir_4360">
-        <File Id="fil_20266" Source="VSCode-win32-x64\resources\app\node_modules.asar" KeyPath="yes" />
+      <Component Id="cmp_20266" Guid="*" Directory="INSTALLFOLDER">
+        <File Id="fil_20266" Source="VSCode-win32-x64\code.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20267" Guid="*" Directory="dir_4360">
-        <File Id="fil_20267" Source="VSCode-win32-x64\resources\app\package.json" KeyPath="yes" />
+      <Component Id="cmp_20267" Guid="*" Directory="dir_4358">
+        <File Id="fil_20267" Source="VSCode-win32-x64\data\user-data\User\settings.json" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20268" Guid="*" Directory="dir_4360">
-        <File Id="fil_20268" Source="VSCode-win32-x64\resources\app\product-default-settings.json" KeyPath="yes" />
+      <Component Id="cmp_20268" Guid="*" Directory="dir_4359">
+        <File Id="fil_20268" Source="VSCode-win32-x64\db\bandit_state.json" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20269" Guid="*" Directory="dir_4360">
-        <File Id="fil_20269" Source="VSCode-win32-x64\resources\app\product.json" KeyPath="yes" />
+      <Component Id="cmp_20269" Guid="*" Directory="dir_4359">
+        <File Id="fil_20269" Source="VSCode-win32-x64\db\hf_models.db" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20270" Guid="*" Directory="dir_4362">
-        <File Id="fil_20270" Source="VSCode-win32-x64\resources\app\resources\win32\bower.ico" KeyPath="yes" />
+      <Component Id="cmp_20270" Guid="*" Directory="INSTALLFOLDER">
+        <File Id="fil_20270" Source="VSCode-win32-x64\debug.log" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20271" Guid="*" Directory="dir_4362">
-        <File Id="fil_20271" Source="VSCode-win32-x64\resources\app\resources\win32\c.ico" KeyPath="yes" />
+      <Component Id="cmp_20271" Guid="*" Directory="INSTALLFOLDER">
+        <File Id="fil_20271" Source="VSCode-win32-x64\HugOS.exe" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20272" Guid="*" Directory="dir_4362">
-        <File Id="fil_20272" Source="VSCode-win32-x64\resources\app\resources\win32\code.ico" KeyPath="yes" />
+      <Component Id="cmp_20272" Guid="*" Directory="INSTALLFOLDER">
+        <File Id="fil_20272" Source="VSCode-win32-x64\hugos.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20273" Guid="*" Directory="dir_4362">
-        <File Id="fil_20273" Source="VSCode-win32-x64\resources\app\resources\win32\code_150x150.png" KeyPath="yes" />
+      <Component Id="cmp_20273" Guid="*" Directory="INSTALLFOLDER">
+        <File Id="fil_20273" Source="VSCode-win32-x64\HugOS.VisualElementsManifest.xml" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20274" Guid="*" Directory="dir_4362">
-        <File Id="fil_20274" Source="VSCode-win32-x64\resources\app\resources\win32\code_70x70.png" KeyPath="yes" />
+      <Component Id="cmp_20274" Guid="*" Directory="INSTALLFOLDER">
+        <File Id="fil_20274" Source="VSCode-win32-x64\LICENSES.chromium.html" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20275" Guid="*" Directory="dir_4362">
-        <File Id="fil_20275" Source="VSCode-win32-x64\resources\app\resources\win32\config.ico" KeyPath="yes" />
+      <Component Id="cmp_20275" Guid="*" Directory="dir_4361">
+        <File Id="fil_20275" Source="VSCode-win32-x64\resources\app\LICENSE.txt" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20276" Guid="*" Directory="dir_4362">
-        <File Id="fil_20276" Source="VSCode-win32-x64\resources\app\resources\win32\cpp.ico" KeyPath="yes" />
+      <Component Id="cmp_20276" Guid="*" Directory="dir_4361">
+        <File Id="fil_20276" Source="VSCode-win32-x64\resources\app\node_modules.asar" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20277" Guid="*" Directory="dir_4362">
-        <File Id="fil_20277" Source="VSCode-win32-x64\resources\app\resources\win32\csharp.ico" KeyPath="yes" />
+      <Component Id="cmp_20277" Guid="*" Directory="dir_4361">
+        <File Id="fil_20277" Source="VSCode-win32-x64\resources\app\package.json" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20278" Guid="*" Directory="dir_4362">
-        <File Id="fil_20278" Source="VSCode-win32-x64\resources\app\resources\win32\css.ico" KeyPath="yes" />
+      <Component Id="cmp_20278" Guid="*" Directory="dir_4361">
+        <File Id="fil_20278" Source="VSCode-win32-x64\resources\app\product-default-settings.json" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20279" Guid="*" Directory="dir_4362">
-        <File Id="fil_20279" Source="VSCode-win32-x64\resources\app\resources\win32\default.ico" KeyPath="yes" />
+      <Component Id="cmp_20279" Guid="*" Directory="dir_4361">
+        <File Id="fil_20279" Source="VSCode-win32-x64\resources\app\product.json" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20280" Guid="*" Directory="dir_4362">
-        <File Id="fil_20280" Source="VSCode-win32-x64\resources\app\resources\win32\go.ico" KeyPath="yes" />
+      <Component Id="cmp_20280" Guid="*" Directory="dir_4363">
+        <File Id="fil_20280" Source="VSCode-win32-x64\resources\app\resources\win32\bower.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20281" Guid="*" Directory="dir_4362">
-        <File Id="fil_20281" Source="VSCode-win32-x64\resources\app\resources\win32\html.ico" KeyPath="yes" />
+      <Component Id="cmp_20281" Guid="*" Directory="dir_4363">
+        <File Id="fil_20281" Source="VSCode-win32-x64\resources\app\resources\win32\c.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20282" Guid="*" Directory="dir_4362">
-        <File Id="fil_20282" Source="VSCode-win32-x64\resources\app\resources\win32\jade.ico" KeyPath="yes" />
+      <Component Id="cmp_20282" Guid="*" Directory="dir_4363">
+        <File Id="fil_20282" Source="VSCode-win32-x64\resources\app\resources\win32\code.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20283" Guid="*" Directory="dir_4362">
-        <File Id="fil_20283" Source="VSCode-win32-x64\resources\app\resources\win32\java.ico" KeyPath="yes" />
+      <Component Id="cmp_20283" Guid="*" Directory="dir_4363">
+        <File Id="fil_20283" Source="VSCode-win32-x64\resources\app\resources\win32\code_150x150.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20284" Guid="*" Directory="dir_4362">
-        <File Id="fil_20284" Source="VSCode-win32-x64\resources\app\resources\win32\javascript.ico" KeyPath="yes" />
+      <Component Id="cmp_20284" Guid="*" Directory="dir_4363">
+        <File Id="fil_20284" Source="VSCode-win32-x64\resources\app\resources\win32\code_70x70.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20285" Guid="*" Directory="dir_4362">
-        <File Id="fil_20285" Source="VSCode-win32-x64\resources\app\resources\win32\json.ico" KeyPath="yes" />
+      <Component Id="cmp_20285" Guid="*" Directory="dir_4363">
+        <File Id="fil_20285" Source="VSCode-win32-x64\resources\app\resources\win32\config.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20286" Guid="*" Directory="dir_4362">
-        <File Id="fil_20286" Source="VSCode-win32-x64\resources\app\resources\win32\less.ico" KeyPath="yes" />
+      <Component Id="cmp_20286" Guid="*" Directory="dir_4363">
+        <File Id="fil_20286" Source="VSCode-win32-x64\resources\app\resources\win32\cpp.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20287" Guid="*" Directory="dir_4362">
-        <File Id="fil_20287" Source="VSCode-win32-x64\resources\app\resources\win32\markdown.ico" KeyPath="yes" />
+      <Component Id="cmp_20287" Guid="*" Directory="dir_4363">
+        <File Id="fil_20287" Source="VSCode-win32-x64\resources\app\resources\win32\csharp.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20288" Guid="*" Directory="dir_4362">
-        <File Id="fil_20288" Source="VSCode-win32-x64\resources\app\resources\win32\php.ico" KeyPath="yes" />
+      <Component Id="cmp_20288" Guid="*" Directory="dir_4363">
+        <File Id="fil_20288" Source="VSCode-win32-x64\resources\app\resources\win32\css.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20289" Guid="*" Directory="dir_4362">
-        <File Id="fil_20289" Source="VSCode-win32-x64\resources\app\resources\win32\powershell.ico" KeyPath="yes" />
+      <Component Id="cmp_20289" Guid="*" Directory="dir_4363">
+        <File Id="fil_20289" Source="VSCode-win32-x64\resources\app\resources\win32\default.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20290" Guid="*" Directory="dir_4362">
-        <File Id="fil_20290" Source="VSCode-win32-x64\resources\app\resources\win32\python.ico" KeyPath="yes" />
+      <Component Id="cmp_20290" Guid="*" Directory="dir_4363">
+        <File Id="fil_20290" Source="VSCode-win32-x64\resources\app\resources\win32\go.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20291" Guid="*" Directory="dir_4362">
-        <File Id="fil_20291" Source="VSCode-win32-x64\resources\app\resources\win32\react.ico" KeyPath="yes" />
+      <Component Id="cmp_20291" Guid="*" Directory="dir_4363">
+        <File Id="fil_20291" Source="VSCode-win32-x64\resources\app\resources\win32\html.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20292" Guid="*" Directory="dir_4362">
-        <File Id="fil_20292" Source="VSCode-win32-x64\resources\app\resources\win32\ruby.ico" KeyPath="yes" />
+      <Component Id="cmp_20292" Guid="*" Directory="dir_4363">
+        <File Id="fil_20292" Source="VSCode-win32-x64\resources\app\resources\win32\jade.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20293" Guid="*" Directory="dir_4362">
-        <File Id="fil_20293" Source="VSCode-win32-x64\resources\app\resources\win32\sass.ico" KeyPath="yes" />
+      <Component Id="cmp_20293" Guid="*" Directory="dir_4363">
+        <File Id="fil_20293" Source="VSCode-win32-x64\resources\app\resources\win32\java.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20294" Guid="*" Directory="dir_4362">
-        <File Id="fil_20294" Source="VSCode-win32-x64\resources\app\resources\win32\shell.ico" KeyPath="yes" />
+      <Component Id="cmp_20294" Guid="*" Directory="dir_4363">
+        <File Id="fil_20294" Source="VSCode-win32-x64\resources\app\resources\win32\javascript.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20295" Guid="*" Directory="dir_4362">
-        <File Id="fil_20295" Source="VSCode-win32-x64\resources\app\resources\win32\sql.ico" KeyPath="yes" />
+      <Component Id="cmp_20295" Guid="*" Directory="dir_4363">
+        <File Id="fil_20295" Source="VSCode-win32-x64\resources\app\resources\win32\json.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20296" Guid="*" Directory="dir_4362">
-        <File Id="fil_20296" Source="VSCode-win32-x64\resources\app\resources\win32\typescript.ico" KeyPath="yes" />
+      <Component Id="cmp_20296" Guid="*" Directory="dir_4363">
+        <File Id="fil_20296" Source="VSCode-win32-x64\resources\app\resources\win32\less.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20297" Guid="*" Directory="dir_4362">
-        <File Id="fil_20297" Source="VSCode-win32-x64\resources\app\resources\win32\vue.ico" KeyPath="yes" />
+      <Component Id="cmp_20297" Guid="*" Directory="dir_4363">
+        <File Id="fil_20297" Source="VSCode-win32-x64\resources\app\resources\win32\markdown.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20298" Guid="*" Directory="dir_4362">
-        <File Id="fil_20298" Source="VSCode-win32-x64\resources\app\resources\win32\xml.ico" KeyPath="yes" />
+      <Component Id="cmp_20298" Guid="*" Directory="dir_4363">
+        <File Id="fil_20298" Source="VSCode-win32-x64\resources\app\resources\win32\php.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20299" Guid="*" Directory="dir_4362">
-        <File Id="fil_20299" Source="VSCode-win32-x64\resources\app\resources\win32\yaml.ico" KeyPath="yes" />
+      <Component Id="cmp_20299" Guid="*" Directory="dir_4363">
+        <File Id="fil_20299" Source="VSCode-win32-x64\resources\app\resources\win32\powershell.ico" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20300" Guid="*" Directory="dir_4363">
-        <File Id="fil_20300" Source="VSCode-win32-x64\resources\app\scripts\rfchunt_bridge_cli.py" KeyPath="yes" />
+        <File Id="fil_20300" Source="VSCode-win32-x64\resources\app\resources\win32\python.ico" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20301" Guid="*" Directory="dir_4363">
-        <File Id="fil_20301" Source="VSCode-win32-x64\resources\app\scripts\sync_rfchunt_local.py" KeyPath="yes" />
+        <File Id="fil_20301" Source="VSCode-win32-x64\resources\app\resources\win32\react.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20302" Guid="*" Directory="dir_4360">
-        <File Id="fil_20302" Source="VSCode-win32-x64\resources\app\ThirdPartyNotices.txt" KeyPath="yes" />
+      <Component Id="cmp_20302" Guid="*" Directory="dir_4363">
+        <File Id="fil_20302" Source="VSCode-win32-x64\resources\app\resources\win32\ruby.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20303" Guid="*" Directory="dir_4364">
-        <File Id="fil_20303" Source="VSCode-win32-x64\scripts\rfchunt_bridge_cli.py" KeyPath="yes" />
+      <Component Id="cmp_20303" Guid="*" Directory="dir_4363">
+        <File Id="fil_20303" Source="VSCode-win32-x64\resources\app\resources\win32\sass.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20304" Guid="*" Directory="dir_4364">
-        <File Id="fil_20304" Source="VSCode-win32-x64\scripts\sync_rfchunt_local.py" KeyPath="yes" />
+      <Component Id="cmp_20304" Guid="*" Directory="dir_4363">
+        <File Id="fil_20304" Source="VSCode-win32-x64\resources\app\resources\win32\shell.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20305" Guid="*" Directory="dir_4366">
-        <File Id="fil_20305" Source="VSCode-win32-x64\src\scripts\cache_ov_hub.py" KeyPath="yes" />
+      <Component Id="cmp_20305" Guid="*" Directory="dir_4363">
+        <File Id="fil_20305" Source="VSCode-win32-x64\resources\app\resources\win32\sql.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20306" Guid="*" Directory="dir_4366">
-        <File Id="fil_20306" Source="VSCode-win32-x64\src\scripts\check_openvino.py" KeyPath="yes" />
+      <Component Id="cmp_20306" Guid="*" Directory="dir_4363">
+        <File Id="fil_20306" Source="VSCode-win32-x64\resources\app\resources\win32\typescript.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20307" Guid="*" Directory="dir_4366">
-        <File Id="fil_20307" Source="VSCode-win32-x64\src\scripts\getvino.py" KeyPath="yes" />
+      <Component Id="cmp_20307" Guid="*" Directory="dir_4363">
+        <File Id="fil_20307" Source="VSCode-win32-x64\resources\app\resources\win32\vue.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20308" Guid="*" Directory="dir_4366">
-        <File Id="fil_20308" Source="VSCode-win32-x64\src\scripts\prepare_model_openvino.py" KeyPath="yes" />
+      <Component Id="cmp_20308" Guid="*" Directory="dir_4363">
+        <File Id="fil_20308" Source="VSCode-win32-x64\resources\app\resources\win32\xml.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20309" Guid="*" Directory="dir_4366">
-        <File Id="fil_20309" Source="VSCode-win32-x64\src\scripts\run_model_onnx.py" KeyPath="yes" />
+      <Component Id="cmp_20309" Guid="*" Directory="dir_4363">
+        <File Id="fil_20309" Source="VSCode-win32-x64\resources\app\resources\win32\yaml.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20310" Guid="*" Directory="dir_4366">
-        <File Id="fil_20310" Source="VSCode-win32-x64\src\scripts\run_model_openvino.py" KeyPath="yes" />
+      <Component Id="cmp_20310" Guid="*" Directory="dir_4364">
+        <File Id="fil_20310" Source="VSCode-win32-x64\resources\app\scripts\rfchunt_bridge_cli.py" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20311" Guid="*" Directory="dir_4366">
-        <File Id="fil_20311" Source="VSCode-win32-x64\src\scripts\run_model_transformers.py" KeyPath="yes" />
+      <Component Id="cmp_20311" Guid="*" Directory="dir_4364">
+        <File Id="fil_20311" Source="VSCode-win32-x64\resources\app\scripts\sync_rfchunt_local.py" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20312" Guid="*" Directory="dir_4366">
-        <File Id="fil_20312" Source="VSCode-win32-x64\src\scripts\run_model_vllm.py" KeyPath="yes" />
+      <Component Id="cmp_20312" Guid="*" Directory="dir_4361">
+        <File Id="fil_20312" Source="VSCode-win32-x64\resources\app\ThirdPartyNotices.txt" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20313" Guid="*" Directory="dir_4366">
-        <File Id="fil_20313" Source="VSCode-win32-x64\src\scripts\web_research_agent.py" KeyPath="yes" />
+      <Component Id="cmp_20313" Guid="*" Directory="dir_4365">
+        <File Id="fil_20313" Source="VSCode-win32-x64\scripts\rfchunt_bridge_cli.py" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20314" Guid="*" Directory="dir_4367">
-        <File Id="fil_20314" Source="VSCode-win32-x64\ui\app.js" KeyPath="yes" />
+      <Component Id="cmp_20314" Guid="*" Directory="dir_4365">
+        <File Id="fil_20314" Source="VSCode-win32-x64\scripts\sync_rfchunt_local.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20315" Guid="*" Directory="dir_4367">
-        <File Id="fil_20315" Source="VSCode-win32-x64\ui\favicon-16x16.png" KeyPath="yes" />
+        <File Id="fil_20315" Source="VSCode-win32-x64\src\scripts\cache_ov_hub.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20316" Guid="*" Directory="dir_4367">
-        <File Id="fil_20316" Source="VSCode-win32-x64\ui\favicon-24x24.png" KeyPath="yes" />
+        <File Id="fil_20316" Source="VSCode-win32-x64\src\scripts\check_openvino.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20317" Guid="*" Directory="dir_4367">
-        <File Id="fil_20317" Source="VSCode-win32-x64\ui\favicon-32x32.png" KeyPath="yes" />
+        <File Id="fil_20317" Source="VSCode-win32-x64\src\scripts\getvino.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20318" Guid="*" Directory="dir_4367">
-        <File Id="fil_20318" Source="VSCode-win32-x64\ui\favicon.ico" KeyPath="yes" />
+        <File Id="fil_20318" Source="VSCode-win32-x64\src\scripts\prepare_model_openvino.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20319" Guid="*" Directory="dir_4367">
-        <File Id="fil_20319" Source="VSCode-win32-x64\ui\favicon.svg" KeyPath="yes" />
+        <File Id="fil_20319" Source="VSCode-win32-x64\src\scripts\run_model_onnx.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20320" Guid="*" Directory="dir_4367">
-        <File Id="fil_20320" Source="VSCode-win32-x64\ui\hugos_browser.ico" KeyPath="yes" />
+        <File Id="fil_20320" Source="VSCode-win32-x64\src\scripts\run_model_openvino.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20321" Guid="*" Directory="dir_4367">
-        <File Id="fil_20321" Source="VSCode-win32-x64\ui\icon-128.png" KeyPath="yes" />
+        <File Id="fil_20321" Source="VSCode-win32-x64\src\scripts\run_model_transformers.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20322" Guid="*" Directory="dir_4367">
-        <File Id="fil_20322" Source="VSCode-win32-x64\ui\icon-192.png" KeyPath="yes" />
+        <File Id="fil_20322" Source="VSCode-win32-x64\src\scripts\run_model_vllm.py" KeyPath="yes" />
       </Component>
       <Component Id="cmp_20323" Guid="*" Directory="dir_4367">
-        <File Id="fil_20323" Source="VSCode-win32-x64\ui\icon-256.png" KeyPath="yes" />
+        <File Id="fil_20323" Source="VSCode-win32-x64\src\scripts\web_research_agent.py" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20324" Guid="*" Directory="dir_4367">
-        <File Id="fil_20324" Source="VSCode-win32-x64\ui\icon-48.png" KeyPath="yes" />
+      <Component Id="cmp_20324" Guid="*" Directory="dir_4368">
+        <File Id="fil_20324" Source="VSCode-win32-x64\ui\app.js" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20325" Guid="*" Directory="dir_4367">
-        <File Id="fil_20325" Source="VSCode-win32-x64\ui\icon-512.png" KeyPath="yes" />
+      <Component Id="cmp_20325" Guid="*" Directory="dir_4368">
+        <File Id="fil_20325" Source="VSCode-win32-x64\ui\autoresearch.js" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20326" Guid="*" Directory="dir_4367">
-        <File Id="fil_20326" Source="VSCode-win32-x64\ui\icon-64.png" KeyPath="yes" />
+      <Component Id="cmp_20326" Guid="*" Directory="dir_4368">
+        <File Id="fil_20326" Source="VSCode-win32-x64\ui\favicon-16x16.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20327" Guid="*" Directory="dir_4367">
-        <File Id="fil_20327" Source="VSCode-win32-x64\ui\index.html" KeyPath="yes" />
+      <Component Id="cmp_20327" Guid="*" Directory="dir_4368">
+        <File Id="fil_20327" Source="VSCode-win32-x64\ui\favicon-24x24.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20328" Guid="*" Directory="dir_4367">
-        <File Id="fil_20328" Source="VSCode-win32-x64\ui\manifest.json" KeyPath="yes" />
+      <Component Id="cmp_20328" Guid="*" Directory="dir_4368">
+        <File Id="fil_20328" Source="VSCode-win32-x64\ui\favicon-32x32.png" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20329" Guid="*" Directory="dir_4367">
-        <File Id="fil_20329" Source="VSCode-win32-x64\ui\manifest.webmanifest" KeyPath="yes" />
+      <Component Id="cmp_20329" Guid="*" Directory="dir_4368">
+        <File Id="fil_20329" Source="VSCode-win32-x64\ui\favicon.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20330" Guid="*" Directory="dir_4367">
-        <File Id="fil_20330" Source="VSCode-win32-x64\ui\stress_test_virtualizer.html" KeyPath="yes" />
+      <Component Id="cmp_20330" Guid="*" Directory="dir_4368">
+        <File Id="fil_20330" Source="VSCode-win32-x64\ui\favicon.svg" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20331" Guid="*" Directory="dir_4367">
-        <File Id="fil_20331" Source="VSCode-win32-x64\ui\styles.css" KeyPath="yes" />
+      <Component Id="cmp_20331" Guid="*" Directory="dir_4368">
+        <File Id="fil_20331" Source="VSCode-win32-x64\ui\hugos_browser.ico" KeyPath="yes" />
       </Component>
-      <Component Id="cmp_20332" Guid="*" Directory="dir_4367">
-        <File Id="fil_20332" Source="VSCode-win32-x64\ui\sw.js" KeyPath="yes" />
+      <Component Id="cmp_20332" Guid="*" Directory="dir_4368">
+        <File Id="fil_20332" Source="VSCode-win32-x64\ui\icon-128.png" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20333" Guid="*" Directory="dir_4368">
+        <File Id="fil_20333" Source="VSCode-win32-x64\ui\icon-192.png" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20334" Guid="*" Directory="dir_4368">
+        <File Id="fil_20334" Source="VSCode-win32-x64\ui\icon-256.png" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20335" Guid="*" Directory="dir_4368">
+        <File Id="fil_20335" Source="VSCode-win32-x64\ui\icon-48.png" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20336" Guid="*" Directory="dir_4368">
+        <File Id="fil_20336" Source="VSCode-win32-x64\ui\icon-512.png" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20337" Guid="*" Directory="dir_4368">
+        <File Id="fil_20337" Source="VSCode-win32-x64\ui\icon-64.png" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20338" Guid="*" Directory="dir_4368">
+        <File Id="fil_20338" Source="VSCode-win32-x64\ui\index.html" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20339" Guid="*" Directory="dir_4368">
+        <File Id="fil_20339" Source="VSCode-win32-x64\ui\manifest.json" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20340" Guid="*" Directory="dir_4368">
+        <File Id="fil_20340" Source="VSCode-win32-x64\ui\manifest.webmanifest" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20341" Guid="*" Directory="dir_4368">
+        <File Id="fil_20341" Source="VSCode-win32-x64\ui\stress_test_virtualizer.html" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20342" Guid="*" Directory="dir_4368">
+        <File Id="fil_20342" Source="VSCode-win32-x64\ui\styles.css" KeyPath="yes" />
+      </Component>
+      <Component Id="cmp_20343" Guid="*" Directory="dir_4368">
+        <File Id="fil_20343" Source="VSCode-win32-x64\ui\sw.js" KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Package>
