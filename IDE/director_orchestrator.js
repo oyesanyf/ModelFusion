@@ -309,6 +309,38 @@ function _probeLiveHttpFreshness(targetUrl, timeoutMs = 5000) {
   });
 }
 
+function _readGitHeadShaFast(repoDir) {
+  try {
+    if (!repoDir) return '';
+    const gitDir = path.join(repoDir, '.git');
+    const headFile = path.join(gitDir, 'HEAD');
+    if (!fs.existsSync(headFile)) return '';
+    const headRaw = fs.readFileSync(headFile, 'utf8').trim();
+    if (!headRaw) return '';
+    if (/^[0-9a-f]{40,}$/i.test(headRaw)) return headRaw.toLowerCase();
+    const m = headRaw.match(/^ref:\s*(.+)$/i);
+    if (!m) return '';
+    const refRel = m[1].trim();
+    const refFile = path.join(gitDir, ...refRel.split('/'));
+    if (fs.existsSync(refFile)) {
+      const sha = fs.readFileSync(refFile, 'utf8').trim();
+      if (/^[0-9a-f]{40,}$/i.test(sha)) return sha.toLowerCase();
+    }
+    const packedFile = path.join(gitDir, 'packed-refs');
+    if (fs.existsSync(packedFile)) {
+      const lines = fs.readFileSync(packedFile, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const parts = line.trim().split(/\s+/);
+        if (parts.length >= 2 && parts[1] === refRel && /^[0-9a-f]{40,}$/i.test(parts[0])) {
+          return parts[0].toLowerCase();
+        }
+      }
+    }
+  } catch (_) {}
+  return '';
+}
+
 async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) {
   const raw = String(targetPath || '').trim();
   const dryRun = Boolean(options.dryRun);
@@ -357,7 +389,7 @@ async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) 
 
   const autoUnshallow = Boolean(options.autoUnshallow);
   const managedCacheReset = Boolean(options.managedCacheReset);
-  const gitTimeoutMs = Number(options.gitTimeoutMs || 30000);
+  const gitTimeoutMs = Number(options.gitTimeoutMs || ((autoUnshallow || managedCacheReset) ? 120000 : 30000));
   const shallowFileExists = fs.existsSync(path.join(dotGitPath, 'shallow'));
   const shallowCmd = shallowFileExists
     ? { status: 0, stdout: 'true' }
@@ -373,9 +405,94 @@ async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) 
   const shaBeforeRes = await _runGitCommandWithTimeout(resolved, ['rev-parse', 'HEAD'], Math.min(gitTimeoutMs, 10000));
   const headShaBefore = shaBeforeRes.status === 0 ? String(shaBeforeRes.stdout || '').trim() : '';
 
+  const _resolveDefaultRemoteBranch = async () => {
+    const symRef = await _runGitCommandWithTimeout(resolved, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], Math.min(gitTimeoutMs, 10000));
+    if (symRef.status === 0 && String(symRef.stdout || '').trim()) {
+      return String(symRef.stdout).trim().replace(/^origin\//, '');
+    }
+    const lsRem = await _runGitCommandWithTimeout(resolved, ['ls-remote', '--symref', 'origin', 'HEAD'], Math.min(gitTimeoutMs, 15000));
+    if (lsRem.status === 0 && lsRem.stdout) {
+      const m = String(lsRem.stdout).match(/ref:\s*refs\/heads\/([^\s\r\n]+)\s+HEAD/i);
+      if (m && m[1]) return m[1];
+    }
+    const remoteShow = await _runGitCommandWithTimeout(resolved, ['remote', 'show', 'origin'], Math.min(gitTimeoutMs, 10000));
+    if (remoteShow.status === 0 && remoteShow.stdout) {
+      const m = String(remoteShow.stdout).match(/HEAD branch:\s*([^\s\r\n]+)/i);
+      if (m && m[1] && m[1] !== '(unknown)') return m[1];
+    }
+    for (const candidateBranch of ['main', 'master']) {
+      const chk = await _runGitCommandWithTimeout(resolved, ['rev-parse', '--verify', `origin/${candidateBranch}`], Math.min(gitTimeoutMs, 10000));
+      if (chk.status === 0) return candidateBranch;
+    }
+    return '';
+  };
+
   let unshallowed = false;
   if (isShallow && autoUnshallow && !isOffline && !dryRun) {
     const unshallowRes = await _runGitCommandWithTimeout(resolved, ['fetch', '--unshallow', '--quiet'], gitTimeoutMs);
+    const shallowAfterFile = fs.existsSync(path.join(dotGitPath, 'shallow'));
+    const shallowAfterCmd = shallowAfterFile
+      ? { status: 0, stdout: 'true' }
+      : await _runGitCommandWithTimeout(resolved, ['rev-parse', '--is-shallow-repository'], Math.min(gitTimeoutMs, 10000));
+    const stillShallow = unshallowRes.timedOut || shallowAfterFile || String(shallowAfterCmd.stdout || '').trim().toLowerCase() === 'true';
+
+    if (stillShallow && managedCacheReset) {
+      // Fallback for large shallow clones when --unshallow times out or fails:
+      // sync depth-1 to latest upstream HEAD and update origin/<branch> ref cleanly.
+      const curBranchRes = await _runGitCommandWithTimeout(resolved, ['rev-parse', '--abbrev-ref', 'HEAD'], Math.min(gitTimeoutMs, 10000));
+      const curBranchRaw = (curBranchRes.status === 0 && String(curBranchRes.stdout || '').trim())
+        ? String(curBranchRes.stdout).trim()
+        : '';
+      let targetBranch = (curBranchRaw && curBranchRaw !== 'HEAD') ? curBranchRaw : '';
+      if (!targetBranch) {
+        targetBranch = await _resolveDefaultRemoteBranch();
+      }
+      const fetchArgs = targetBranch
+        ? ['fetch', '--depth', '1', 'origin', `+refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`, '--quiet']
+        : ['fetch', '--depth', '1', 'origin', '--quiet'];
+      let depth1Fetch = await _runGitCommandWithTimeout(resolved, fetchArgs, gitTimeoutMs);
+      if (depth1Fetch.status !== 0 && !depth1Fetch.timedOut && targetBranch) {
+        depth1Fetch = await _runGitCommandWithTimeout(resolved, ['fetch', '--depth', '1', 'origin', targetBranch, '--quiet'], gitTimeoutMs);
+      }
+      if (depth1Fetch.status === 0 && !depth1Fetch.timedOut) {
+        if (isDirtyTree) {
+          await _runGitCommandWithTimeout(resolved, ['reset', '--hard', '--quiet'], gitTimeoutMs);
+          await _runGitCommandWithTimeout(resolved, ['clean', '-fd', '--quiet'], gitTimeoutMs);
+        }
+        let resetRes;
+        if (targetBranch) {
+          resetRes = await _runGitCommandWithTimeout(resolved, ['checkout', '-B', targetBranch, 'FETCH_HEAD', '--quiet'], gitTimeoutMs);
+          if (resetRes.status !== 0) {
+            resetRes = await _runGitCommandWithTimeout(resolved, ['reset', '--hard', 'FETCH_HEAD', '--quiet'], gitTimeoutMs);
+          }
+          await _runGitCommandWithTimeout(resolved, ['update-ref', `refs/remotes/origin/${targetBranch}`, 'FETCH_HEAD'], Math.min(gitTimeoutMs, 10000));
+          await _runGitCommandWithTimeout(resolved, ['branch', `--set-upstream-to=origin/${targetBranch}`, targetBranch], Math.min(gitTimeoutMs, 10000));
+        } else {
+          resetRes = await _runGitCommandWithTimeout(resolved, ['reset', '--hard', 'FETCH_HEAD', '--quiet'], gitTimeoutMs);
+        }
+        if (resetRes.status === 0 && !resetRes.timedOut) {
+          const shaAfterFb = await _runGitCommandWithTimeout(resolved, ['rev-parse', 'HEAD'], Math.min(gitTimeoutMs, 10000));
+          const headShaAfterFb = shaAfterFb.status === 0 ? String(shaAfterFb.stdout || '').trim() : headShaBefore;
+          const updatedFb = Boolean(headShaAfterFb && headShaBefore && headShaAfterFb !== headShaBefore);
+          return {
+            target_kind: 'git_repo',
+            target: resolved,
+            targetSyncedToLatestUpstream: true,
+            status: 'shallow_depth1_synced',
+            updated: updatedFb,
+            unshallowed: false,
+            shallow_fallback_synced: true,
+            is_git_repo: true,
+            is_shallow_clone: true,
+            is_detached_head: false,
+            is_dirty_tree: false,
+            head_sha: headShaAfterFb,
+            git_pull_attempted: true,
+          };
+        }
+      }
+    }
+
     if (unshallowRes.timedOut) {
       return {
         target_kind: 'git_repo',
@@ -391,11 +508,6 @@ async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) 
         git_pull_attempted: false,
       };
     }
-    const shallowAfterFile = fs.existsSync(path.join(dotGitPath, 'shallow'));
-    const shallowAfterCmd = shallowAfterFile
-      ? { status: 0, stdout: 'true' }
-      : await _runGitCommandWithTimeout(resolved, ['rev-parse', '--is-shallow-repository'], Math.min(gitTimeoutMs, 10000));
-    const stillShallow = shallowAfterFile || String(shallowAfterCmd.stdout || '').trim().toLowerCase() === 'true';
     if (stillShallow) {
       return {
         target_kind: 'git_repo',
@@ -430,23 +542,6 @@ async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) 
     };
   }
 
-  const _resolveDefaultRemoteBranch = async () => {
-    const symRef = await _runGitCommandWithTimeout(resolved, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], Math.min(gitTimeoutMs, 10000));
-    if (symRef.status === 0 && String(symRef.stdout || '').trim()) {
-      return String(symRef.stdout).trim().replace(/^origin\//, '');
-    }
-    const remoteShow = await _runGitCommandWithTimeout(resolved, ['remote', 'show', 'origin'], Math.min(gitTimeoutMs, 10000));
-    if (remoteShow.status === 0 && remoteShow.stdout) {
-      const m = String(remoteShow.stdout).match(/HEAD branch:\s*([^\s\r\n]+)/i);
-      if (m && m[1] && m[1] !== '(unknown)') return m[1];
-    }
-    for (const candidateBranch of ['main', 'master']) {
-      const chk = await _runGitCommandWithTimeout(resolved, ['rev-parse', '--verify', `origin/${candidateBranch}`], Math.min(gitTimeoutMs, 10000));
-      if (chk.status === 0) return candidateBranch;
-    }
-    return '';
-  };
-
   if (managedCacheReset && !isOffline && !dryRun) {
     if (isDirtyTree) {
       await _runGitCommandWithTimeout(resolved, ['reset', '--hard', '--quiet'], gitTimeoutMs);
@@ -455,11 +550,16 @@ async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) 
       isDirtyTree = statusRes.timedOut ? true : Boolean(String(statusRes.stdout || '').trim());
     }
     if (isDetachedHead) {
-      await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', '--quiet'], gitTimeoutMs);
       const defBranch = await _resolveDefaultRemoteBranch();
       if (defBranch) {
-        await _runGitCommandWithTimeout(resolved, ['checkout', '-B', defBranch, `origin/${defBranch}`, '--quiet'], gitTimeoutMs);
+        await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', `+refs/heads/${defBranch}:refs/remotes/origin/${defBranch}`, '--quiet'], gitTimeoutMs);
+        const coRes = await _runGitCommandWithTimeout(resolved, ['checkout', '-B', defBranch, 'FETCH_HEAD', '--quiet'], gitTimeoutMs);
+        if (coRes.status !== 0) {
+          await _runGitCommandWithTimeout(resolved, ['checkout', '-B', defBranch, `origin/${defBranch}`, '--quiet'], gitTimeoutMs);
+        }
+        await _runGitCommandWithTimeout(resolved, ['branch', `--set-upstream-to=origin/${defBranch}`, defBranch], Math.min(gitTimeoutMs, 10000));
       } else {
+        await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', '--quiet'], gitTimeoutMs);
         await _runGitCommandWithTimeout(resolved, ['checkout', '-B', 'main', 'FETCH_HEAD', '--quiet'], gitTimeoutMs);
       }
       headRefRes = await _runGitCommandWithTimeout(resolved, ['symbolic-ref', '-q', 'HEAD'], Math.min(gitTimeoutMs, 10000));
@@ -514,12 +614,33 @@ async function verifyTargetFreshnessAndLatestUpstream(targetPath, options = {}) 
   let pullRes = await _runGitCommandWithTimeout(resolved, ['pull', '--ff-only', '--quiet'], gitTimeoutMs);
   if (pullRes.status !== 0 && !pullRes.timedOut && managedCacheReset) {
     const curBranchRes = await _runGitCommandWithTimeout(resolved, ['rev-parse', '--abbrev-ref', 'HEAD'], Math.min(gitTimeoutMs, 10000));
-    const curBranch = (curBranchRes.status === 0 && String(curBranchRes.stdout || '').trim() && String(curBranchRes.stdout).trim() !== 'HEAD')
+    let targetBranch = (curBranchRes.status === 0 && String(curBranchRes.stdout || '').trim() && String(curBranchRes.stdout).trim() !== 'HEAD')
       ? String(curBranchRes.stdout).trim()
       : (await _resolveDefaultRemoteBranch());
-    if (curBranch) {
-      await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', '--quiet'], gitTimeoutMs);
-      pullRes = await _runGitCommandWithTimeout(resolved, ['reset', '--hard', `origin/${curBranch}`, '--quiet'], gitTimeoutMs);
+    if (targetBranch) {
+      let fRes = await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', `+refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`, '--quiet'], gitTimeoutMs);
+      if (fRes.status !== 0 && !fRes.timedOut) {
+        fRes = await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', targetBranch, '--quiet'], gitTimeoutMs);
+      }
+      if (fRes.status !== 0 && !fRes.timedOut) {
+        const defBranch = await _resolveDefaultRemoteBranch();
+        if (defBranch && defBranch !== targetBranch) {
+          targetBranch = defBranch;
+          fRes = await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', `+refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`, '--quiet'], gitTimeoutMs);
+          if (fRes.status !== 0 && !fRes.timedOut) {
+            fRes = await _runGitCommandWithTimeout(resolved, ['fetch', 'origin', targetBranch, '--quiet'], gitTimeoutMs);
+          }
+        }
+      }
+      if (fRes.timedOut) {
+        pullRes = fRes;
+      } else if (fRes.status === 0) {
+        pullRes = await _runGitCommandWithTimeout(resolved, ['checkout', '-B', targetBranch, 'FETCH_HEAD', '--quiet'], gitTimeoutMs);
+        if (pullRes.status !== 0 && !pullRes.timedOut) {
+          pullRes = await _runGitCommandWithTimeout(resolved, ['reset', '--hard', `origin/${targetBranch}`, '--quiet'], gitTimeoutMs);
+        }
+        await _runGitCommandWithTimeout(resolved, ['branch', `--set-upstream-to=origin/${targetBranch}`, targetBranch], Math.min(gitTimeoutMs, 10000));
+      }
     }
   }
   if (pullRes.timedOut) {
@@ -1119,9 +1240,14 @@ const KNOWN_REPO_PROGRAM_ALIASES = Object.freeze({
   aws: 'aws_vdp',
   awslabs: 'aws_vdp',
   amazonlinux: 'aws_vdp',
+  'strands-agents': 'aws_vdp',
+  amazon: 'amazonvrp',
+  amzn: 'amazonvrp',
+  circlefin: 'circle-bbp',
   ibm: 'ibm',
   vercel: 'vercel',
   temu: 'temu',
+  pdd: 'temu',
   common_codes: 'common_codes',
   'bundesdruckerei-gmbh': 'common_codes',
   'german-national-wallet': 'common_codes',
@@ -1666,14 +1792,22 @@ async function computeAdaptiveTimeoutMultiplier(targetPath, caps = {}, options =
     };
   }
 
-  const before = _sampleCpuTotals();
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  const after = _sampleCpuTotals();
-  const dIdle = Math.max(0, after.idle - before.idle);
-  const dTotal = Math.max(0, after.total - before.total);
-  const cpuBusyPct = dTotal > 0
-    ? Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100)))
-    : 0;
+  // 3-window median CPU sampling (3 x 150ms) to avoid transient burst spikes reading 100%
+  const cpuWindowPcts = [];
+  let prevCpuSnap = _sampleCpuTotals();
+  for (let wIdx = 0; wIdx < 3; wIdx++) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const curCpuSnap = _sampleCpuTotals();
+    const dIdle = Math.max(0, curCpuSnap.idle - prevCpuSnap.idle);
+    const dTotal = Math.max(0, curCpuSnap.total - prevCpuSnap.total);
+    const wPct = dTotal > 0
+      ? Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100)))
+      : 0;
+    cpuWindowPcts.push(wPct);
+    prevCpuSnap = curCpuSnap;
+  }
+  cpuWindowPcts.sort((a, b) => a - b);
+  const cpuBusyPct = cpuWindowPcts[1];
 
   let mult = 1.0;
   if (fileCountCapped || fileCount >= 2000) {
@@ -3207,7 +3341,14 @@ function mapCandidateToProofOracleSpec(cand) {
   const rawTech = String(cand.proof_oracle_technique || '').trim().toLowerCase();
   const rawTmpl = String(cand.proof_oracle_template || '').trim().toLowerCase();
   const ruleId = String(cand.rule_id || cand.rule || cand.check_id || cand.category || cand.id || '').trim().toLowerCase();
-  const rawCweStr = String(cand.weakness_cwe || cand.cwe || cand.cwe_id || cand.cwe_family || '').trim().toUpperCase();
+  const cweArrayStr = Array.isArray(cand.cwe_ids) ? cand.cwe_ids.map((x) => String(x || '')).join(' ') : '';
+  const rawCweStr = [
+    cand.weakness_cwe,
+    cand.cwe,
+    cand.cwe_id,
+    cand.cwe_family,
+    cweArrayStr,
+  ].filter(Boolean).join(' ').trim().toUpperCase();
   const cweMatchRegex = rawCweStr.match(/\bCWE-\d+\b/);
   const cweNorm = cweMatchRegex ? cweMatchRegex[0] : rawCweStr;
 
@@ -3253,12 +3394,17 @@ function mapCandidateToProofOracleSpec(cand) {
         'CWE-918': ['smt_string', 'url_scheme_wildcard_bypass'],
         'CWE-367': ['bmc_temporal', 'toctou_check_use_window'],
         'CWE-200': ['non_interference', 'confidentiality_secret_leak'],
+        'CWE-312': ['non_interference', 'confidentiality_secret_leak'],
+        'CWE-532': ['non_interference', 'confidentiality_secret_leak'],
+        'CWE-798': ['non_interference', 'confidentiality_secret_leak'],
         'CWE-287': ['non_interference', 'integrity_trust_boundary'],
         'CWE-306': ['non_interference', 'integrity_trust_boundary'],
         'CWE-862': ['non_interference', 'integrity_trust_boundary'],
         'CWE-863': ['non_interference', 'integrity_trust_boundary'],
         'CWE-284': ['non_interference', 'integrity_trust_boundary'],
         'CWE-269': ['non_interference', 'integrity_trust_boundary'],
+        'CWE-502': ['non_interference', 'integrity_trust_boundary'],
+        'CWE-1321': ['non_interference', 'integrity_trust_boundary'],
         'CWE-120': ['bitvec_bounds', 'c_buffer_concat_overrun'],
         'CWE-787': ['bitvec_bounds', 'c_buffer_concat_overrun'],
         'CWE-190': ['bitvec_bounds', 'wasi_alloc_mul_wraparound'],
@@ -3268,6 +3414,7 @@ function mapCandidateToProofOracleSpec(cand) {
         'CWE-93': ['diff_equivalence', 'http_connection_ows_split'],
         'CWE-113': ['diff_equivalence', 'http_connection_ows_split'],
         'CWE-74': ['dolev_yao', 'parser_downstream_sink_reachability'],
+        'CWE-77': ['dolev_yao', 'parser_downstream_sink_reachability'],
         'CWE-78': ['dolev_yao', 'parser_downstream_sink_reachability'],
         'CWE-79': ['dolev_yao', 'parser_downstream_sink_reachability'],
         'CWE-89': ['dolev_yao', 'parser_downstream_sink_reachability'],
@@ -3277,6 +3424,27 @@ function mapCandidateToProofOracleSpec(cand) {
       if (cweMatch) {
         technique = cweMatch[0];
         template = cweMatch[1];
+      }
+    }
+    if (!technique && ruleText) {
+      if (/(?:path[_-]?traversal|percent[_-]?decode|zip[_-]?slip)/.test(ruleText)) {
+        technique = 'smt_string';
+        template = 'percent_decode_split';
+      } else if (/(?:ssrf|open[_-]?redirect|url[_-]?wildcard)/.test(ruleText)) {
+        technique = 'smt_string';
+        template = 'url_scheme_wildcard_bypass';
+      } else if (/(?:secret|credential|token[_-]?leak|hardcoded[_-]?key)/.test(ruleText)) {
+        technique = 'non_interference';
+        template = 'confidentiality_secret_leak';
+      } else if (/(?:sem[-_]?parity|sem[-_]?token|auth[_-]?bypass|missing[_-]?auth|idor|bola|privilege|prototype[_-]?pollution|deserializ)/.test(ruleText)) {
+        technique = 'non_interference';
+        template = 'integrity_trust_boundary';
+      } else if (/(?:command[_-]?injection|sql[_-]?injection|sqli|xss|code[_-]?injection|template[_-]?injection|eval)/.test(ruleText)) {
+        technique = 'dolev_yao';
+        template = 'parser_downstream_sink_reachability';
+      } else if (/(?:smuggl|crlf|http[_-]?split|header[_-]?injection)/.test(ruleText)) {
+        technique = 'diff_equivalence';
+        template = 'http_connection_ows_split';
       }
     }
   }
@@ -3300,6 +3468,146 @@ function mapCandidateToProofOracleSpec(cand) {
       for (const k of allowedKeys) {
         if (src[k] !== undefined && src[k] !== null && src[k] !== '') {
           params[k] = src[k];
+        }
+      }
+    }
+  }
+
+  // Grounded deterministic extraction from real finding metadata (taint flags, snippets, evidence)
+  // Strictly NEVER fabricates synthetic witness params when real source/taint facts are absent.
+  if (Object.keys(params).length === 0) {
+    const evObj = (cand.evidence && typeof cand.evidence === 'object' && !Array.isArray(cand.evidence)) ? cand.evidence : {};
+    const metaObj = (cand.metadata && typeof cand.metadata === 'object' && !Array.isArray(cand.metadata)) ? cand.metadata : {};
+    const detObj = (cand.details && typeof cand.details === 'object' && !Array.isArray(cand.details)) ? cand.details : {};
+    const readBoolFlag = (keys) => {
+      for (const src of [cand, evObj, metaObj, detObj]) {
+        for (const k of keys) {
+          if (typeof src[k] === 'boolean') return src[k];
+        }
+      }
+      return undefined;
+    };
+    const readTextField = (keys) => {
+      const parts = [];
+      for (const src of [cand, evObj, metaObj, detObj]) {
+        for (const k of keys) {
+          const val = src[k];
+          if (typeof val === 'string' && val.trim()) {
+            parts.push(val.trim());
+          } else if (Array.isArray(val) && val.length > 0) {
+            parts.push(val.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' -> '));
+          }
+        }
+      }
+      return parts.join('\n').trim();
+    };
+
+    const flagUntrusted = readBoolFlag(['has_untrusted_taint', 'has_untrusted_entry', 'has_untrusted_taint_reachability', 'untrusted_input']);
+    const flagReachesSink = readBoolFlag(['reaches_sink', 'sink_reachable']);
+    const flagSanitizer = readBoolFlag(['has_dominating_sanitizer', 'has_sanitizer']);
+    const flagAuthGuard = readBoolFlag(['has_dominating_auth_guard', 'has_auth_guard']);
+
+    const taintSourceText = readTextField(['taint_source', 'attacker_entry_point', 'entry_point']);
+    const sinkExprText = readTextField(['sink_expression', 'sink']);
+    const snippetText = readTextField(['source_snippet', 'taint_slice', 'code_snippet', 'snippet', 'taint_path']);
+    const narrativeText = readTextField(['message', 'description', 'summary']);
+    const evidenceText = typeof cand.evidence === 'string' ? cand.evidence.trim() : readTextField(['evidence_snippet', 'matched_text', 'code']);
+    const combinedCode = [taintSourceText, sinkExprText, snippetText, evidenceText].filter(Boolean).join('\n');
+    const combinedAll = [combinedCode, narrativeText].filter(Boolean).join('\n');
+
+    const hasGroundedFacts = (
+      flagUntrusted !== undefined ||
+      flagReachesSink !== undefined ||
+      flagSanitizer !== undefined ||
+      flagAuthGuard !== undefined ||
+      Boolean(taintSourceText || sinkExprText || snippetText || evidenceText || narrativeText) ||
+      Object.keys(evObj).length > 0
+    );
+
+    if (hasGroundedFacts) {
+      const explicitNoTaint = flagUntrusted === false;
+      const untrustedEvidenceRx = /(?:untrusted|tainted|user[_-]?(?:supplied|controlled|input)|attacker[_-]?(?:controlled|input)|external[_-]?input|req\.(?:query|params|body|headers|cookies|url|path)|request\.(?:args|form|json|data|headers|cookies|values|params|query|body|url|GET|POST)|process\.(?:argv|env)|os\.environ|sys\.argv|\bstdin\b|\btaint_path\b)/i;
+      const hasUntrustedTaint = !explicitNoTaint && (
+        flagUntrusted === true ||
+        Boolean(taintSourceText) ||
+        untrustedEvidenceRx.test(combinedAll)
+      );
+      const sinkEvidenceRx = /\b(?:exec|execSync|spawn|system|popen|eval|Function|innerHTML|outerHTML|document\.write|query|execute|fetch|axios|request|readFile|writeFile|open|subprocess|child_process|res\.redirect|res\.(?:send|json)|console\.log|logger\.)\b/i;
+      const hasCodeSinkEvidence = Boolean(sinkExprText) || sinkEvidenceRx.test(combinedCode) ||
+        /\b(?:flows?\s+(?:into|to)|reaches\s+sink|passed\s+to|executes?)\b/i.test(narrativeText);
+      const reachesSink = flagReachesSink === true || hasCodeSinkEvidence;
+      const explicitNoSink = flagReachesSink === false;
+      const hasSanitizer = flagSanitizer === true;
+      const hasAuthGuard = flagAuthGuard === true;
+
+      if (template === 'integrity_trust_boundary') {
+        if (explicitNoTaint || explicitNoSink) {
+          params.untrusted_influences_sink = false;
+          params.sanitizer_strips_privileged_keys = Boolean(hasSanitizer || hasAuthGuard);
+        } else if (hasUntrustedTaint && reachesSink) {
+          params.untrusted_influences_sink = true;
+          params.sanitizer_strips_privileged_keys = Boolean(hasSanitizer || hasAuthGuard);
+        } else if (hasUntrustedTaint && (hasSanitizer || hasAuthGuard)) {
+          params.untrusted_influences_sink = true;
+          params.sanitizer_strips_privileged_keys = true;
+        }
+      } else if (template === 'confidentiality_secret_leak') {
+        const mentionsOutputSink = reachesSink || /\b(?:log|logger|console\.|print|res\.(?:send|json)|response|stdout|stderr|serialize|write)\b/i.test(combinedCode);
+        if (explicitNoSink || explicitNoTaint || hasSanitizer || hasAuthGuard) {
+          params.secret_leaks_to_output = false;
+        } else if (hasUntrustedTaint && mentionsOutputSink) {
+          params.secret_leaks_to_output = true;
+        }
+      } else if (template === 'percent_decode_split') {
+        const hasPathDecodeCue = /decodeURI(?:Component)?|unquote|urldecode|percent[_-]?decode|normalize|resolve|join|\.\./i.test(combinedAll);
+        if (explicitNoTaint || explicitNoSink || (hasSanitizer && hasPathDecodeCue)) {
+          params.decodes_after_guard = false;
+          params.guard_blocks_percent = Boolean(hasSanitizer || /%2e|%2f|indexOf\(['"]%['"]\)|includes\(['"]%['"]\)/i.test(combinedCode));
+        } else if (hasUntrustedTaint && (reachesSink || hasPathDecodeCue)) {
+          const decodes = /decodeURI(?:Component)?|unquote|urldecode|percent[_-]?decode/i.test(combinedAll);
+          params.decodes_after_guard = Boolean(decodes || (!hasSanitizer && reachesSink));
+          params.guard_blocks_percent = Boolean(hasSanitizer || /%2e|%2f|indexOf\(['"]%['"]\)|includes\(['"]%['"]\)/i.test(combinedCode));
+        }
+      } else if (template === 'url_scheme_wildcard_bypass') {
+        const hasUrlCue = /\b(?:url|redirect|location|origin|protocol|scheme|fetch|axios|href|callback)\b/i.test(combinedAll);
+        if (hasUntrustedTaint && (reachesSink || hasUrlCue)) {
+          const checksHttp = Boolean(hasSanitizer || /\b(?:protocol\s*===?\s*['"]https?:|allowedSchemes|startsWith\(['"]https?:)/i.test(combinedCode));
+          params.checks_http_scheme = checksHttp;
+          const domMatch = combinedCode.match(/\*(\.[a-z0-9-]+(?:\.[a-z0-9-]+)+)/i);
+          if (domMatch && domMatch[1]) {
+            params.domain_suffix = domMatch[1].toLowerCase();
+          }
+        }
+      } else if (template === 'toctou_check_use_window') {
+        const hasRaceCue = /\b(?:existsSync|access|stat|lstat|open|fopen|symlink|readlink|O_NOFOLLOW|openat|realpath)\b/i.test(combinedCode);
+        if (explicitNoTaint || (hasSanitizer && hasRaceCue)) {
+          params.fd_pinned = true;
+        } else if (hasUntrustedTaint && (reachesSink || hasRaceCue)) {
+          params.fd_pinned = Boolean(hasSanitizer || /\b(?:O_NOFOLLOW|openat|fstat|fd_pinned|dirfd)\b/i.test(combinedCode));
+        }
+      } else if (template === 'http_connection_ows_split') {
+        const hasHttpCue = /\b(?:connection|transfer-encoding|content-length|header|split|crlf|\\r\\n|hop-by-hop)\b/i.test(combinedAll);
+        if (explicitNoTaint || (hasSanitizer && hasHttpCue)) {
+          params.uses_rfc9110_strip = true;
+        } else if (hasUntrustedTaint && (reachesSink || hasHttpCue)) {
+          params.uses_rfc9110_strip = Boolean(hasSanitizer || /\b(?:rfc9110|ows|trim|strip)\b/i.test(combinedCode));
+        }
+      } else if (template === 'parser_downstream_sink_reachability') {
+        if (explicitNoSink || explicitNoTaint) {
+          params.parser_preserves_ctl = !explicitNoTaint;
+          params.has_downstream_sink = !explicitNoSink;
+          params.downstream_sink_sanitizes_ctl = Boolean(hasSanitizer);
+          params.grants_capability_beyond_api_design = !(cand.grants_capability_beyond_api_design === false);
+          params.sink_crosses_trust_boundary = false;
+        } else if (hasUntrustedTaint && reachesSink) {
+          // Only emit when BOTH positive untrusted taint AND positive sink reachability/evidence exist.
+          // When sink reachability is unknown (flagReachesSink === undefined && no sink evidence), return null
+          // so unconfirmed findings are never coerced to has_downstream_sink=false (FORCE_REFUTED).
+          params.parser_preserves_ctl = true;
+          params.has_downstream_sink = true;
+          params.downstream_sink_sanitizes_ctl = Boolean(hasSanitizer);
+          params.grants_capability_beyond_api_design = !(cand.grants_capability_beyond_api_design === false);
+          params.sink_crosses_trust_boundary = true;
         }
       }
     }
@@ -3920,6 +4228,7 @@ class DirectorDaemon {
       hitl_pause_reason: null,
       pending_targets_queue: [],
       recently_audited_targets: [],
+      blocked_targets_cache: {},
       unread_notifications_count: 0,
       needs_action_reports_count: 0,
       needs_action_reports: [],
@@ -4003,10 +4312,94 @@ class DirectorDaemon {
     if (!Array.isArray(base.recently_audited_targets)) {
       base.recently_audited_targets = [];
     }
+    if (!base.blocked_targets_cache || typeof base.blocked_targets_cache !== 'object' || Array.isArray(base.blocked_targets_cache)) {
+      base.blocked_targets_cache = {};
+    }
     base.submission_allowed = false;
     base.auto_submit_forbidden = true;
     base.auto_accept_forbidden = true;
     return base;
+  }
+
+  _isBlockedTargetActive(basename, candPath = '', candProg = '', rfchuntRoot = '') {
+    const key = String(basename || '').trim().toLowerCase();
+    if (!key) return false;
+    if (!this.state.blocked_targets_cache || typeof this.state.blocked_targets_cache !== 'object') {
+      this.state.blocked_targets_cache = {};
+      return false;
+    }
+    const entry = this.state.blocked_targets_cache[key];
+    if (!entry || typeof entry !== 'object') return false;
+
+    const reasonStr = String(entry.reason || '');
+    const isTransientGitBlock = /(?:stale_checkout|blocked_stale_checkout|git_timeout|shallow_clone|pull_failed|dirty_working_tree|detached_head)/i.test(reasonStr);
+    const defaultTtlMs = isTransientGitBlock ? (6 * 60 * 60 * 1000) : (24 * 60 * 60 * 1000);
+    const ttlMs = (Number.isFinite(Number(entry.ttl_ms)) && Number(entry.ttl_ms) > 0)
+      ? Number(entry.ttl_ms)
+      : defaultTtlMs;
+    const blockedAtMs = Date.parse(String(entry.blocked_at || '')) || Number(entry.blocked_at_ms || 0) || 0;
+    if (!Number.isFinite(blockedAtMs) || blockedAtMs <= 0 || (Date.now() - blockedAtMs) >= ttlMs) {
+      delete this.state.blocked_targets_cache[key];
+      return false;
+    }
+
+    if (entry.head_sha && candPath) {
+      const curSha = _readGitHeadShaFast(candPath);
+      if (curSha && curSha !== String(entry.head_sha).toLowerCase()) {
+        delete this.state.blocked_targets_cache[key];
+        return false;
+      }
+    }
+
+    const effProg = String(entry.program || candProg || '').trim().toLowerCase();
+    if (entry.schema_sha256 && effProg && effProg !== 'generic' && rfchuntRoot) {
+      const schemaDisk = _readJsonFileSafe(path.join(rfchuntRoot, 'reports', 'program_schemas', `${effProg}.json`));
+      if (schemaDisk && schemaDisk.schema_sha256 && String(schemaDisk.schema_sha256) !== String(entry.schema_sha256)) {
+        delete this.state.blocked_targets_cache[key];
+        return false;
+      }
+    }
+    return true;
+  }
+
+  _recordBlockedTarget(basename, details = {}) {
+    const key = String(basename || '').trim().toLowerCase();
+    if (!key) return;
+    if (!this.state.blocked_targets_cache || typeof this.state.blocked_targets_cache !== 'object') {
+      this.state.blocked_targets_cache = {};
+    }
+    const reasonStr = String(details.reason || 'blocked');
+    const isTransientGitBlock = /(?:stale_checkout|blocked_stale_checkout|git_timeout|shallow_clone|pull_failed|dirty_working_tree|detached_head)/i.test(reasonStr);
+    const ttlMs = (Number.isFinite(Number(details.ttl_ms)) && Number(details.ttl_ms) > 0)
+      ? Number(details.ttl_ms)
+      : (isTransientGitBlock ? (6 * 60 * 60 * 1000) : (24 * 60 * 60 * 1000));
+    this.state.blocked_targets_cache[key] = {
+      reason: reasonStr,
+      blocked_at: new Date().toISOString(),
+      head_sha: String(details.head_sha || '').toLowerCase(),
+      schema_sha256: String(details.schema_sha256 || ''),
+      ttl_ms: ttlMs,
+      program: String(details.program || '').toLowerCase(),
+    };
+    const keys = Object.keys(this.state.blocked_targets_cache);
+    if (keys.length > 200) {
+      keys.sort((a, b) => {
+        const ta = Date.parse(String((this.state.blocked_targets_cache[a] && this.state.blocked_targets_cache[a].blocked_at) || '')) || 0;
+        const tb = Date.parse(String((this.state.blocked_targets_cache[b] && this.state.blocked_targets_cache[b].blocked_at) || '')) || 0;
+        return ta - tb;
+      });
+      for (let i = 0; i < keys.length - 200; i++) {
+        delete this.state.blocked_targets_cache[keys[i]];
+      }
+    }
+  }
+
+  _clearBlockedTarget(basename) {
+    const key = String(basename || '').trim().toLowerCase();
+    if (!key || !this.state.blocked_targets_cache || typeof this.state.blocked_targets_cache !== 'object') return;
+    if (Object.prototype.hasOwnProperty.call(this.state.blocked_targets_cache, key)) {
+      delete this.state.blocked_targets_cache[key];
+    }
   }
 
   _persistState(eventType = null, eventDetails = null) {
@@ -5491,7 +5884,49 @@ class DirectorDaemon {
           }
 
           let report = bridge.getRfcHuntProvisionReport(rfchuntRoot);
-          let needsAutoProv = !report.exists;
+          const _provSummaryHasErrors = (sumObj) => {
+            if (!sumObj || typeof sumObj !== 'object') return true;
+            if (sumObj.offline_or_test_skipped === true && !dryRun && process.env.RFCHUNT_OFFLINE !== '1') {
+              return true;
+            }
+            const toolsObj = (sumObj.tools && typeof sumObj.tools === 'object') ? sumObj.tools : {};
+            for (const tv of Object.values(toolsObj)) {
+              const txt = tv && typeof tv === 'object' ? `${tv.error || ''} ${tv.detail || ''}` : '';
+              if (/_ModuleLock|deadlock\s+detected/i.test(txt)) return true;
+            }
+            return false;
+          };
+          const provToolSum = (
+            provToolRes &&
+            !provToolRes.error &&
+            (
+              (provToolRes.summary && typeof provToolRes.summary === 'object' && provToolRes.summary) ||
+              (provToolRes.report && typeof provToolRes.report === 'object' && provToolRes.report) ||
+              (provToolRes.result && typeof provToolRes.result === 'object' && provToolRes.result) ||
+              provToolRes
+            )
+          ) || null;
+          const provToolHealthy = Boolean(
+            provToolSum &&
+            provToolSum.installed_count != null &&
+            provToolSum.total != null &&
+            !_provSummaryHasErrors(provToolSum)
+          );
+          const diskReportDegraded = !report.exists || _provSummaryHasErrors(report.summary);
+
+          if (provToolHealthy && diskReportDegraded) {
+            report = Object.assign({}, report, {
+              summary: Object.assign({}, report.summary || {}, provToolSum),
+            });
+            if (!dryRun && report.report_path && provToolSum.tools && typeof provToolSum.tools === 'object') {
+              try {
+                writeJsonAtomic(report.report_path, provToolSum);
+                report.exists = true;
+              } catch (_) {}
+            }
+          }
+
+          let needsAutoProv = !report.exists || (!provToolHealthy && _provSummaryHasErrors(report.summary));
           if (report.exists) {
             try {
               const st = fs.statSync(report.report_path);
@@ -5499,6 +5934,9 @@ class DirectorDaemon {
                 needsAutoProv = true;
               }
             } catch (_) {}
+          }
+          if (!dryRun && diskReportDegraded && provToolHealthy && !(provToolSum.tools && typeof provToolSum.tools === 'object')) {
+            needsAutoProv = true;
           }
 
           let autoProvNote = 'report_fresh';
@@ -6375,19 +6813,74 @@ class DirectorDaemon {
             const recentSnapshot = Array.isArray(this.state.recently_audited_targets)
               ? this.state.recently_audited_targets.map((x) => String(x || '').trim()).filter(Boolean)
               : [];
+            const activeBlockedForExclude = [];
+            if (this.state.blocked_targets_cache && typeof this.state.blocked_targets_cache === 'object') {
+              for (const bKey of Object.keys(this.state.blocked_targets_cache)) {
+                const candidatePath = path.join(reposCacheDir, bKey);
+                if (this._isBlockedTargetActive(bKey, candidatePath, '', rfchuntRoot)) {
+                  activeBlockedForExclude.push(bKey);
+                }
+              }
+            }
+            const replenishExcludeTargets = Array.from(new Set([...recentSnapshot, ...activeBlockedForExclude]));
+
+            const rankChainPromise = runRankChain();
 
             const runReplenishTask = async () => {
+              const rankVal = await rankChainPromise.catch(() => null);
+              const rawRankedRep = Array.isArray(rankVal && rankVal.rankRes && rankVal.rankRes.ranked_programs)
+                ? rankVal.rankRes.ranked_programs
+                : [];
+              const eligibleRankedRep = rawRankedRep.filter((p) => {
+                if (!p || p.roe_automated_prohibited === true || p.automated_prohibited === true) return false;
+                const pHandle = p.handle || p.program_handle || p.name || '';
+                if (isProgramTestingFreezeActive(pHandle, stage2EmailRules)) return false;
+                return true;
+              });
+              const paidPriorityPrograms = [];
+              const seenPri = new Set();
+              for (const p of eligibleRankedRep) {
+                const h = String((p && (p.handle || p.program_handle || p.name)) || '').trim().toLowerCase();
+                if (!h || seenPri.has(h)) continue;
+                const tier = classifyProgramBountyTier(h, eligibleRankedRep);
+                if (!includeVdp && tier === 'vdp') continue;
+                seenPri.add(h);
+                paidPriorityPrograms.push(h);
+                if (paidPriorityPrograms.length >= 20) break;
+              }
+              if (paidPriorityPrograms.length === 0 && !includeVdp) {
+                for (const h of PRIORITY_CASH_BBP_PROGRAMS) {
+                  if (!seenPri.has(h)) {
+                    seenPri.add(h);
+                    paidPriorityPrograms.push(h);
+                  }
+                }
+              }
+
               const huntOutDir = path.join(rfchuntRoot, 'out', 'autonomous_hunt');
-              const repArgs = { out_dir: huntOutDir, max_replenish: 2, dry_run: dryRun };
-              if (recentSnapshot.length > 0) {
-                repArgs.exclude_targets = recentSnapshot;
+              const repArgs = {
+                out_dir: huntOutDir,
+                max_replenish: 2,
+                dry_run: dryRun,
+                include_vdp: includeVdp,
+                reports_dir: path.join(rfchuntRoot, 'reports'),
+              };
+              if (paidPriorityPrograms.length > 0) {
+                repArgs.priority_programs = paidPriorityPrograms;
+              }
+              if (replenishExcludeTargets.length > 0) {
+                repArgs.exclude_targets = replenishExcludeTargets;
               }
               if (liveSignalScore != null) {
                 repArgs.signal_score = liveSignalScore;
               } else if (!liveSignalDropped && !includeVdp) {
                 repArgs.signal_score = 1.0;
               }
-              this._logVerbose('program_rank', '▶ Running replenish_hunt_queue (max_replenish=2)...', cycleOptions);
+              this._logVerbose(
+                'program_rank',
+                `▶ Running replenish_hunt_queue (max_replenish=2, include_vdp=${includeVdp}, priority=${paidPriorityPrograms.slice(0, 5).join(',') || 'default'})...`,
+                cycleOptions
+              );
               const replenishRes = await bridge.invokeRfcHuntMcpToolAsync(
                 'rfchunt',
                 'replenish_hunt_queue',
@@ -6448,7 +6941,7 @@ class DirectorDaemon {
             };
 
             const [rankSettled, quantSettled, sigRecSettled, repSettled, freshSettled] = await Promise.allSettled([
-              runRankChain(),
+              rankChainPromise,
               runQuantTask(),
               runSigRecTask(),
               runReplenishTask(),
@@ -6537,24 +7030,50 @@ class DirectorDaemon {
               bbpCount = candidatePool.filter((c) => c.bountyTier === 'bbp').length;
 
               const recentLowSet = new Set(recentSnapshot.map((x) => x.toLowerCase()));
-              let preferredPool = candidatePool;
+              const unblockedPool = candidatePool.filter(
+                (c) => !this._isBlockedTargetActive(c.basename, c.targetPath, c.inferredProgram, rfchuntRoot)
+              );
+              const blockedSkippedCount = candidatePool.length - unblockedPool.length;
+              if (blockedSkippedCount > 0) {
+                this._logVerbose(
+                  'program_rank',
+                  `[program_rank] Skipped ${blockedSkippedCount} actively blocked cached repo(s) via blocked_targets_cache`,
+                  cycleOptions
+                );
+              }
+              let activePool = unblockedPool;
+              let allPoolBlockedFallback = false;
+              if (activePool.length === 0 && candidatePool.length > 0) {
+                // Only if every single cached repo is actively blocked, retry oldest-blocked first rather than falling back to workspaceRoot
+                allPoolBlockedFallback = true;
+                activePool = candidatePool.slice().sort((a, b) => {
+                  const ea = this.state.blocked_targets_cache && this.state.blocked_targets_cache[a.basename.toLowerCase()];
+                  const eb = this.state.blocked_targets_cache && this.state.blocked_targets_cache[b.basename.toLowerCase()];
+                  const ta = Date.parse(String((ea && ea.blocked_at) || '')) || 0;
+                  const tb = Date.parse(String((eb && eb.blocked_at) || '')) || 0;
+                  return ta - tb;
+                });
+              }
+
+              let preferredPool = activePool;
+              if (!allPoolBlockedFallback) {
               const explicitProgramMatches = activeProgram !== 'generic'
-                ? candidatePool.filter((c) => c.inferredProgram && c.inferredProgram.toLowerCase() === activeProgram.toLowerCase())
+                ? activePool.filter((c) => c.inferredProgram && c.inferredProgram.toLowerCase() === activeProgram.toLowerCase())
                 : [];
               const explicitVdpRequested =
                 activeProgram !== 'generic' && classifyProgramBountyTier(activeProgram, ranked) === 'vdp';
               if (explicitProgramMatches.length > 0) {
                 preferredPool = rankTargetCandidatesCashFirst(explicitProgramMatches, ranked, { freshHandles, freshRepoSlugs });
-              } else if (candidatePool.length > 0 && !includeVdp && !explicitVdpRequested) {
-                const bbpOnly = candidatePool.filter((c) => c.bountyTier === 'bbp');
+              } else if (activePool.length > 0 && !includeVdp && !explicitVdpRequested) {
+                const bbpOnly = activePool.filter((c) => c.bountyTier === 'bbp');
                 const unauditedBbp = bbpOnly.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
                 if (unauditedBbp.length > 0) {
                   preferredPool = rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs });
                 } else if (bbpOnly.length > 0) {
-                  const unauditedNonVdp = candidatePool.filter(
+                  const unauditedNonVdp = activePool.filter(
                     (c) => c.bountyTier !== 'vdp' && c.bountyTier !== 'bbp' && !recentLowSet.has(c.basename.toLowerCase())
                   );
-                  const unauditedAll = candidatePool.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
+                  const unauditedAll = activePool.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
                   if (unauditedNonVdp.length > 0) {
                     preferredPool = rankTargetCandidatesCashFirst(unauditedNonVdp, ranked, { freshHandles, freshRepoSlugs })
                       .concat(rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs }));
@@ -6565,37 +7084,73 @@ class DirectorDaemon {
                     preferredPool = rankTargetCandidatesCashFirst(bbpOnly, ranked, { freshHandles, freshRepoSlugs });
                   }
                 } else {
-                  const nonVdp = candidatePool.filter((c) => c.bountyTier !== 'vdp');
-                  const baseNonVdp = nonVdp.length > 0 ? nonVdp : candidatePool;
+                  const nonVdp = activePool.filter((c) => c.bountyTier !== 'vdp');
+                  const baseNonVdp = nonVdp.length > 0 ? nonVdp : activePool;
                   preferredPool = rankTargetCandidatesCashFirst(baseNonVdp, ranked, { freshHandles, freshRepoSlugs });
                 }
-              } else if (candidatePool.length > 0) {
-                preferredPool = rankTargetCandidatesCashFirst(candidatePool, ranked, {
+              } else if (activePool.length > 0) {
+                preferredPool = rankTargetCandidatesCashFirst(activePool, ranked, {
                   freshHandles,
                   freshRepoSlugs,
                   includeVdp: Boolean(includeVdp || explicitVdpRequested),
                 });
               }
+              }
 
-              const unauditedCands = preferredPool.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
-              const auditedCands = preferredPool.filter((c) => recentLowSet.has(c.basename.toLowerCase()));
-              const lastLow = recentSnapshot.length > 0 ? recentSnapshot[recentSnapshot.length - 1].toLowerCase() : '';
-              const recencyRank = (bnLow) => {
-                const idx = recentSnapshot.findIndex((r) => r.toLowerCase() === bnLow);
-                return idx === -1 ? -1 : idx;
+              const interleaveByProgram = (list) => {
+                if (!Array.isArray(list) || list.length <= 2) return Array.isArray(list) ? list.slice() : [];
+                const byProgram = new Map();
+                for (const cand of list) {
+                  const progKey = String(
+                    (cand && (cand.inferredProgram || cand.programHint)) ||
+                    (cand && cand.basename && cand.basename.includes('__') ? cand.basename.split('__')[0] : '') ||
+                    'unknown'
+                  ).trim().toLowerCase();
+                  if (!byProgram.has(progKey)) byProgram.set(progKey, []);
+                  byProgram.get(progKey).push(cand);
+                }
+                const out = [];
+                const queues = Array.from(byProgram.values());
+                let progressed = true;
+                while (progressed) {
+                  progressed = false;
+                  for (const q of queues) {
+                    if (q.length > 0) {
+                      out.push(q.shift());
+                      progressed = true;
+                    }
+                  }
+                }
+                return out;
               };
-              auditedCands.sort((a, b) => recencyRank(a.basename.toLowerCase()) - recencyRank(b.basename.toLowerCase()));
-              if (preferredPool.length > 1 && unauditedCands.length === 0 && auditedCands.length > 1 && auditedCands[0].basename.toLowerCase() === lastLow) {
-                auditedCands.push(auditedCands.shift());
-              }
+
               let orderedCands;
-              if (!includeVdp && !explicitVdpRequested) {
-                const sortNonVdpFirst = (arr) => arr.filter((c) => c.bountyTier !== 'vdp').concat(arr.filter((c) => c.bountyTier === 'vdp'));
-                orderedCands = sortNonVdpFirst(unauditedCands).concat(sortNonVdpFirst(auditedCands));
+              if (allPoolBlockedFallback) {
+                orderedCands = preferredPool.slice();
               } else {
-                orderedCands = unauditedCands.concat(auditedCands);
+                const unauditedCands = preferredPool.filter((c) => !recentLowSet.has(c.basename.toLowerCase()));
+                const auditedCands = preferredPool.filter((c) => recentLowSet.has(c.basename.toLowerCase()));
+                const lastLow = recentSnapshot.length > 0 ? recentSnapshot[recentSnapshot.length - 1].toLowerCase() : '';
+                const recencyRank = (bnLow) => {
+                  const idx = recentSnapshot.findIndex((r) => r.toLowerCase() === bnLow);
+                  return idx === -1 ? -1 : idx;
+                };
+                auditedCands.sort((a, b) => recencyRank(a.basename.toLowerCase()) - recencyRank(b.basename.toLowerCase()));
+                if (preferredPool.length > 1 && unauditedCands.length === 0 && auditedCands.length > 1 && auditedCands[0].basename.toLowerCase() === lastLow) {
+                  auditedCands.push(auditedCands.shift());
+                }
+                const explicitVdpRequested =
+                  activeProgram !== 'generic' && classifyProgramBountyTier(activeProgram, ranked) === 'vdp';
+                if (!includeVdp && !explicitVdpRequested) {
+                  const sortNonVdpFirstDiversified = (arr) =>
+                    interleaveByProgram(arr.filter((c) => c.bountyTier !== 'vdp'))
+                      .concat(interleaveByProgram(arr.filter((c) => c.bountyTier === 'vdp')));
+                  orderedCands = sortNonVdpFirstDiversified(unauditedCands).concat(sortNonVdpFirstDiversified(auditedCands));
+                } else {
+                  orderedCands = interleaveByProgram(unauditedCands).concat(interleaveByProgram(auditedCands));
+                }
               }
-              candidatesToTry = orderedCands.slice(0, 6);
+              candidatesToTry = orderedCands.slice(0, 8);
             }
 
             const hasSchemaEngine = fs.existsSync(path.join(rfchuntRoot, 'engine', 'program_scope_schema.py'))
@@ -6662,41 +7217,60 @@ class DirectorDaemon {
                   handlesToBuild,
                   async (entry) => {
                     const meta = entry.meta && typeof entry.meta === 'object' ? entry.meta : {};
-                    const extUrls = [];
-                    const pushExt = (u) => {
+                    const explicitExtUrls = [];
+                    const pushExplicitExt = (u) => {
                       const s = String(u || '').trim();
                       if (!s || !/^https:\/\//i.test(s)) return;
-                      if (!/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !extUrls.includes(s)) {
-                        extUrls.push(s);
+                      if (!/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !explicitExtUrls.includes(s)) {
+                        explicitExtUrls.push(s);
                       }
                     };
-                    if (Array.isArray(cycleOptions.externalPolicyUrls)) cycleOptions.externalPolicyUrls.forEach(pushExt);
-                    if (Array.isArray(meta.external_policy_urls)) meta.external_policy_urls.forEach(pushExt);
+                    if (Array.isArray(cycleOptions.externalPolicyUrls)) cycleOptions.externalPolicyUrls.forEach(pushExplicitExt);
+                    if (Array.isArray(meta.external_policy_urls)) meta.external_policy_urls.forEach(pushExplicitExt);
                     const pTxt = String(meta.policy_text || meta.policy || '');
+                    const proseExtUrls = [];
                     (pTxt.match(/https:\/\/[^\s"'<>)\]]+/gi) || [])
                       .filter((u) => /(?:bounty|criteria|ineligible|scope|policy|rules|security)/i.test(u))
                       .slice(0, 5)
-                      .forEach(pushExt);
-                    try {
-                      const res = await bridge.buildOrLoadProgramScopeSchemaAsync({
-                        programHandle: entry.handle,
-                        programName: meta.name || '',
-                        policyScopesUrl: `https://hackerone.com/${encodeURIComponent(entry.handle.toLowerCase())}/policy_scopes`,
-                        externalPolicyUrls: extUrls,
-                        structuredScopes: Array.isArray(meta.structured_scopes) ? meta.structured_scopes : undefined,
-                        scopeExclusions: Array.isArray(meta.scope_exclusions) ? meta.scope_exclusions : undefined,
-                        policyText: pTxt,
-                        programMeta: Object.keys(meta).length > 0 ? meta : undefined,
-                        discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
-                        reportsDir: path.join(rfchuntRoot, 'reports'),
-                        allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
-                        dryRun,
-                        persist: !dryRun,
-                        rfchuntRoot,
-                        pythonExecutable: pythonExe,
-                        bridgeCliPath: cycleOptions.bridgeCliPath,
-                        invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                      .forEach((u) => {
+                        const s = String(u || '').trim();
+                        if (s && /^https:\/\//i.test(s) && !/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !explicitExtUrls.includes(s) && !proseExtUrls.includes(s)) {
+                          proseExtUrls.push(s);
+                        }
                       });
+                    const extUrls = [...explicitExtUrls, ...proseExtUrls];
+                    const schemaBuildPayload = (urlsToUse) => ({
+                      programHandle: entry.handle,
+                      programName: meta.name || '',
+                      policyScopesUrl: `https://hackerone.com/${encodeURIComponent(entry.handle.toLowerCase())}/policy_scopes`,
+                      externalPolicyUrls: urlsToUse,
+                      structuredScopes: Array.isArray(meta.structured_scopes) ? meta.structured_scopes : undefined,
+                      scopeExclusions: Array.isArray(meta.scope_exclusions) ? meta.scope_exclusions : undefined,
+                      policyText: pTxt,
+                      programMeta: Object.keys(meta).length > 0 ? meta : undefined,
+                      discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
+                      reportsDir: path.join(rfchuntRoot, 'reports'),
+                      allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
+                      dryRun,
+                      persist: !dryRun,
+                      rfchuntRoot,
+                      pythonExecutable: pythonExe,
+                      bridgeCliPath: cycleOptions.bridgeCliPath,
+                      invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                    });
+                    try {
+                      let res;
+                      try {
+                        res = await bridge.buildOrLoadProgramScopeSchemaAsync(schemaBuildPayload(extUrls));
+                      } catch (firstSchemaErr) {
+                        const errMsg = (firstSchemaErr && firstSchemaErr.message) ? firstSchemaErr.message : String(firstSchemaErr);
+                        if (proseExtUrls.length > 0 && /(?:Blocked external_url|DNS resolution failed|ssrf_blocked)/i.test(errMsg)) {
+                          this.logRouter.warn('director', 'program_rank', `Skipping unresolvable prose-extracted externalPolicyUrls for ${entry.handle}: ${errMsg}`);
+                          res = await bridge.buildOrLoadProgramScopeSchemaAsync(schemaBuildPayload(explicitExtUrls));
+                        } else {
+                          throw firstSchemaErr;
+                        }
+                      }
                       const schemaObj = (res && res.schema && typeof res.schema === 'object') ? res.schema : null;
                       const tc = (schemaObj && schemaObj.testing_constraints && typeof schemaObj.testing_constraints === 'object')
                         ? schemaObj.testing_constraints
@@ -6753,11 +7327,51 @@ class DirectorDaemon {
 
             const evaluateCandidateTarget = async (candTarget, candProgInit, candBountyTier, isManagedCacheRepo) => {
               let candProg = candProgInit || 'generic';
-              if (candProg === 'generic' && ranked.length > 0) {
+              if (!isManagedCacheRepo && candProg === 'generic' && ranked.length > 0) {
                 const topHandle = ranked[0].handle || ranked[0].program_handle || ranked[0].name;
                 if (topHandle && /^[A-Za-z0-9_-]{1,64}$/.test(String(topHandle))) {
                   candProg = String(topHandle);
                 }
+              }
+              if (isManagedCacheRepo && (!candProg || candProg.toLowerCase() === 'generic')) {
+                return {
+                  candTarget,
+                  candProg: 'generic',
+                  candProgMeta: {
+                    handle: 'generic',
+                    ai_in_scope: false,
+                    structured_scopes: [],
+                    policy_text: '',
+                    scope_exclusions: [],
+                    gateway_vpn_required: false,
+                    latest_policy_version_at: '',
+                  },
+                  candBountyTier: candBountyTier || 'unknown',
+                  h1ProgInfo: null,
+                  h1ScopeExcl: null,
+                  h1PolicyVers: null,
+                  h1Hacktivity: null,
+                  candScopeExclusions: [],
+                  gwReq: false,
+                  hasReqFields: false,
+                  exclCount: 0,
+                  latestPolicyAt: null,
+                  hackSamples: [],
+                  candFreshnessCheck: null,
+                  candSynced: true,
+                  candFreshnessLeanGate: null,
+                  candSchemaParsed: false,
+                  candSchemaSha256: '',
+                  candSchemaPath: null,
+                  candViolatesRule: true,
+                  candBlockedReason: 'blocked_unmatched_scope_asset:unmapped_managed_cache_repo',
+                  candSchemaResult: null,
+                  candTargetCheck: {
+                    allowed: false,
+                    status: 'blocked_unmatched_scope_asset',
+                    violated_rules: ['unmapped_managed_cache_repo'],
+                  },
+                };
               }
               const matchedMeta = ranked.find(
                 (p) => String((p && (p.handle || p.program_handle || p.name)) || '').trim().toLowerCase() === candProg.toLowerCase()
@@ -6908,7 +7522,7 @@ class DirectorDaemon {
               const isTargetHttpUrl = /^https?:\/\//i.test(String(candTarget || ''));
               const candFreshnessCheck = await verifyTargetFreshnessAndLatestUpstream(candTarget, {
                 dryRun,
-                gitTimeoutMs: Number(cycleOptions.gitTimeoutMs || 30000),
+                gitTimeoutMs: Number(cycleOptions.gitTimeoutMs || (isManagedCacheRepo ? 120000 : 30000)),
                 httpTimeoutMs: Number(cycleOptions.httpTimeoutMs || 5000),
                 liveFreshnessProbeHook: cycleOptions.liveFreshnessProbeHook,
                 autoUnshallow: isManagedCacheRepo,
@@ -6961,18 +7575,25 @@ class DirectorDaemon {
               let candTargetCheck = null;
 
               if (canBuildSchema && (candProg !== 'generic' || cycleOptions.requireProgramScopeSchema)) {
-                const extCriteriaUrls = [];
-                const addExtUrl = (u) => {
+                const explicitExtUrls = [];
+                const addExplicitExtUrl = (u) => {
                   const s = String(u || '').trim();
                   if (!s || !/^https:\/\//i.test(s)) return;
-                  if (!/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !extCriteriaUrls.includes(s)) {
-                    extCriteriaUrls.push(s);
+                  if (!/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !explicitExtUrls.includes(s)) {
+                    explicitExtUrls.push(s);
                   }
                 };
-                if (Array.isArray(cycleOptions.externalPolicyUrls)) cycleOptions.externalPolicyUrls.forEach(addExtUrl);
-                if (Array.isArray(candProgMeta.external_policy_urls)) candProgMeta.external_policy_urls.forEach(addExtUrl);
+                if (Array.isArray(cycleOptions.externalPolicyUrls)) cycleOptions.externalPolicyUrls.forEach(addExplicitExtUrl);
+                if (Array.isArray(candProgMeta.external_policy_urls)) candProgMeta.external_policy_urls.forEach(addExplicitExtUrl);
                 const textUrls = String(candProgMeta.policy_text || '').match(/https:\/\/[^\s"'<>)\]]+/gi) || [];
-                textUrls.filter((u) => /(?:bounty|criteria|ineligible|scope|policy|rules|security)/i.test(u)).slice(0, 5).forEach(addExtUrl);
+                const proseExtUrls = [];
+                textUrls.filter((u) => /(?:bounty|criteria|ineligible|scope|policy|rules|security)/i.test(u)).slice(0, 5).forEach((u) => {
+                  const s = String(u || '').trim();
+                  if (s && /^https:\/\//i.test(s) && !/^https:\/\/(?:www\.)?hackerone\.com\//i.test(s) && !explicitExtUrls.includes(s) && !proseExtUrls.includes(s)) {
+                    proseExtUrls.push(s);
+                  }
+                });
+                const extCriteriaUrls = [...explicitExtUrls, ...proseExtUrls];
 
                 const preBuilt = preBuiltSchemas.get(candProg.toLowerCase());
                 const pbSchema = (preBuilt && preBuilt.schema && typeof preBuilt.schema === 'object') ? preBuilt.schema : null;
@@ -7004,26 +7625,38 @@ class DirectorDaemon {
                     candBlockedReason = preBuilt.blockReason || 'program_schema_blocked:automated_scanning_prohibited';
                   }
                 } else {
+                  const candSchemaPayload = (urlsToUse) => ({
+                    programHandle: candProg,
+                    programName: candProgMeta.name || '',
+                    policyScopesUrl: `https://hackerone.com/${encodeURIComponent(candProg.toLowerCase())}/policy_scopes`,
+                    externalPolicyUrls: urlsToUse,
+                    structuredScopes: candProgMeta.structured_scopes,
+                    scopeExclusions: candScopeExclusions,
+                    policyText: candProgMeta.policy_text,
+                    programMeta: candProgMeta,
+                    discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
+                    reportsDir: path.join(rfchuntRoot, 'reports'),
+                    allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
+                    dryRun,
+                    persist: !dryRun,
+                    rfchuntRoot,
+                    pythonExecutable: pythonExe,
+                    bridgeCliPath: cycleOptions.bridgeCliPath,
+                    invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
+                  });
                   try {
-                    candSchemaResult = await bridge.buildOrLoadProgramScopeSchemaAsync({
-                      programHandle: candProg,
-                      programName: candProgMeta.name || '',
-                      policyScopesUrl: `https://hackerone.com/${encodeURIComponent(candProg.toLowerCase())}/policy_scopes`,
-                      externalPolicyUrls: extCriteriaUrls,
-                      structuredScopes: candProgMeta.structured_scopes,
-                      scopeExclusions: candScopeExclusions,
-                      policyText: candProgMeta.policy_text,
-                      programMeta: candProgMeta,
-                      discoveredEmailRules: stage2EmailRules && stage2EmailRules.raw ? stage2EmailRules.raw : undefined,
-                      reportsDir: path.join(rfchuntRoot, 'reports'),
-                      allowNetwork: !dryRun && process.env.RFCHUNT_OFFLINE !== '1' && cycleOptions.allowNetwork !== false,
-                      dryRun,
-                      persist: !dryRun,
-                      rfchuntRoot,
-                      pythonExecutable: pythonExe,
-                      bridgeCliPath: cycleOptions.bridgeCliPath,
-                      invokeBridgeCliOverride: cycleOptions.invokeBridgeCliOverride,
-                    });
+                    try {
+                      candSchemaResult = await bridge.buildOrLoadProgramScopeSchemaAsync(candSchemaPayload(extCriteriaUrls));
+                    } catch (firstCandSchemaErr) {
+                      const errMsg = (firstCandSchemaErr && firstCandSchemaErr.message) ? firstCandSchemaErr.message : String(firstCandSchemaErr);
+                      if (proseExtUrls.length > 0 && /(?:Blocked external_url|DNS resolution failed|ssrf_blocked)/i.test(errMsg)) {
+                        this.logRouter.warn('director', 'program_rank', `Skipping unresolvable prose-extracted externalPolicyUrls for ${candProg}: ${errMsg}`);
+                        this._logVerbose('program_rank', `⚠️ Skipping unresolvable prose URL(s) in ${candProg} policy_text and retrying schema build...`, cycleOptions);
+                        candSchemaResult = await bridge.buildOrLoadProgramScopeSchemaAsync(candSchemaPayload(explicitExtUrls));
+                      } else {
+                        throw firstCandSchemaErr;
+                      }
+                    }
                     candSchemaParsed = Boolean(candSchemaResult && candSchemaResult.schema);
                     candSchemaSha256 = (candSchemaResult && candSchemaResult.schema_sha256) || '';
                     candSchemaPath = (candSchemaResult && candSchemaResult.schema_path) || null;
@@ -7141,6 +7774,13 @@ class DirectorDaemon {
                 }
                 const preBuiltCand = preBuiltSchemas.get(candProg.toLowerCase());
                 if (preBuiltCand && preBuiltCand.blockedByRules && !dryRun) {
+                  const pbReason = preBuiltCand.blockReason || 'program_schema_blocked:automated_scanning_prohibited';
+                  this._recordBlockedTarget(cand.basename, {
+                    reason: pbReason,
+                    head_sha: _readGitHeadShaFast(cand.targetPath),
+                    schema_sha256: (preBuiltCand.result && preBuiltCand.result.schema_sha256) || '',
+                    program: candProg,
+                  });
                   this._logVerbose(
                     'program_rank',
                     `[program_rank] ⏭️ Candidate ${cand.basename} (program=${candProg}) excluded by pre-hunt ProgramScopeSchema rule (${preBuiltCand.blockReason}); trying next candidate...`,
@@ -7186,6 +7826,15 @@ class DirectorDaemon {
                   winningEval = ev;
                   break;
                 }
+                if (!dryRun) {
+                  const evHeadSha = (ev.candFreshnessCheck && ev.candFreshnessCheck.head_sha) || _readGitHeadShaFast(cand.targetPath);
+                  this._recordBlockedTarget(cand.basename, {
+                    reason: ev.candBlockedReason,
+                    head_sha: evHeadSha,
+                    schema_sha256: ev.candSchemaSha256 || '',
+                    program: ev.candProg || candProg,
+                  });
+                }
                 this._logVerbose(
                   'program_rank',
                   `[program_rank] ⏭️ Candidate ${cand.basename} (program=${ev.candProg}) blocked (${ev.candBlockedReason}); trying next candidate...`,
@@ -7207,15 +7856,28 @@ class DirectorDaemon {
 
             const finalEval = winningEval || primaryEval;
             if (winningEval && chosenCand) {
+              this._clearBlockedTarget(chosenCand.basename);
               const updatedRecent = recentSnapshot.filter((x) => x.toLowerCase() !== chosenCand.basename.toLowerCase());
               updatedRecent.push(chosenCand.basename);
               this.state.recently_audited_targets = updatedRecent.slice(-12);
+            } else if (!dryRun && !explicitTarget && finalEval && finalEval.candBlockedReason && finalEval.candBasename) {
+              const fHeadSha = (finalEval.candFreshnessCheck && finalEval.candFreshnessCheck.head_sha) || _readGitHeadShaFast(finalEval.candTarget);
+              this._recordBlockedTarget(finalEval.candBasename, {
+                reason: finalEval.candBlockedReason,
+                head_sha: fHeadSha,
+                schema_sha256: finalEval.candSchemaSha256 || '',
+                program: finalEval.candProg || '',
+              });
             }
 
             activeTarget = finalEval.candTarget;
             targetSource = finalEval.candSource || targetSource;
             activeProgram = finalEval.candProg;
             activeProgramMeta = finalEval.candProgMeta;
+            stage4SchemaResult = finalEval.candSchemaResult;
+            if (stage4SchemaResult && stage4SchemaResult.schema && typeof stage4SchemaResult.schema === 'object') {
+              activeProgramMeta.program_schema = stage4SchemaResult.schema;
+            }
             const resolvedTestingConstraints = (
               (activeProgramMeta && activeProgramMeta.testing_constraints) ||
               (finalEval.candSchemaResult && finalEval.candSchemaResult.schema && finalEval.candSchemaResult.schema.testing_constraints) ||
@@ -7351,12 +8013,21 @@ class DirectorDaemon {
               freeRamGb: os.freemem() / (1024 ** 3),
               cpuBusyPct: oodaAdaptive.cpuBusyPct,
             });
+            const resolvedProgramSchemaS5 = (stage4SchemaResult && stage4SchemaResult.schema && typeof stage4SchemaResult.schema === 'object')
+              ? stage4SchemaResult.schema
+              : ((activeProgramMeta && activeProgramMeta.program_schema && typeof activeProgramMeta.program_schema === 'object')
+                ? activeProgramMeta.program_schema
+                : null);
             const oodaArgs = {
               target: activeTarget,
               program: activeProgram,
               cpu_workers: cpuWorkers,
               trigger_browser: false,
+              scan_profile: 'hackerone',
             };
+            if (resolvedProgramSchemaS5) {
+              oodaArgs.program_schema = resolvedProgramSchemaS5;
+            }
             if (liveSignalScore != null) oodaArgs.signal_score = liveSignalScore;
             this._logVerbose(
               'fast_ooda',
@@ -7663,6 +8334,24 @@ class DirectorDaemon {
             const stage6ConcurrencyFn = (bridge && typeof bridge.computeAdaptiveConcurrency === 'function')
               ? bridge.computeAdaptiveConcurrency
               : computeAdaptiveConcurrency;
+            let stage6RollingCpuPrev = _sampleCpuTotals();
+            let stage6RollingCpuBusyPct = Number(adaptiveInfo.cpuBusyPct || 0);
+            let stage6RollingCpuSampleAt = Date.now();
+            const getStage6RollingCpuBusyPct = () => {
+              const now = Date.now();
+              if ((now - stage6RollingCpuSampleAt) >= 500) {
+                const cur = _sampleCpuTotals();
+                const dIdle = Math.max(0, cur.idle - stage6RollingCpuPrev.idle);
+                const dTotal = Math.max(0, cur.total - stage6RollingCpuPrev.total);
+                if (dTotal > 0) {
+                  const instantPct = Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100)));
+                  stage6RollingCpuBusyPct = Math.round((stage6RollingCpuBusyPct * 0.4) + (instantPct * 0.6));
+                  stage6RollingCpuPrev = cur;
+                  stage6RollingCpuSampleAt = now;
+                }
+              }
+              return stage6RollingCpuBusyPct;
+            };
             const getLiveStage6Concurrent = () => (
               (cycleOptions.maxStage6Concurrency !== undefined && cycleOptions.maxStage6Concurrency !== null)
                 ? Math.max(1, Math.floor(Number(cycleOptions.maxStage6Concurrency) || 1))
@@ -7671,7 +8360,7 @@ class DirectorDaemon {
                     maxWorkers: 12,
                     ramPerWorkerGb: 0.5,
                     freeRamGb: os.freemem() / (1024 ** 3),
-                    cpuBusyPct: adaptiveInfo.cpuBusyPct,
+                    cpuBusyPct: getStage6RollingCpuBusyPct(),
                   })
             );
             const maxStage6Concurrent = getLiveStage6Concurrent();
@@ -8477,6 +9166,9 @@ class DirectorDaemon {
             signal_shield_suppressed_count: 0,
             signal_shield_suppressed_fp: 0,
             formal_handoff_promoted: 0,
+            blocked_working_as_designed_count: 0,
+            blocked_unawaited_coroutine_poc_count: 0,
+            blocked_non_executable_poc_transcript_count: 0,
           };
           let synthResult = null;
           let qaResult = null;
@@ -8556,9 +9248,37 @@ class DirectorDaemon {
             const poePart = (res.poe_escalation && typeof res.poe_escalation === 'object')
               ? `, poe_escalation=${res.poe_escalation.status || 'n/a'}(eval=${res.poe_escalation.evaluated_count ?? 0},rt=${res.poe_escalation.promoted_runtime_count ?? 0},fp=${res.poe_escalation.refuted_fp_count ?? 0})`
               : '';
+            const countReason = (fieldNames, reasonRx) => {
+              for (const fn of fieldNames) {
+                const v = res[fn];
+                if (Array.isArray(v)) return v.length;
+                if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.floor(v));
+              }
+              if (Array.isArray(res.rejected_reasons)) {
+                return res.rejected_reasons.filter((r) => reasonRx.test(typeof r === 'string' ? r : JSON.stringify(r || ''))).length;
+              }
+              return 0;
+            };
+            const wadCnt = countReason(
+              ['blocked_working_as_designed_no_trust_boundary', 'blocked_working_as_designed_count'],
+              /blocked_working_as_designed_no_trust_boundary/i
+            );
+            const coroutCnt = countReason(
+              ['blocked_unawaited_coroutine_poc', 'blocked_unawaited_coroutine_poc_count'],
+              /blocked_unawaited_coroutine_poc/i
+            );
+            const nonExecCnt = countReason(
+              ['blocked_non_executable_poc_transcript', 'blocked_non_executable_poc_transcript_count'],
+              /blocked_non_executable_poc_transcript/i
+            );
+            const r56Parts = [];
+            if (wadCnt > 0) r56Parts.push(`blocked_working_as_designed_no_trust_boundary=${wadCnt}`);
+            if (coroutCnt > 0) r56Parts.push(`blocked_unawaited_coroutine_poc=${coroutCnt}`);
+            if (nonExecCnt > 0) r56Parts.push(`blocked_non_executable_poc_transcript=${nonExecCnt}`);
+            const r56Suffix = r56Parts.length > 0 ? `, ${r56Parts.join(', ')}` : '';
             this._logVerbose(
               'qa_and_handoff',
-              `Synthesizer summary: input=${res.total_input_findings ?? candidates.length}, triaged=${triagedCnt}, noise_filtered=${noiseCnt}, qa_passed=${qaCnt}, staged=${stgCnt}, poc_zips=${zipCnt}${poePart}${res.error ? `, warn=${res.error}` : ''}`,
+              `Synthesizer summary: input=${res.total_input_findings ?? candidates.length}, triaged=${triagedCnt}, noise_filtered=${noiseCnt}, qa_passed=${qaCnt}, staged=${stgCnt}, poc_zips=${zipCnt}${poePart}${r56Suffix}${res.error ? `, warn=${res.error}` : ''}`,
               cycleOptions
             );
             for (const d of draftsArr) {
@@ -8641,6 +9361,16 @@ class DirectorDaemon {
           } else {
             autoPostDrafts = true;
           }
+
+          let staleInvalidPortalDraftsCount = 0;
+          let portalBlockedWorkingAsDesignedCount = 0;
+          let portalBlockedUnawaitedCoroutineCount = 0;
+          let portalBlockedNonExecPocCount = 0;
+          const resolvedProgramSchemaS7 = (stage4SchemaResult && stage4SchemaResult.schema && typeof stage4SchemaResult.schema === 'object')
+            ? stage4SchemaResult.schema
+            : ((activeProgramMeta && activeProgramMeta.program_schema && typeof activeProgramMeta.program_schema === 'object')
+              ? activeProgramMeta.program_schema
+              : null);
 
           if (!dryRun) {
             try {
@@ -9035,6 +9765,28 @@ class DirectorDaemon {
                       cand.min_severity_floor = activeProgramMeta.testing_constraints.min_severity_floor;
                     }
                   }
+                  const candRejCodes = [
+                    cand.rejection_code,
+                    cand.block_reason,
+                    cand.status,
+                    cand.evidence_verifier_result && cand.evidence_verifier_result.rejection_code,
+                    cand.evidence_verifier_result && cand.evidence_verifier_result.status,
+                    cand.program_schema_check && cand.program_schema_check.status,
+                  ].map((v) => String(v || '').trim().toLowerCase()).filter(Boolean);
+                  if (candRejCodes.some((c) => c.includes('blocked_working_as_designed_no_trust_boundary'))) {
+                    preStagingVerification.blocked_working_as_designed_count++;
+                    cand.violates_program_schema_rule = true;
+                  }
+                  if (candRejCodes.some((c) => c.includes('blocked_unawaited_coroutine_poc'))) {
+                    preStagingVerification.blocked_unawaited_coroutine_poc_count++;
+                    cand.poc_verified = false;
+                    cand.poc_verified_runtime = false;
+                  }
+                  if (candRejCodes.some((c) => c.includes('blocked_non_executable_poc_transcript'))) {
+                    preStagingVerification.blocked_non_executable_poc_transcript_count++;
+                    cand.poc_verified = false;
+                    cand.poc_verified_runtime = false;
+                  }
                   if (!cand.violates_program_schema_rule && cand.target_synced_to_latest_upstream !== false && !cand.is_program_testing_freeze_active) {
                     stagingCandidates.push(cand);
                   }
@@ -9055,8 +9807,12 @@ class DirectorDaemon {
                 create_verification_zip: createVerificationZip,
                 run_sandbox_verification: runSandboxVerification,
                 enforce_lean4_gate: cycleOptions.enforceLean4DraftGate !== false,
+                scan_profile: 'hackerone',
                 dry_run: false,
               };
+              if (resolvedProgramSchemaS7) {
+                synthArgs.program_schema = resolvedProgramSchemaS7;
+              }
               if (activeProgramMeta && Array.isArray(activeProgramMeta.structured_scopes) && activeProgramMeta.structured_scopes.length > 0) {
                 synthArgs.structured_scopes = activeProgramMeta.structured_scopes;
               } else if (stage4SchemaResult && stage4SchemaResult.schema && Array.isArray(stage4SchemaResult.schema.in_scope_assets)) {
@@ -9124,7 +9880,30 @@ class DirectorDaemon {
                 synthResult = { error: (e && e.message) ? e.message : String(e) };
               }
               logSynthSummary(synthResult);
-              if (synthResult && typeof synthResult === 'object') {
+                if (synthResult && typeof synthResult === 'object') {
+                const _extractSynthCount = (keys, rx) => {
+                  for (const k of keys) {
+                    const v = synthResult[k];
+                    if (Array.isArray(v)) return v.length;
+                    if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.floor(v));
+                  }
+                  if (Array.isArray(synthResult.rejected_reasons)) {
+                    return synthResult.rejected_reasons.filter((r) => rx.test(typeof r === 'string' ? r : JSON.stringify(r || ''))).length;
+                  }
+                  return 0;
+                };
+                preStagingVerification.blocked_working_as_designed_count = Math.max(
+                  preStagingVerification.blocked_working_as_designed_count,
+                  _extractSynthCount(['blocked_working_as_designed_no_trust_boundary', 'blocked_working_as_designed_count'], /blocked_working_as_designed_no_trust_boundary/i)
+                );
+                preStagingVerification.blocked_unawaited_coroutine_poc_count = Math.max(
+                  preStagingVerification.blocked_unawaited_coroutine_poc_count,
+                  _extractSynthCount(['blocked_unawaited_coroutine_poc', 'blocked_unawaited_coroutine_poc_count'], /blocked_unawaited_coroutine_poc/i)
+                );
+                preStagingVerification.blocked_non_executable_poc_transcript_count = Math.max(
+                  preStagingVerification.blocked_non_executable_poc_transcript_count,
+                  _extractSynthCount(['blocked_non_executable_poc_transcript', 'blocked_non_executable_poc_transcript_count'], /blocked_non_executable_poc_transcript/i)
+                );
                 if (synthResult.lean4_quality_gate) {
                   logLean4QualityGate(synthResult.lean4_quality_gate, 'bb_synthesize_and_stage_drafts');
                 }
@@ -9588,8 +10367,12 @@ class DirectorDaemon {
                   include_api_intents: true,
                   max_drafts: effectiveMaxDrafts,
                   verify_in_portal: true,
+                  scan_profile: 'hackerone',
                   dry_run: false,
                 };
+                if (resolvedProgramSchemaS7) {
+                  savePortalArgs.program_schema = resolvedProgramSchemaS7;
+                }
                 if (activeProgram && activeProgram !== 'generic') {
                   savePortalArgs.program_handle = activeProgram;
                 }
@@ -9624,6 +10407,16 @@ class DirectorDaemon {
                 const portalSkippedUnsubstantiatedCount = Number((portalSyncResult && (portalSyncResult.skipped_unsubstantiated_count ?? portalSyncResult.skipped_unsubstantiated)) ?? 0) || 0;
                 const portalSkippedIneligibleScopeCount = Number((portalSyncResult && (portalSyncResult.skipped_ineligible_scope_count ?? portalSyncResult.skipped_ineligible_scope)) ?? 0) || 0;
                 const portalSkippedLean4Count = Number((portalSyncResult && (portalSyncResult.skipped_lean4_count ?? portalSyncResult.skipped_lean4)) ?? 0) || 0;
+                staleInvalidPortalDraftsCount = Array.isArray(portalSyncResult && portalSyncResult.stale_invalid_portal_drafts)
+                  ? portalSyncResult.stale_invalid_portal_drafts.length
+                  : (Number((portalSyncResult && (portalSyncResult.stale_invalid_portal_drafts ?? portalSyncResult.stale_invalid_portal_drafts_count ?? portalSyncResult.blocked_stale_invalid_portal_draft_count)) ?? 0) ||
+                    portalResultsArr.filter((r) => r && String(r.status || r.reason || '').toLowerCase().includes('blocked_stale_invalid_portal_draft')).length);
+                portalBlockedWorkingAsDesignedCount = Number((portalSyncResult && (portalSyncResult.blocked_working_as_designed_no_trust_boundary ?? portalSyncResult.blocked_working_as_designed_count)) ?? 0) ||
+                  portalResultsArr.filter((r) => r && /blocked_working_as_designed_no_trust_boundary/i.test(`${r.status || ''} ${r.reason || ''}`)).length;
+                portalBlockedUnawaitedCoroutineCount = Number((portalSyncResult && (portalSyncResult.blocked_unawaited_coroutine_poc ?? portalSyncResult.blocked_unawaited_coroutine_poc_count)) ?? 0) ||
+                  portalResultsArr.filter((r) => r && /blocked_unawaited_coroutine_poc/i.test(`${r.status || ''} ${r.reason || ''}`)).length;
+                portalBlockedNonExecPocCount = Number((portalSyncResult && (portalSyncResult.blocked_non_executable_poc_transcript ?? portalSyncResult.blocked_non_executable_poc_transcript_count)) ?? 0) ||
+                  portalResultsArr.filter((r) => r && /blocked_non_executable_poc_transcript/i.test(`${r.status || ''} ${r.reason || ''}`)).length;
                 if (portalSyncResult && portalSyncResult.portal_drafts_url) {
                   portalDraftsUrl = String(portalSyncResult.portal_drafts_url);
                 }
@@ -9666,9 +10459,15 @@ class DirectorDaemon {
 
                 const idPreview = portalIds.length > 0 ? portalIds.join(',') : 'none';
                 const urlPreview = portalSavedDraftUrls.length > 0 ? portalSavedDraftUrls[0] : portalDraftsUrl;
+                const portalR56Parts = [];
+                if (staleInvalidPortalDraftsCount > 0) portalR56Parts.push(`stale_invalid_portal_drafts=${staleInvalidPortalDraftsCount}`);
+                if (portalBlockedWorkingAsDesignedCount > 0) portalR56Parts.push(`blocked_working_as_designed_no_trust_boundary=${portalBlockedWorkingAsDesignedCount}`);
+                if (portalBlockedUnawaitedCoroutineCount > 0) portalR56Parts.push(`blocked_unawaited_coroutine_poc=${portalBlockedUnawaitedCoroutineCount}`);
+                if (portalBlockedNonExecPocCount > 0) portalR56Parts.push(`blocked_non_executable_poc_transcript=${portalBlockedNonExecPocCount}`);
+                const portalR56Suffix = portalR56Parts.length > 0 ? `, ${portalR56Parts.join(', ')}` : '';
                 this._logVerbose(
                   'qa_and_handoff',
-                  `Stage 7e bb_save_portal_drafts: ${portalSyncResult && portalSyncResult.error ? `warn=${portalSyncResult.error}, ` : ''}saved_count=${portalSavedCount}, portal_report_id=${idPreview}, portal_draft_url=${urlPreview}, skipped_noise=${portalSkippedNoiseCount}, skipped_unsubstantiated=${portalSkippedUnsubstantiatedCount}, skipped_duplicate=${portalSkippedDuplicateCount}, skipped_ineligible_scope=${portalSkippedIneligibleScopeCount}, skipped_lean4=${portalSkippedLean4Count}, auto_submitted=false`,
+                  `Stage 7e bb_save_portal_drafts: ${portalSyncResult && portalSyncResult.error ? `warn=${portalSyncResult.error}, ` : ''}saved_count=${portalSavedCount}, portal_report_id=${idPreview}, portal_draft_url=${urlPreview}, skipped_noise=${portalSkippedNoiseCount}, skipped_unsubstantiated=${portalSkippedUnsubstantiatedCount}, skipped_duplicate=${portalSkippedDuplicateCount}, skipped_ineligible_scope=${portalSkippedIneligibleScopeCount}, skipped_lean4=${portalSkippedLean4Count}${portalR56Suffix}, auto_submitted=false`,
                   cycleOptions
                 );
                 for (const r of portalResultsArr.slice(0, 15)) {
@@ -9768,8 +10567,12 @@ class DirectorDaemon {
               create_verification_zip: createVerificationZip,
               run_sandbox_verification: runSandboxVerification,
               enforce_lean4_gate: cycleOptions.enforceLean4DraftGate !== false,
+              scan_profile: 'hackerone',
               dry_run: true,
             };
+            if (resolvedProgramSchemaS7) {
+              drySynthArgs.program_schema = resolvedProgramSchemaS7;
+            }
             if (activeProgramMeta && Array.isArray(activeProgramMeta.structured_scopes) && activeProgramMeta.structured_scopes.length > 0) {
               drySynthArgs.structured_scopes = activeProgramMeta.structured_scopes;
             } else if (stage4SchemaResult && stage4SchemaResult.schema && Array.isArray(stage4SchemaResult.schema.in_scope_assets)) {
@@ -9816,24 +10619,30 @@ class DirectorDaemon {
             existingPortalIntentsCount = Number(
               (postReadyResult && (postReadyResult.existing_portal_intents_count ?? postReadyResult.existing_intents_count)) ?? 0
             ) || 0;
+            const dryPortalArgs = Object.assign(
+              {
+                reports_dir: path.join(rfchuntRoot, 'reports'),
+                cdp_url: `http://127.0.0.1:${this.cdpPort}`,
+                include_api_intents: true,
+                max_drafts: effectiveMaxDrafts,
+                verify_in_portal: true,
+                scan_profile: 'hackerone',
+                dry_run: true,
+              },
+              activeProgram && activeProgram !== 'generic' ? { program_handle: activeProgram } : {},
+              resolvedProgramSchemaS7 ? { program_schema: resolvedProgramSchemaS7 } : {}
+            );
             portalSyncResult = await bridge.invokeRfcHuntMcpToolAsync(
               'rfchunt-bugbounty',
               'bb_save_portal_drafts',
-              Object.assign(
-                {
-                  reports_dir: path.join(rfchuntRoot, 'reports'),
-                  cdp_url: `http://127.0.0.1:${this.cdpPort}`,
-                  include_api_intents: true,
-                  max_drafts: effectiveMaxDrafts,
-                  verify_in_portal: true,
-                  dry_run: true,
-                },
-                activeProgram && activeProgram !== 'generic' ? { program_handle: activeProgram } : {}
-              ),
+              dryPortalArgs,
               { rfchuntRoot, pythonExecutable: pythonExe, lane: 'query', timeoutMs: 30000, quietMcpLog: mcpQuiet }
             ).catch((e) => ({ error: e.message || String(e), auto_submitted: false }));
             portalSkippedNoiseCount = Number((portalSyncResult && portalSyncResult.skipped_noise_count) ?? 0) || 0;
             portalSkippedDuplicateCount = Number((portalSyncResult && portalSyncResult.skipped_duplicate_count) ?? 0) || 0;
+            staleInvalidPortalDraftsCount = Array.isArray(portalSyncResult && portalSyncResult.stale_invalid_portal_drafts)
+              ? portalSyncResult.stale_invalid_portal_drafts.length
+              : (Number((portalSyncResult && (portalSyncResult.stale_invalid_portal_drafts ?? portalSyncResult.stale_invalid_portal_drafts_count)) ?? 0) || 0);
             if (portalSyncResult && portalSyncResult.portal_drafts_url) {
               portalDraftsUrl = String(portalSyncResult.portal_drafts_url);
             }
@@ -9922,6 +10731,10 @@ class DirectorDaemon {
           summary.portal_saved_count = portalSavedCount;
           summary.portal_skipped_noise_count = portalSkippedNoiseCount;
           summary.portal_skipped_duplicate_count = portalSkippedDuplicateCount;
+          summary.stale_invalid_portal_drafts_count = staleInvalidPortalDraftsCount;
+          summary.blocked_working_as_designed_count = preStagingVerification.blocked_working_as_designed_count;
+          summary.blocked_unawaited_coroutine_poc_count = preStagingVerification.blocked_unawaited_coroutine_poc_count;
+          summary.blocked_non_executable_poc_transcript_count = preStagingVerification.blocked_non_executable_poc_transcript_count;
           summary.portal_drafts_url = portalDraftsUrl;
           summary.portal_saved_draft_urls = portalSavedDraftUrls;
           summary.auto_post_drafts = autoPostDrafts;
@@ -9962,6 +10775,13 @@ class DirectorDaemon {
             portal_saved_count: portalSavedCount,
             portal_skipped_noise_count: portalSkippedNoiseCount,
             portal_skipped_duplicate_count: portalSkippedDuplicateCount,
+            stale_invalid_portal_drafts_count: staleInvalidPortalDraftsCount,
+            portal_blocked_working_as_designed_count: portalBlockedWorkingAsDesignedCount,
+            portal_blocked_unawaited_coroutine_count: portalBlockedUnawaitedCoroutineCount,
+            portal_blocked_non_executable_poc_count: portalBlockedNonExecPocCount,
+            blocked_working_as_designed_count: preStagingVerification.blocked_working_as_designed_count,
+            blocked_unawaited_coroutine_poc_count: preStagingVerification.blocked_unawaited_coroutine_poc_count,
+            blocked_non_executable_poc_transcript_count: preStagingVerification.blocked_non_executable_poc_transcript_count,
             portal_drafts_url: portalDraftsUrl,
             portal_saved_draft_urls: portalSavedDraftUrls,
             auto_post_drafts: autoPostDrafts,
