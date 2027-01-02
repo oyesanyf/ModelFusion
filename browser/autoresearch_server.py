@@ -29,6 +29,7 @@ from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
 from http import HTTPStatus
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -44,9 +45,7 @@ import sys
 import threading
 import time
 from typing import Any
-import urllib.error
 import urllib.parse
-import urllib.request
 
 try:
     import tomllib  # Python 3.11+
@@ -167,10 +166,14 @@ def safe_resolve_inside(workspace_dir: Path, rel_path: str) -> Path:
 
 
 def sha256_file(path: Path) -> str:
-    """Compute hex SHA-256 of a file using buffered binary reads."""
+    """Compute hex SHA-256 of a file using bounded buffered binary reads."""
+    resolved = validate_directory_path(str(path))
+    if not resolved.is_file():
+        raise FileNotFoundError(f"File not found for hashing: {resolved}")
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
+    max_chunks = 65536  # 4 GiB upper bound at 64 KiB chunks
+    with resolved.open("rb") as f:
+        for _ in range(max_chunks):
             chunk = f.read(65536)
             if not chunk:
                 break
@@ -894,7 +897,7 @@ def discover_python_interpreters(workspace_dir: Path | None = None) -> dict[str,
     def _cuda_rank(item: dict[str, Any]) -> tuple[int, int, int, int, str]:
         ver = str(item.get("version") or "")
         path_lower = str(item.get("path") or "").lower()
-        is_free_threaded = 1 if path_lower.endswith("t.exe") else 0
+        is_free_threaded = 1 if re.search(r"python\d+(?:\.\d+)?t\.exe$", path_lower) else 0
         is_312 = 0 if ver.startswith("3.12.") else 1
         has_cuda = 0 if item.get("cuda_available") else 1
         has_torch = 0 if item.get("torch_installed") else 1
@@ -902,7 +905,7 @@ def discover_python_interpreters(workspace_dir: Path | None = None) -> dict[str,
 
     def _plot_rank(item: dict[str, Any]) -> tuple[int, int, int, str]:
         path_lower = str(item.get("path") or "").lower()
-        is_free_threaded = 1 if path_lower.endswith("t.exe") else 0
+        is_free_threaded = 1 if re.search(r"python\d+(?:\.\d+)?t\.exe$", path_lower) else 0
         has_pandas = 0 if item.get("pandas_installed") else 1
         has_mpl = 0 if item.get("matplotlib_installed") else 1
         return (has_mpl, is_free_threaded, has_pandas, path_lower)
@@ -950,19 +953,22 @@ def probe_ollama(free_ram_gb: float, free_vram_gb: float) -> dict[str, Any]:
     online = False
     error_msg: str | None = None
 
-    req = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/tags", method="GET")
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=OLLAMA_PROBE_TIMEOUT_SEC)
     try:
-        with urllib.request.urlopen(req, timeout=OLLAMA_PROBE_TIMEOUT_SEC) as resp:
-            if resp.status == 200:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-                installed = [
-                    str(m.get("name"))
-                    for m in payload.get("models", [])
-                    if isinstance(m, dict) and m.get("name")
-                ]
-                online = True
+        conn.request("GET", "/api/tags")
+        resp = conn.getresponse()
+        if resp.status == 200:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            installed = [
+                str(m.get("name"))
+                for m in payload.get("models", [])
+                if isinstance(m, dict) and m.get("name")
+            ]
+            online = True
     except Exception as exc:
         error_msg = str(exc)
+    finally:
+        conn.close()
 
     # Match installed tags dynamically without hardcoding -coder suffixes.
     tier_priority = [
@@ -1026,7 +1032,7 @@ def get_cache_status(cache_dir: str | None = None) -> dict[str, Any]:
         ]
     has_val = "shard_06542.parquet" in shards
     train_shards = [s for s in shards if s != "shard_06542.parquet"]
-    has_tok = (tok_dir / "tokenizer.pkl").is_file()
+    has_tok = (tok_dir / "tokenizer.json").is_file()
     has_tok_bytes = (tok_dir / "token_bytes.pt").is_file()
     return {
         "cache_dir": str(root),
@@ -1980,17 +1986,20 @@ class AutoResearchEngine:
     def _unload_ollama_model(model: str) -> None:
         """Explicitly instruct Ollama to release GPU VRAM before training starts."""
         body = json.dumps({"model": model, "keep_alive": 0}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{OLLAMA_BASE_URL}/api/generate",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=2.0)
         try:
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                resp.read()
+            conn.request(
+                "POST",
+                "/api/generate",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            resp.read()
         except Exception:
             pass
+        finally:
+            conn.close()
 
     @staticmethod
     def _parse_proposer_response(raw_text: str, current_train_py: str) -> tuple[str, str]:
@@ -2103,33 +2112,40 @@ class AutoResearchEngine:
                 "temperature": 0.4,
             },
         }
-        req = urllib.request.Request(
-            f"{OLLAMA_BASE_URL}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
+        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=OLLAMA_GENERATE_TIMEOUT_SEC)
         chunks: list[str] = []
         try:
-            with urllib.request.urlopen(req, timeout=OLLAMA_GENERATE_TIMEOUT_SEC) as resp:
-                for raw_line in resp:
-                    if self.stop_requested:
-                        raise InterruptedError("Stop requested during Ollama proposal.")
-                    text_line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not text_line:
-                        continue
-                    try:
-                        obj = json.loads(text_line)
-                    except Exception:
-                        continue
-                    delta = (obj.get("message") or {}).get("content") or ""
-                    if delta:
-                        chunks.append(delta)
-                        self.sse.publish("proposer_chunk", {"chunk": delta})
-                    if obj.get("done"):
-                        break
+            conn.request(
+                "POST",
+                "/api/chat",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                err_body = resp.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Ollama /api/chat returned HTTP {resp.status}: {err_body[:300]}")
+            for _ in range(1_000_000):
+                if self.stop_requested:
+                    raise InterruptedError("Stop requested during Ollama proposal.")
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                text_line = raw_line.decode("utf-8", errors="replace").strip()
+                if not text_line:
+                    continue
+                try:
+                    obj = json.loads(text_line)
+                except Exception:
+                    continue
+                delta = (obj.get("message") or {}).get("content") or ""
+                if delta:
+                    chunks.append(delta)
+                    self.sse.publish("proposer_chunk", {"chunk": delta})
+                if obj.get("done"):
+                    break
         finally:
+            conn.close()
             # Guarantee GPU VRAM is freed before train.py starts!
             self._unload_ollama_model(chosen_model)
 
@@ -2194,7 +2210,7 @@ class AutoResearchEngine:
         return len(res.stdout.splitlines())
 
     def _append_metrics_jsonl(self, ws: Path, record: dict[str, Any]) -> None:
-        with open(self._metrics_file(ws), "a", encoding="utf-8") as f:
+        with safe_resolve_inside(ws, METRICS_FILENAME).open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def run_single_trial(

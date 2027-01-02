@@ -12,11 +12,12 @@ DO NOT MODIFY THIS FILE during autonomous agent research runs.
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import math
 import os
-import pickle
 import re
 import sys
 import time
@@ -387,7 +388,7 @@ def _train_bpe_python(texts: Iterator[str], num_merges: int) -> dict[bytes, int]
 
 def train_tokenizer(vocab_size: int = VOCAB_SIZE, max_chars: int = 2_000_000_000) -> str:
     """
-    Train BPE tokenizer on training shards and save tokenizer.pkl and token_bytes.pt
+    Train BPE tokenizer on training shards and save tokenizer.json and token_bytes.pt
     to TOKENIZER_DIR.
     """
     os.makedirs(TOKENIZER_DIR, exist_ok=True)
@@ -422,10 +423,19 @@ def train_tokenizer(vocab_size: int = VOCAB_SIZE, max_chars: int = 2_000_000_000
         special_tokens=special_tokens_map,
     )
 
-    # Save tokenizer.pkl
-    tok_pkl_path = os.path.join(TOKENIZER_DIR, "tokenizer.pkl")
-    with open(tok_pkl_path, "wb") as f:
-        pickle.dump(enc, f)
+    # Save tokenizer.json (safe JSON encoding of mergeable_ranks, zero pickle deserialization)
+    tok_json_path = os.path.join(TOKENIZER_DIR, "tokenizer.json")
+    serialized_tok = {
+        "name": "autoresearch_bpe",
+        "pat_str": SPLIT_PATTERN,
+        "mergeable_ranks_b64": [
+            [base64.b64encode(tok_bytes).decode("ascii"), rank]
+            for tok_bytes, rank in mergeable_ranks.items()
+        ],
+        "special_tokens": special_tokens_map,
+    }
+    with open(tok_json_path, "w", encoding="utf-8") as f:
+        json.dump(serialized_tok, f)
 
     # Build and save token_bytes.pt (0 for special tokens, UTF-8 byte length otherwise)
     actual_vocab_size = enc.n_vocab
@@ -444,11 +454,12 @@ def train_tokenizer(vocab_size: int = VOCAB_SIZE, max_chars: int = 2_000_000_000
     sample = "Hello AutoResearch! 12345 def train_step(x): return x * 2.0\n"
     encoded = enc.encode(sample, allowed_special="all")
     decoded = enc.decode(encoded)
-    assert decoded == sample, f"Tokenizer roundtrip mismatch: {decoded!r} != {sample!r}"
+    if decoded != sample:
+        raise ValueError(f"Tokenizer roundtrip mismatch: {decoded!r} != {sample!r}")
 
     dt = time.time() - t0
     print(f"Tokenizer saved to {TOKENIZER_DIR} (vocab_size={actual_vocab_size}) in {dt:.2f}s")
-    return tok_pkl_path
+    return tok_json_path
 
 
 class Tokenizer:
@@ -460,13 +471,23 @@ class Tokenizer:
 
     @classmethod
     def from_directory(cls, tokenizer_dir: str = TOKENIZER_DIR) -> "Tokenizer":
-        pkl_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
-        if not os.path.exists(pkl_path):
+        json_path = os.path.join(tokenizer_dir, "tokenizer.json")
+        if not os.path.exists(json_path):
             raise FileNotFoundError(
-                f"Tokenizer not found at {pkl_path}. Run `python prepare.py` first."
+                f"Tokenizer not found at {json_path}. Run `python prepare.py` first."
             )
-        with open(pkl_path, "rb") as f:
-            enc = pickle.load(f)
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        mergeable_ranks = {
+            base64.b64decode(b64_tok.encode("ascii")): int(rank)
+            for b64_tok, rank in data["mergeable_ranks_b64"]
+        }
+        enc = tiktoken.Encoding(
+            name=str(data.get("name", "autoresearch_bpe")),
+            pat_str=str(data.get("pat_str", SPLIT_PATTERN)),
+            mergeable_ranks=mergeable_ranks,
+            special_tokens={str(k): int(v) for k, v in data["special_tokens"].items()},
+        )
         return cls(enc)
 
     def get_vocab_size(self) -> int:

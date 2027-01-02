@@ -170,8 +170,10 @@ class CausalSelfAttention(nn.Module):
         self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd
         self.head_dim = config.n_embd // config.n_head
-        assert config.n_embd % config.n_head == 0
-        assert config.n_kv_head <= config.n_head and config.n_head % config.n_kv_head == 0
+        if config.n_embd % config.n_head != 0:
+            raise ValueError("n_embd must be divisible by n_head")
+        if config.n_kv_head > config.n_head or config.n_head % config.n_kv_head != 0:
+            raise ValueError("n_kv_head must divide n_head and satisfy n_kv_head <= n_head")
 
         self.c_q = nn.Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
         self.c_k = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
@@ -291,7 +293,8 @@ class GPT(nn.Module):
     @staticmethod
     def _compute_window_sizes(config: GPTConfig) -> list[tuple[int, int]]:
         pattern = config.window_pattern.upper()
-        assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}"
+        if not all(c in "SL" for c in pattern):
+            raise ValueError(f"Invalid window_pattern: {pattern}")
         long_w = config.sequence_len
         short_w = max(1, long_w // 2)
         char_map = {"L": (long_w, 0), "S": (short_w, 0)}
@@ -444,7 +447,8 @@ class GPT(nn.Module):
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None) -> torch.Tensor:
         _, T = idx.size()
-        assert T <= self.rotary_seq_len, f"Sequence length {T} exceeds rotary cache {self.rotary_seq_len}"
+        if T > self.rotary_seq_len:
+            raise ValueError(f"Sequence length {T} exceeds rotary cache {self.rotary_seq_len}")
 
         x = self.transformer.wte(idx)
         x = norm(x)
