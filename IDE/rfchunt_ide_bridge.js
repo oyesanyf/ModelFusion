@@ -726,9 +726,19 @@ function computeAdaptiveConcurrency(opts = {}) {
   const freeRamGb = (o.freeRamGb !== undefined && o.freeRamGb !== null && Number.isFinite(Number(o.freeRamGb)))
     ? Number(o.freeRamGb)
     : (os.freemem() / (1024 ** 3));
-  const cpuBusyPct = (o.cpuBusyPct !== undefined && o.cpuBusyPct !== null && Number.isFinite(Number(o.cpuBusyPct)))
+  let cpuBusyPct = (o.cpuBusyPct !== undefined && o.cpuBusyPct !== null && Number.isFinite(Number(o.cpuBusyPct)))
     ? Number(o.cpuBusyPct)
     : 0;
+  if (Array.isArray(o.cpuSamples) && o.cpuSamples.length > 0) {
+    const validSamples = o.cpuSamples
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v))
+      .map((v) => Math.max(0, Math.min(100, v)))
+      .sort((a, b) => a - b);
+    if (validSamples.length > 0) {
+      cpuBusyPct = validSamples[Math.floor(validSamples.length / 2)];
+    }
+  }
   const logicalCores = (o.logicalCores !== undefined && o.logicalCores !== null && Number.isFinite(Number(o.logicalCores)) && Number(o.logicalCores) >= 1)
     ? Math.floor(Number(o.logicalCores))
     : Math.max(1, (os.cpus() || []).length || 2);
@@ -742,7 +752,7 @@ function computeAdaptiveConcurrency(opts = {}) {
     ? Number(o.ramPerWorkerGb)
     : 0.5;
 
-  if (freeRamGb < 6 || cpuBusyPct >= 85) {
+  if (freeRamGb < 6) {
     return 1;
   }
   const ramCap = Math.max(1, Math.floor((freeRamGb - minRamHeadroomGb) / ramPerWorkerGb));
@@ -751,6 +761,17 @@ function computeAdaptiveConcurrency(opts = {}) {
     const aggMax = (o.maxWorkers !== undefined && o.maxWorkers !== null && Number.isFinite(Number(o.maxWorkers)) && Number(o.maxWorkers) >= 1)
       ? Math.floor(Number(o.maxWorkers))
       : 16;
+    if (cpuBusyPct >= 85) {
+      // High-core / high-RAM workstations (>=16 physical cores and >=16 GB free RAM)
+      // avoid single-burst 100% collapses to 1 worker while still throttling gracefully.
+      if (physicalCores >= 16 && freeRamGb >= 16) {
+        const highCoreFloor = cpuBusyPct >= 95
+          ? Math.max(2, Math.floor(physicalCores / 8))
+          : Math.max(2, Math.floor(physicalCores / 4));
+        return Math.max(1, Math.min(aggMax, ramCap, Math.max(2, highCoreFloor)));
+      }
+      return 1;
+    }
     if (freeRamGb < 16 || cpuBusyPct >= 65) {
       return Math.max(1, Math.min(aggMax, 4, physicalCores, ramCap));
     }
@@ -761,6 +782,9 @@ function computeAdaptiveConcurrency(opts = {}) {
     return Math.max(1, Math.min(aggMax, 16, highCoreCap, ramCap));
   }
 
+  if (cpuBusyPct >= 85) {
+    return 1;
+  }
   const maxWorkers = (o.maxWorkers !== undefined && o.maxWorkers !== null && Number.isFinite(Number(o.maxWorkers)) && Number(o.maxWorkers) >= 1)
     ? Math.floor(Number(o.maxWorkers))
     : 4;
